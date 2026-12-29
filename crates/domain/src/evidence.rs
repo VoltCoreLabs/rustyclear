@@ -169,6 +169,7 @@ pub fn validate_shortcut_hints(
 /// never new roots to inspect or proof of ownership.
 #[derive(Clone)]
 pub struct EvidenceScanScope {
+    pub msi_service_scope: crate::EvidenceMsiServiceScope,
     pub msi_registry_scope: crate::EvidenceMsiRegistryScope,
     pub mode: EvidenceScanMode,
     pub file_scope: EvidenceFileScope,
@@ -233,6 +234,19 @@ impl EvidenceScanScope {
         }
         if self.msi_registry_scope == crate::EvidenceMsiRegistryScope::SelectedSharedKeyContexts
             && self.msi_scope != EvidenceMsiScope::SelectedProductComponents
+        {
+            return Err(DomainError::InvalidMetadata);
+        }
+        if self.msi_service_scope == crate::EvidenceMsiServiceScope::SelectedMachineServices
+            && (self.msi_scope != EvidenceMsiScope::SelectedProductComponents
+                || self.application.scope != ApplicationScope::Machine
+                || !matches!(
+                    &self.application.identity,
+                    IdentityKey::Msi {
+                        context: crate::MsiContext::Machine,
+                        ..
+                    }
+                ))
         {
             return Err(DomainError::InvalidMetadata);
         }
@@ -822,6 +836,7 @@ pub enum EvidenceProgress {
     FileOrigin(EvidenceFileOriginCoverage),
     Msi(EvidenceMsiCoverage),
     MsiRegistry(crate::EvidenceMsiRegistryCoverage),
+    MsiService(crate::EvidenceMsiServiceCoverage),
 }
 
 /// No path/content-bearing Debug formatting; raw registry bytes or file
@@ -844,6 +859,7 @@ pub enum EvidenceNativeEvent {
     FileOriginProgress(EvidenceFileOriginCoverage),
     MsiProgress(EvidenceMsiCoverage),
     MsiRegistryProgress(crate::EvidenceMsiRegistryCoverage),
+    MsiServiceProgress(crate::EvidenceMsiServiceCoverage),
     Batch(Vec<EvidenceNativeObject>),
 }
 pub struct EvidenceNativeSummary {
@@ -1338,6 +1354,8 @@ impl EvidenceGraphRow {
 }
 
 pub struct EvidenceScanResult {
+    pub msi_service_scope: crate::EvidenceMsiServiceScope,
+    pub msi_services: Option<crate::EvidenceMsiServiceReport>,
     pub msi_registry_scope: crate::EvidenceMsiRegistryScope,
     pub msi_registry: Option<crate::EvidenceMsiRegistryReport>,
     pub msi_scope: EvidenceMsiScope,
@@ -1382,6 +1400,15 @@ impl EvidenceScanResult {
                         return Err(DomainError::InvalidMetadata);
                     }
                 }
+            }
+            _ => return Err(DomainError::InvalidMetadata),
+        }
+        match (self.msi_service_scope, &self.msi_services, &self.msi) {
+            (crate::EvidenceMsiServiceScope::NotRequested, None, _) => {}
+            (crate::EvidenceMsiServiceScope::SelectedMachineServices, Some(report), Some(msi)) => {
+                report.validate(msi, None)?;
+                report.validate_file_rows(&self.rows)?;
+                report.validate_registry_context(self.msi_registry.as_ref())?;
             }
             _ => return Err(DomainError::InvalidMetadata),
         }
@@ -1599,6 +1626,10 @@ impl EvidenceScanResult {
         self.rows
             .iter()
             .any(|row| row.file_origin == Some(EvidenceFileOrigin::DirectShortcut))
+            || self
+                .msi_services
+                .as_ref()
+                .is_some_and(|report| report.requires_file_scope())
             || self.msi.as_ref().is_some_and(|report| {
                 report
                     .components
@@ -1620,6 +1651,10 @@ impl EvidenceScanResult {
                 .any(|coverage| coverage.status == EvidenceCoverageStatus::Cancelled)
             || self
                 .msi
+                .as_ref()
+                .is_some_and(|report| report.coverage.status == EvidenceCoverageStatus::Cancelled)
+            || self
+                .msi_services
                 .as_ref()
                 .is_some_and(|report| report.coverage.status == EvidenceCoverageStatus::Cancelled)
             || self

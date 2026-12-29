@@ -3,6 +3,7 @@
 use super::{
     api::{self, Budget, Context, Failure, KeyPath},
     registry_context::{self, Proof as RegistryProof},
+    service::{self, Proof as ServiceProof},
 };
 use crate::evidence::{
     app_paths,
@@ -13,7 +14,8 @@ use crate::evidence::{
 use crate::storage_guard::native::{HeldPath, qualified_prefixes};
 use rustyclear_domain::{
     EvidenceMsiFileLink, EvidenceMsiKeyPathStatus as Status, EvidenceMsiRegistryObservation,
-    EvidenceMsiRegistryOutcome as RegistryOutcome, EvidenceNativeEvent, TimestampMs, UserSid,
+    EvidenceMsiRegistryOutcome as RegistryOutcome, EvidenceMsiServiceObservation,
+    EvidenceMsiServiceOutcome as ServiceOutcome, EvidenceNativeEvent, TimestampMs, UserSid,
     WindowsText,
 };
 use std::{ffi::OsString, ops::ControlFlow, os::windows::ffi::OsStringExt, path::PathBuf};
@@ -54,6 +56,7 @@ pub(super) struct PathProof {
     pub status: Status,
     physical: Option<Physical>,
     registry: Option<RegistryProof>,
+    service: Option<ServiceProof>,
     file_checked: bool,
 }
 impl PathProof {
@@ -62,6 +65,7 @@ impl PathProof {
             status,
             physical: None,
             registry: None,
+            service: None,
             file_checked: status != Status::NotChecked,
         }
     }
@@ -72,6 +76,7 @@ impl PathProof {
     ) -> (
         Option<EvidenceMsiFileLink>,
         Option<EvidenceMsiRegistryObservation>,
+        Option<EvidenceMsiServiceObservation>,
     ) {
         (
             self.physical.map(|proof| proof.link),
@@ -81,6 +86,8 @@ impl PathProof {
                 outcome: proof.outcome,
                 key: proof.key(),
             }),
+            self.service
+                .map(|proof| proof.observation(component_code, observed_at)),
         )
     }
 }
@@ -93,6 +100,8 @@ pub(super) struct PathRequest<'a, 'owner> {
     pub deadline: std::time::Instant,
     /// Actual current owner only when explicit D2 registry scope is on.
     pub registry_owner: Option<&'owner UserSid>,
+    pub service_requested: bool,
+    pub service_file_scope: bool,
 }
 impl PathRequest<'_, '_> {
     fn read<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
@@ -115,13 +124,18 @@ impl PathRequest<'_, '_> {
         &self,
         budget: &mut Budget,
         registry_budget: &mut registry_context::Budget,
+        service_budget: &mut service::Budget,
         scan: &mut Scan<'_, F>,
     ) -> Result<PathProof, Failure> {
         let held = self
             .held
             .filter(|_| self.index.values().any(Option::is_some));
         if held.is_none() && self.registry_owner.is_none() {
-            return Ok(PathProof::status(Status::NotChecked));
+            let mut proof = PathProof::status(Status::NotChecked);
+            if self.service_requested {
+                proof.service = Some(ServiceProof::status(ServiceOutcome::NoObservedRoot));
+            }
+            return Ok(proof);
         }
         let read = self.read(budget, scan);
         if matches!(&read, Err(Failure::Stopped)) {
@@ -156,6 +170,29 @@ impl PathRequest<'_, '_> {
             proof
         };
         proof.registry = registry;
+        if self.service_requested {
+            // No rootless service query (including when D2a independently
+            // obtained a numeric locator). Only the already requested D1
+            // path reply is shared with this optional SCM source.
+            proof.service = Some(match held.filter(|_| self.service_file_scope) {
+                Some(held) => match &read {
+                    Ok(KeyPath::Local(raw)) => ServiceProof::initial(
+                        raw,
+                        self.context.tag,
+                        held,
+                        self.index,
+                        self.deadline,
+                        service_budget,
+                        scan,
+                    ),
+                    Ok(KeyPath::NotLocal) => {
+                        ServiceProof::status(ServiceOutcome::NoExactTerminalLocator)
+                    }
+                    Err(_) => ServiceProof::status(ServiceOutcome::LocatorUnavailable),
+                },
+                None => ServiceProof::status(ServiceOutcome::NoObservedRoot),
+            });
+        }
         Ok(proof)
     }
     // Existing D1 exact prior-file proof; no new candidate or arbitrary path.
@@ -205,6 +242,7 @@ impl PathRequest<'_, '_> {
                 },
             }),
             registry: None,
+            service: None,
             file_checked: true,
         }
     }
@@ -216,6 +254,7 @@ impl PathRequest<'_, '_> {
         proof: &mut PathProof,
         budget: &mut Budget,
         registry_budget: &mut registry_context::Budget,
+        service_budget: &mut service::Budget,
         scan: &mut Scan<'_, F>,
     ) -> Result<bool, Failure> {
         if !proof.file_checked && proof.registry.is_none() {
@@ -237,6 +276,14 @@ impl PathRequest<'_, '_> {
             registry.finish(raw, self.context.tag, owner, registry_budget, &mut || {
                 std::time::Instant::now() < self.deadline && scan.binding_checkpoint()
             });
+        }
+        if let Some(service) = proof.service.as_mut() {
+            let raw = match &final_read {
+                Ok(KeyPath::Local(raw)) => Ok(Some(raw)),
+                Ok(KeyPath::NotLocal) => Ok(None),
+                Err(_) => Err(()),
+            };
+            service.finish(raw, self.context.tag, self.deadline, service_budget, scan);
         }
         // D2-only locator observation does not fabricate a requested D1 file
         // status or let key-context omissions invalidate selected membership.

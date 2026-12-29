@@ -1,5 +1,11 @@
 # Изменения
 
+## 2026-12-29 — F05 D2c, exact selected MSI SCM service metadata v14 (приёмка ожидается)
+
+- Independent explicit default-off selected machine MSI D1 terminal Services key locator only; actual held root+already emitted one-link ordinary `.exe`. Local SCM connect-only/exact query-only status first, exact own-process, bounded aligned 8KiB config, strict literal full .exe token and prior physical FileID, opaque args and raw config transient; same selected membership/locator, retained original handle + fresh same-name query config equality/file stamp, sampled state. No service enumeration/internal registry/task lookup/name guess/execute. Caps64 admitted locator relations /256 actual SCM calls, same D1 time/anchor, Task unavailable no exact verified anchor.
+- Additive v14 protected read-only normalized service nodes and actual D1 component outcomes/coverage, existing ordinary File ObjectId/FileID and typed name/start/state/account category/dependency count/arguments-present only; same logical name dedup, differing metadata/file/sample Changed; actual root/ordinary one-link .exe scope even zero-match Complete, no-root Unavailable/zero calls; no raw payload/name of failed locator/command/args/custom account/PID or new Candidate/authority. Old graph/rule history untouched, exact current scope/cancel and historical proof validation.
+- Grouped pure native/parser and Engine dedup tests plus existing nonempty v13→14 fixture extended, source fmt/static review only; own Windows CI/native SCM/UI/VM pending. Broader verified service/task/registry/cache/log/config and rule anchors/qualification remain, no full F05 or backup/execution.
+
 ## 2026-12-29 — F05 D2b, локальные правила и immutable evaluation v13 (приёмка ожидается)
 
 - Actual local typed rule draft/review/create/edit/save inactive/activate/rollback and Settings catalog/read/history/disable. RuleId/revision/capture bound to existing exact current committed ordinary graph row via Store-owned sealed latest identity/scope/time/generation, physical root/target FileIDs + literal relative components or typed recorded registry exact source/key/value/type/size. No arbitrary path/template/command/import or extra OS reads. Optional actual evidence predicates, Exclude/RequireReview overlay only, no static Candidate/ownership/protection/authority/operation changes.

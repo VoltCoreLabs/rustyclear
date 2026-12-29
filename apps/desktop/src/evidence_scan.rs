@@ -6,9 +6,10 @@ use gpui::{ScrollHandle, UniformListScrollHandle};
 use rustyclear_domain::{
     ApplicationId, CandidateId, EvidenceCoverage, EvidenceFileOriginCoverage, EvidenceFileScope,
     EvidenceMsiComponent, EvidenceMsiCoverage, EvidenceMsiRegistryCoverage,
-    EvidenceMsiRegistryScope, EvidenceMsiScope, EvidenceObjectKind, EvidenceOriginCoverage,
-    EvidenceProgress, EvidenceScanId, EvidenceScanMode, EvidenceScanResult, EvidenceShortcutHint,
-    FileIdentity, IdentityKey, MAX_EVIDENCE_OBJECTS, ObjectLocation, WindowsText,
+    EvidenceMsiRegistryScope, EvidenceMsiScope, EvidenceMsiServiceCoverage,
+    EvidenceMsiServiceScope, EvidenceObjectKind, EvidenceOriginCoverage, EvidenceProgress,
+    EvidenceScanId, EvidenceScanMode, EvidenceScanResult, EvidenceShortcutHint, FileIdentity,
+    IdentityKey, MAX_EVIDENCE_OBJECTS, ObjectLocation, WindowsText,
 };
 use rustyclear_storage::{EvidencePrepareRequest, EvidenceScanAnchor, PlanVersion};
 use std::{
@@ -36,6 +37,7 @@ pub(crate) struct EvidenceScopeHint {
     pub file_scope: EvidenceFileScope,
     pub msi_scope: EvidenceMsiScope,
     pub msi_registry_scope: EvidenceMsiRegistryScope,
+    pub msi_service_scope: EvidenceMsiServiceScope,
     pub msi_eligible: Option<IdentityKey>,
     pub msi_selected: Option<IdentityKey>,
     pub shortcut_hints: Vec<EvidenceShortcutHint>,
@@ -57,6 +59,7 @@ pub(crate) type EvidenceConsentStamp = (
     EvidenceFileScope,
     EvidenceMsiScope,
     EvidenceMsiRegistryScope,
+    EvidenceMsiServiceScope,
 );
 pub(crate) fn mode_stamp_matches(
     current: EvidenceConsentStamp,
@@ -73,6 +76,18 @@ pub(crate) fn retained_msi_registry_scope(
 ) -> EvidenceMsiRegistryScope {
     if msi_scope == EvidenceMsiScope::NotRequested {
         EvidenceMsiRegistryScope::NotRequested
+    } else {
+        previous
+    }
+}
+
+/// A dependent SCM mode is never enabled implicitly after MSI is deselected.
+pub(crate) fn retained_msi_service_scope(
+    msi_scope: EvidenceMsiScope,
+    previous: EvidenceMsiServiceScope,
+) -> EvidenceMsiServiceScope {
+    if msi_scope == EvidenceMsiScope::NotRequested {
+        EvidenceMsiServiceScope::NotRequested
     } else {
         previous
     }
@@ -324,6 +339,7 @@ pub(crate) struct EvidenceSession {
     pub file_origin_coverage: Vec<EvidenceFileOriginCoverage>,
     pub msi_progress: Option<EvidenceMsiCoverage>,
     pub msi_registry_progress: Option<EvidenceMsiRegistryCoverage>,
+    pub msi_service_progress: Option<EvidenceMsiServiceCoverage>,
     pub result: Option<EvidenceScanResult>,
     pub rule_evaluation: RuleEvaluationState,
     pub totals: EvidenceFileTotals,
@@ -353,6 +369,7 @@ impl EvidenceSession {
             file_origin_coverage: Vec::new(),
             msi_progress: None,
             msi_registry_progress: None,
+            msi_service_progress: None,
             result: None,
             rule_evaluation: RuleEvaluationState::NotRequested,
             totals: EvidenceFileTotals::default(),
@@ -378,6 +395,7 @@ impl EvidenceSession {
         self.file_origin_coverage.clear();
         self.msi_progress = None;
         self.msi_registry_progress = None;
+        self.msi_service_progress = None;
         self.result = None;
         self.rule_evaluation = RuleEvaluationState::NotRequested;
         self.totals = EvidenceFileTotals::default();
@@ -469,6 +487,12 @@ impl EvidenceSession {
                     *previous = event;
                 } else {
                     self.coverage.push(event);
+                }
+            }
+            EvidenceProgress::MsiService(event) => {
+                if self.scope.msi_service_scope == EvidenceMsiServiceScope::SelectedMachineServices
+                {
+                    self.msi_service_progress = Some(event);
                 }
             }
             EvidenceProgress::MsiRegistry(event) => {
@@ -634,6 +658,7 @@ impl EvidenceState {
                     session.scope.file_scope,
                     session.scope.msi_scope,
                     session.scope.msi_registry_scope,
+                    session.scope.msi_service_scope,
                 ),
                 (
                     generation,
@@ -641,6 +666,7 @@ impl EvidenceState {
                     request.file_scope,
                     request.msi_scope,
                     request.msi_registry_scope,
+                    request.msi_service_scope,
                 ),
             )
         {
@@ -694,6 +720,7 @@ impl EvidenceState {
                     && anchor.scope().file_scope == session.scope.file_scope
                     && anchor.scope().msi_scope == session.scope.msi_scope
                     && anchor.scope().msi_registry_scope == session.scope.msi_registry_scope
+                    && anchor.scope().msi_service_scope == session.scope.msi_service_scope
                     && anchor
                         .scope()
                         .msi_binding
@@ -806,6 +833,7 @@ impl EvidenceState {
                     && result.file_scope == session.scope.file_scope
                     && result.msi_scope == session.scope.msi_scope
                     && result.msi_registry_scope == session.scope.msi_registry_scope
+                    && result.msi_service_scope == session.scope.msi_service_scope
                     && result.application_id == session.binding.target.application_id
                     && result.rows.len() <= MAX_EVIDENCE_OBJECTS
                     && !result.coverage.iter().any(|row| {
@@ -842,6 +870,7 @@ impl EvidenceState {
         session.file_origin_coverage = result.file_origin_coverage.clone();
         session.msi_progress = result.msi.as_ref().map(|report| report.coverage);
         session.msi_registry_progress = result.msi_registry.as_ref().map(|report| report.coverage);
+        session.msi_service_progress = result.msi_services.as_ref().map(|report| report.coverage);
         session.phase = EvidencePhase::Saving;
         Some(EvidenceCommitJob {
             generation: completion.generation,
@@ -869,6 +898,7 @@ impl EvidenceState {
                     && result.file_scope == session.scope.file_scope
                     && result.msi_scope == session.scope.msi_scope
                     && result.msi_registry_scope == session.scope.msi_registry_scope
+                    && result.msi_service_scope == session.scope.msi_service_scope
                     && result.application_id == session.binding.target.application_id =>
             {
                 session.coverage = result.coverage.clone();
@@ -877,6 +907,8 @@ impl EvidenceState {
                 session.msi_progress = result.msi.as_ref().map(|report| report.coverage);
                 session.msi_registry_progress =
                     result.msi_registry.as_ref().map(|report| report.coverage);
+                session.msi_service_progress =
+                    result.msi_services.as_ref().map(|report| report.coverage);
                 session.phase = EvidencePhase::Ready;
                 session.totals = EvidenceFileTotals::from_result(&result);
                 session.result = Some(result);
@@ -1104,23 +1136,46 @@ mod tests {
         use EvidenceScanMode::{ExpandedRegistry, Quick};
         let off = EvidenceMsiRegistryScope::NotRequested;
         let on = EvidenceMsiRegistryScope::SelectedSharedKeyContexts;
-        let stamp = (4, Quick, InstallTreeOnly, NotRequested, off);
+        let service_off = EvidenceMsiServiceScope::NotRequested;
+        let service_on = EvidenceMsiServiceScope::SelectedMachineServices;
+        let stamp = (4, Quick, InstallTreeOnly, NotRequested, off, service_off);
         assert!(mode_stamp_matches(stamp, stamp));
         assert!(!mode_stamp_matches(
             stamp,
-            (5, Quick, InstallTreeOnly, NotRequested, off)
+            (5, Quick, InstallTreeOnly, NotRequested, off, service_off)
         ));
         assert!(!mode_stamp_matches(
             stamp,
-            (4, ExpandedRegistry, InstallTreeOnly, NotRequested, off)
+            (
+                4,
+                ExpandedRegistry,
+                InstallTreeOnly,
+                NotRequested,
+                off,
+                service_off
+            )
         ));
         assert!(!mode_stamp_matches(
             stamp,
-            (4, Quick, ExpandedVerifiedFiles, NotRequested, off)
+            (
+                4,
+                Quick,
+                ExpandedVerifiedFiles,
+                NotRequested,
+                off,
+                service_off
+            )
         ));
         assert!(!mode_stamp_matches(
             stamp,
-            (4, Quick, InstallTreeOnly, SelectedProductComponents, off)
+            (
+                4,
+                Quick,
+                InstallTreeOnly,
+                SelectedProductComponents,
+                off,
+                service_off
+            )
         ));
         let cleared = retained_msi_registry_scope(NotRequested, on);
         assert_eq!(cleared, off);
@@ -1132,10 +1187,41 @@ mod tests {
             retained_msi_registry_scope(SelectedProductComponents, on),
             on
         );
-        let selected = (5, Quick, InstallTreeOnly, SelectedProductComponents, off);
+        let service_cleared = retained_msi_service_scope(NotRequested, service_on);
+        assert_eq!(service_cleared, service_off);
+        assert_eq!(
+            retained_msi_service_scope(SelectedProductComponents, service_cleared),
+            service_off
+        );
+        let selected = (
+            5,
+            Quick,
+            InstallTreeOnly,
+            SelectedProductComponents,
+            off,
+            service_off,
+        );
         assert!(!mode_stamp_matches(
             selected,
-            (5, Quick, InstallTreeOnly, SelectedProductComponents, on)
+            (
+                5,
+                Quick,
+                InstallTreeOnly,
+                SelectedProductComponents,
+                on,
+                service_off
+            )
+        ));
+        assert!(!mode_stamp_matches(
+            selected,
+            (
+                5,
+                Quick,
+                InstallTreeOnly,
+                SelectedProductComponents,
+                off,
+                service_on
+            )
         ));
     }
 

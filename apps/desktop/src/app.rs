@@ -6,10 +6,10 @@ use gpui::{
 };
 use rustyclear_domain::{
     ApplicationId, CandidateId, EvidenceDeclaredRoot, EvidenceExecutableHint, EvidenceFileOrigin,
-    EvidenceFileScope, EvidenceMsiRegistryScope, EvidenceMsiScope, EvidenceObjectKind,
-    EvidenceScanMode, IdentityKey, MAX_EVIDENCE_COMPETING_ROOTS, MAX_EVIDENCE_PATH_UNITS,
-    MsiContext, ObjectLocation, OperationId, RegistryHive, RegistryValueName, RegistryView,
-    RuleEffect, RuleId, validate_shortcut_hints,
+    EvidenceFileScope, EvidenceMsiRegistryScope, EvidenceMsiScope, EvidenceMsiServiceScope,
+    EvidenceObjectKind, EvidenceScanMode, IdentityKey, MAX_EVIDENCE_COMPETING_ROOTS,
+    MAX_EVIDENCE_PATH_UNITS, MsiContext, ObjectLocation, OperationId, RegistryHive,
+    RegistryValueName, RegistryView, RuleEffect, RuleId, validate_shortcut_hints,
 };
 use rustyclear_engine::{
     inventory::{DiscoverySource, SourceStatus},
@@ -34,6 +34,7 @@ use crate::{
     evidence_scan::{
         EvidenceBinding, EvidenceConsentStamp, EvidenceFilter, EvidenceNativeJob, EvidencePhase,
         EvidenceScopeHint, EvidenceState, mode_stamp_matches, retained_msi_registry_scope,
+        retained_msi_service_scope,
     },
     helper_diagnostics::HelperDiagnostics,
     history_state::{HistoryRequest, HistoryView},
@@ -130,6 +131,7 @@ pub(super) enum Command {
     SelectEvidenceFileScope(u64, EvidenceFileScope),
     SelectEvidenceMsiScope(u64, EvidenceMsiScope),
     SelectEvidenceMsiRegistryScope(u64, EvidenceMsiRegistryScope),
+    SelectEvidenceMsiServiceScope(u64, EvidenceMsiServiceScope),
     CancelEvidence(u64),
     ResetEvidence(u64),
     BackEvidence(u64),
@@ -219,6 +221,7 @@ pub(super) struct Desktop {
     pub evidence_file_scope_focus: [FocusHandle; 2],
     pub evidence_msi_scope_focus: [FocusHandle; 2],
     pub evidence_msi_registry_scope_focus: [FocusHandle; 2],
+    pub evidence_msi_service_scope_focus: [FocusHandle; 2],
     pub evidence_msi_focus: FocusHandle,
     pub evidence_msi_coverage_focus: FocusHandle,
     pub evidence_msi_list_focus: FocusHandle,
@@ -419,7 +422,7 @@ impl Desktop {
             rules_confirm_focus: cx.focus_handle().tab_index(49).tab_stop(true),
             evidence_open_focus: cx.focus_handle().tab_index(7).tab_stop(true),
             evidence_back_focus: cx.focus_handle().tab_index(5).tab_stop(true),
-            evidence_start_focus: cx.focus_handle().tab_index(14).tab_stop(true),
+            evidence_start_focus: cx.focus_handle().tab_index(16).tab_stop(true),
             evidence_mode_focus: std::array::from_fn(|i| {
                 cx.focus_handle().tab_index(6 + i as isize).tab_stop(true)
             }),
@@ -431,6 +434,9 @@ impl Desktop {
             }),
             evidence_msi_registry_scope_focus: std::array::from_fn(|i| {
                 cx.focus_handle().tab_index(12 + i as isize).tab_stop(true)
+            }),
+            evidence_msi_service_scope_focus: std::array::from_fn(|i| {
+                cx.focus_handle().tab_index(14 + i as isize).tab_stop(true)
             }),
             evidence_msi_focus: cx.focus_handle().tab_index(7).tab_stop(true),
             evidence_msi_coverage_focus: cx.focus_handle().tab_index(8).tab_stop(true),
@@ -645,6 +651,7 @@ impl Desktop {
                     | Command::SelectEvidenceFileScope(_, _)
                     | Command::SelectEvidenceMsiScope(_, _)
                     | Command::SelectEvidenceMsiRegistryScope(_, _)
+                    | Command::SelectEvidenceMsiServiceScope(_, _)
                     | Command::CancelEvidence(_)
                     | Command::ResetEvidence(_)
                     | Command::BackEvidence(_)
@@ -856,6 +863,9 @@ impl Desktop {
             }
             Command::SelectEvidenceMsiScope(generation, msi_scope) => {
                 self.select_evidence_msi_scope(generation, msi_scope, window, cx)
+            }
+            Command::SelectEvidenceMsiServiceScope(generation, scope) => {
+                self.select_evidence_msi_service_scope(generation, scope, window, cx)
             }
             Command::SelectEvidenceMsiRegistryScope(generation, scope) => {
                 self.select_evidence_msi_registry_scope(generation, scope, window, cx)
@@ -1575,9 +1585,11 @@ impl Desktop {
         file_scope: EvidenceFileScope,
         msi_scope: EvidenceMsiScope,
         msi_registry_scope: EvidenceMsiRegistryScope,
+        msi_service_scope: EvidenceMsiServiceScope,
     ) -> Option<(EvidencePrepareRequest, EvidenceScopeHint)> {
         if msi_scope == EvidenceMsiScope::NotRequested
-            && msi_registry_scope != EvidenceMsiRegistryScope::NotRequested
+            && (msi_registry_scope != EvidenceMsiRegistryScope::NotRequested
+                || msi_service_scope != EvidenceMsiServiceScope::NotRequested)
         {
             return None;
         }
@@ -1587,6 +1599,17 @@ impl Desktop {
             EvidenceMsiScope::NotRequested => None,
             EvidenceMsiScope::SelectedProductComponents => Some(msi_eligible.clone()?),
         };
+        if msi_service_scope == EvidenceMsiServiceScope::SelectedMachineServices
+            && !matches!(
+                msi_selected.as_ref(),
+                Some(IdentityKey::Msi {
+                    context: MsiContext::Machine,
+                    ..
+                })
+            )
+        {
+            return None;
+        }
         let mut competing = Vec::new();
         let mut path_units = 0usize;
         let mut overflow = false;
@@ -1682,6 +1705,7 @@ impl Desktop {
             file_scope,
             msi_scope,
             msi_registry_scope,
+            msi_service_scope,
             msi_eligible,
             msi_selected: msi_selected.clone(),
             shortcut_hints: shortcut_hints.clone(),
@@ -1715,6 +1739,7 @@ impl Desktop {
                 file_scope,
                 msi_scope,
                 msi_registry_scope,
+                msi_service_scope,
                 msi_selected,
                 shortcut_hints,
                 shortcut_hints_limited,
@@ -1742,6 +1767,7 @@ impl Desktop {
             EvidenceFileScope::InstallTreeOnly,
             EvidenceMsiScope::NotRequested,
             EvidenceMsiRegistryScope::NotRequested,
+            EvidenceMsiServiceScope::NotRequested,
         ) else {
             return;
         };
@@ -1920,7 +1946,7 @@ impl Desktop {
         let Some(binding) = self.evidence_binding() else {
             return;
         };
-        let Some((file_scope, msi_scope, msi_registry_scope)) = self
+        let Some((file_scope, msi_scope, msi_registry_scope, msi_service_scope)) = self
             .evidence
             .active
             .as_ref()
@@ -1932,14 +1958,20 @@ impl Desktop {
                     session.scope.file_scope,
                     session.scope.msi_scope,
                     session.scope.msi_registry_scope,
+                    session.scope.msi_service_scope,
                 )
             })
         else {
             return;
         };
-        let Some((_, scope)) =
-            self.evidence_inputs(&binding, mode, file_scope, msi_scope, msi_registry_scope)
-        else {
+        let Some((_, scope)) = self.evidence_inputs(
+            &binding,
+            mode,
+            file_scope,
+            msi_scope,
+            msi_registry_scope,
+            msi_service_scope,
+        ) else {
             return;
         };
         if self.evidence.select_mode(generation, scope) {
@@ -1960,7 +1992,7 @@ impl Desktop {
         let Some(binding) = self.evidence_binding() else {
             return;
         };
-        let Some((mode, msi_scope, msi_registry_scope)) = self
+        let Some((mode, msi_scope, msi_registry_scope, msi_service_scope)) = self
             .evidence
             .active
             .as_ref()
@@ -1972,14 +2004,20 @@ impl Desktop {
                     session.scope.mode,
                     session.scope.msi_scope,
                     session.scope.msi_registry_scope,
+                    session.scope.msi_service_scope,
                 )
             })
         else {
             return;
         };
-        let Some((_, scope)) =
-            self.evidence_inputs(&binding, mode, file_scope, msi_scope, msi_registry_scope)
-        else {
+        let Some((_, scope)) = self.evidence_inputs(
+            &binding,
+            mode,
+            file_scope,
+            msi_scope,
+            msi_registry_scope,
+            msi_service_scope,
+        ) else {
             return;
         };
         if self.evidence.select_mode(generation, scope) {
@@ -2001,7 +2039,7 @@ impl Desktop {
         let Some(binding) = self.evidence_binding() else {
             return;
         };
-        let Some((mode, file_scope, previous_registry_scope)) = self
+        let Some((mode, file_scope, previous_registry_scope, previous_service_scope)) = self
             .evidence
             .active
             .as_ref()
@@ -2013,15 +2051,22 @@ impl Desktop {
                     session.scope.mode,
                     session.scope.file_scope,
                     session.scope.msi_registry_scope,
+                    session.scope.msi_service_scope,
                 )
             })
         else {
             return;
         };
         let msi_registry_scope = retained_msi_registry_scope(msi_scope, previous_registry_scope);
-        let Some((_, scope)) =
-            self.evidence_inputs(&binding, mode, file_scope, msi_scope, msi_registry_scope)
-        else {
+        let msi_service_scope = retained_msi_service_scope(msi_scope, previous_service_scope);
+        let Some((_, scope)) = self.evidence_inputs(
+            &binding,
+            mode,
+            file_scope,
+            msi_scope,
+            msi_registry_scope,
+            msi_service_scope,
+        ) else {
             return;
         };
         if self.evidence.select_mode(generation, scope) {
@@ -2043,7 +2088,7 @@ impl Desktop {
         let Some(binding) = self.evidence_binding() else {
             return;
         };
-        let Some((mode, file_scope, msi_scope)) = self
+        let Some((mode, file_scope, msi_scope, msi_service_scope)) = self
             .evidence
             .active
             .as_ref()
@@ -2055,20 +2100,74 @@ impl Desktop {
                     session.scope.mode,
                     session.scope.file_scope,
                     session.scope.msi_scope,
+                    session.scope.msi_service_scope,
                 )
             })
         else {
             return;
         };
-        let Some((_, scope)) =
-            self.evidence_inputs(&binding, mode, file_scope, msi_scope, msi_registry_scope)
-        else {
+        let Some((_, scope)) = self.evidence_inputs(
+            &binding,
+            mode,
+            file_scope,
+            msi_scope,
+            msi_registry_scope,
+            msi_service_scope,
+        ) else {
             return;
         };
         if self.evidence.select_mode(generation, scope) {
             window.focus(
                 &self.evidence_msi_registry_scope_focus[usize::from(
                     msi_registry_scope == EvidenceMsiRegistryScope::SelectedSharedKeyContexts,
+                )],
+            );
+            cx.notify();
+        }
+    }
+    fn select_evidence_msi_service_scope(
+        &mut self,
+        generation: u64,
+        msi_service_scope: EvidenceMsiServiceScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.validate_evidence_target();
+        let Some(binding) = self.evidence_binding() else {
+            return;
+        };
+        let Some((mode, file_scope, msi_scope, msi_registry_scope)) = self
+            .evidence
+            .active
+            .as_ref()
+            .filter(|session| {
+                self.evidence.generation() == generation && session.phase == EvidencePhase::Consent
+            })
+            .map(|session| {
+                (
+                    session.scope.mode,
+                    session.scope.file_scope,
+                    session.scope.msi_scope,
+                    session.scope.msi_registry_scope,
+                )
+            })
+        else {
+            return;
+        };
+        let Some((_, scope)) = self.evidence_inputs(
+            &binding,
+            mode,
+            file_scope,
+            msi_scope,
+            msi_registry_scope,
+            msi_service_scope,
+        ) else {
+            return;
+        };
+        if self.evidence.select_mode(generation, scope) {
+            window.focus(
+                &self.evidence_msi_service_scope_focus[usize::from(
+                    msi_service_scope == EvidenceMsiServiceScope::SelectedMachineServices,
                 )],
             );
             cx.notify();
@@ -2085,6 +2184,7 @@ impl Desktop {
             EvidenceFileScope::InstallTreeOnly,
             EvidenceMsiScope::NotRequested,
             EvidenceMsiRegistryScope::NotRequested,
+            EvidenceMsiServiceScope::NotRequested,
         ) else {
             return;
         };
@@ -2099,7 +2199,8 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (generation, mode, file_scope, msi_scope, msi_registry_scope) = stamp;
+        let (generation, mode, file_scope, msi_scope, msi_registry_scope, msi_service_scope) =
+            stamp;
         if !window.is_window_active()
             || self.rules.busy()
             || self.evidence.generation() != generation
@@ -2118,15 +2219,21 @@ impl Desktop {
                     session.scope.file_scope,
                     session.scope.msi_scope,
                     session.scope.msi_registry_scope,
+                    session.scope.msi_service_scope,
                 ),
                 stamp,
             ) || session.phase != EvidencePhase::Consent
         }) {
             return;
         }
-        let Some((request, scope)) =
-            self.evidence_inputs(&binding, mode, file_scope, msi_scope, msi_registry_scope)
-        else {
+        let Some((request, scope)) = self.evidence_inputs(
+            &binding,
+            mode,
+            file_scope,
+            msi_scope,
+            msi_registry_scope,
+            msi_service_scope,
+        ) else {
             return;
         };
         if self

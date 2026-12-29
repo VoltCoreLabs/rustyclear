@@ -4,6 +4,7 @@
 mod coverage;
 mod details;
 mod registry;
+mod service;
 mod table;
 
 pub use coverage::msi_coverage_panel;
@@ -11,6 +12,11 @@ pub use details::msi_component_details;
 pub use registry::{
     MsiRegistryCoverageData, MsiRegistryKeyData, MsiRegistryOrigin, MsiRegistryOutcome,
     MsiRegistryRelationData, msi_registry_context_panel, msi_registry_coverage_panel,
+};
+pub use service::{
+    MsiServiceAccount, MsiServiceCoverageData, MsiServiceNodeData, MsiServiceOutcome,
+    MsiServiceRelationData, MsiServiceStart, MsiServiceState, MsiTaskAnchorAvailability,
+    msi_service_context_panel, msi_service_coverage_panel,
 };
 pub use table::{msi_component_row, msi_components_table};
 

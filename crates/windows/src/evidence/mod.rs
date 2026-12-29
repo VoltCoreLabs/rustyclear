@@ -204,6 +204,7 @@ pub fn scan_selected_app(
         EvidenceCoverage, EvidenceCoverageStatus, EvidenceFileOrigin, EvidenceFileOriginCoverage,
         EvidenceMsiCoverage, EvidenceMsiNativeSummary, EvidenceMsiRegistryCoverage,
         EvidenceMsiRegistryNativeSummary, EvidenceMsiRegistryScope, EvidenceMsiScope,
+        EvidenceMsiServiceCoverage, EvidenceMsiServiceNativeSummary, EvidenceMsiServiceScope,
         EvidenceOrigin, EvidenceOriginCoverage, EvidenceOriginReason, EvidenceSourceKind,
     };
     EvidenceNativeSummary {
@@ -228,6 +229,26 @@ pub fn scan_selected_app(
                             eligible: 0,
                             emitted: 0,
                             metadata_attempts: 0,
+                            issues: 0,
+                        },
+                        observations: vec![],
+                    }),
+                services: (request.msi_service_scope
+                    == EvidenceMsiServiceScope::SelectedMachineServices)
+                    .then(|| EvidenceMsiServiceNativeSummary {
+                        coverage: EvidenceMsiServiceCoverage {
+                            status: EvidenceCoverageStatus::Unavailable,
+                            reason: if request.msi_binding.is_none() {
+                                EvidenceOriginReason::NoExactAnchor
+                            } else {
+                                EvidenceOriginReason::Unsupported
+                            },
+                            components: 0,
+                            service_locators: 0,
+                            eligible: 0,
+                            locator_attempts: 0,
+                            emitted: 0,
+                            api_attempts: 0,
                             issues: 0,
                         },
                         observations: vec![],
