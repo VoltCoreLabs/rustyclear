@@ -385,6 +385,24 @@ fn compare_bytes(
     buffer.fill(0); // no persistent content buffer
     Ok(&digest == expected)
 }
+/// Only the separately authorized isolated fixture exercises the exact
+/// production byte comparison on its own synthetic payload handle.
+#[cfg(all(windows, test))]
+pub(super) fn fixture_compare_bytes(
+    reader: &mut impl Read,
+    bytes: u64,
+    expected: &[u8; 32],
+    mut active: impl FnMut() -> bool,
+) -> bool {
+    compare_bytes(reader, bytes, expected, || {
+        if active() {
+            Ok(())
+        } else {
+            Err(Failure::Limit)
+        }
+    })
+    .is_ok_and(|matched| matched)
+}
 fn observe_vault(cancel: &AtomicBool) -> Result<VaultObservation, Failure> {
     let budget = Budget::new(cancel)?;
     let vault = Vault::open(&budget, None)?;

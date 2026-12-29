@@ -85,6 +85,8 @@ enum Access {
     ShortcutRead,
     PortableHeaderRead,
     QuarantineRead,
+    #[cfg(all(windows, test))]
+    FixtureRead,
 }
 #[derive(Clone, Copy)]
 enum NativeOpenFailure {
@@ -146,9 +148,13 @@ fn open_native_checked(
             Access::ShortcutRead => 0x1, // FILE_READ_DATA on independently observed .lnk
             Access::PortableHeaderRead => 0x1, // exact separately consented EXE header
             Access::QuarantineRead => 0x1, // exact receipt-bound vault payload only
+            #[cfg(all(windows, test))]
+            Access::FixtureRead => 0x1, // controlled synthetic test only
         };
     let sharing = match access {
         Access::ShortcutRead | Access::PortableHeaderRead | Access::QuarantineRead => 0x1,
+        #[cfg(all(windows, test))]
+        Access::FixtureRead => 0x1,
         _ => SHARE_READ_WRITE_NO_DELETE,
     };
     // SAFETY: documented NtCreateFile existing-only, type-neutral FILE_OPEN_REPARSE_POINT,
@@ -767,3 +773,6 @@ impl ShortcutContent {
         Some(bytes)
     }
 }
+
+#[cfg(all(windows, test))]
+mod quarantine_fixture;

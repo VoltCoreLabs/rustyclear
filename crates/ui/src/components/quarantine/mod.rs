@@ -3,11 +3,16 @@
 //! Only the owning screen may request a separately consented copy verification.
 
 mod detail;
+mod lifecycle;
 mod policy;
 mod table;
 mod verification;
 
 pub use detail::quarantine_detail_panel;
+pub use lifecycle::{
+    QuarantineFileLifecycleData, QuarantineRestoreCopyDisposition, QuarantineRestoreCopyIntentData,
+    QuarantineRestoreCopyOutcomeData,
+};
 pub use policy::quarantine_policy_panel;
 pub use table::{quarantine_row, quarantine_table};
 pub use verification::quarantine_verify_consent_panel;
@@ -213,6 +218,8 @@ pub struct QuarantineRowData {
     pub status: QuarantineManifestStatus,
     /// The linked durable BackUp step remains unresolved, independently of receipt.
     pub journal_unresolved: bool,
+    /// Recorded separate-copy intent is unresolved, independent of BackUp.
+    pub restore_unresolved: bool,
     pub expected_bytes: u64,
     pub recorded_bytes: Option<u64>,
     pub created_at: SharedString,
@@ -266,6 +273,7 @@ pub struct QuarantineDetailData {
     pub source: QuarantineSourceDisposition,
     pub restore_result: QuarantineRestoreResult,
     pub events: Vec<QuarantineEventData>,
+    pub file_lifecycle: Option<QuarantineFileLifecycleData>,
 }
 
 #[derive(Clone, Copy)]

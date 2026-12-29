@@ -12,15 +12,18 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rustyclear_domain::{
     ApplicationId, ApplicationScope, MAX_QUARANTINE_ITEMS, MAX_QUARANTINE_PAYLOAD_BYTES,
     OperationHeader, OperationId, OperationPhaseTransition, OperationStatus, Plan, PlanAction,
-    PlanId, PlanMode, PlanRevision, PlanTarget, QuarantineEvent, QuarantineEventKind, QuarantineId,
-    QuarantineManifest, QuarantinePayloadReceipt, QuarantineQuota, QuarantineRecord,
-    QuarantineRetention, QuarantineSettings, QuarantineSourceDisposition, QuarantineStatus,
-    RestoreResult, StepIntent, StepKey, StepOutcome, TimestampMs, UserSid,
+    PlanId, PlanMode, PlanRevision, PlanTarget, QuarantineEvent, QuarantineEventKind,
+    QuarantineFileLifecycle, QuarantineId, QuarantineManifest, QuarantinePayloadReceipt,
+    QuarantineQuota, QuarantineRecord, QuarantineRetention, QuarantineSettings,
+    QuarantineSourceDisposition, QuarantineStatus, RestoreResult, StepIntent, StepKey, StepOutcome,
+    TimestampMs, UserSid,
 };
 use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+mod file_lifecycle;
 
 const PAGE_MAX: u32 = 100;
 const MAX_MANIFEST_RECORD: usize = 524_288;
@@ -43,6 +46,7 @@ pub struct QuarantineListEntry {
     pub expires_at: Option<TimestampMs>,
     pub expiry: QuarantineExpiryStatus,
     pub journal_unresolved: bool,
+    pub restore_unresolved: bool,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QuarantineAccounting {
@@ -77,6 +81,7 @@ pub struct QuarantineCatalogPage {
 pub struct QuarantineDetail {
     pub entry: QuarantineListEntry,
     pub events: Vec<QuarantineEvent>,
+    pub file_lifecycle: Option<QuarantineFileLifecycle>,
 }
 /// Private-construction inspection packet from the exact selected record;
 /// native code must independently compare the actual current owner before
@@ -499,7 +504,13 @@ fn list_entry(
     record: QuarantineRecord,
     now: Option<TimestampMs>,
     journal_unresolved: bool,
+    file_lifecycle: Option<&QuarantineFileLifecycle>,
 ) -> Result<QuarantineListEntry, StorageError> {
+    let restore_unresolved =
+        file_lifecycle.is_some_and(QuarantineFileLifecycle::restore_unresolved);
+    let latest_recorded = file_lifecycle.map_or(record.updated_at, |life| {
+        record.updated_at.max(life.latest_recorded_at())
+    });
     let name: String = sql(
         "quarantine_recorded_name",
         connection.query_row(
@@ -514,11 +525,14 @@ fn list_entry(
     let expires_at = record
         .expires_at()
         .map_err(|_| StorageError::CorruptDatabase)?;
-    let expiry = if record.status != QuarantineStatus::Verified || journal_unresolved {
+    let expiry = if record.status != QuarantineStatus::Verified
+        || journal_unresolved
+        || restore_unresolved
+    {
         QuarantineExpiryStatus::BlockedUnresolved
     } else if let Some(expires) = expires_at {
         match now {
-            Some(now) if now >= record.updated_at => {
+            Some(now) if now >= latest_recorded => {
                 if now >= expires {
                     QuarantineExpiryStatus::Due
                 } else {
@@ -536,6 +550,7 @@ fn list_entry(
         expires_at,
         expiry,
         journal_unresolved,
+        restore_unresolved,
     })
 }
 fn accounting(connection: &Connection) -> Result<QuarantineAccounting, StorageError> {
@@ -703,7 +718,14 @@ impl Store {
         let mut rows = Vec::new();
         for id in ids {
             let (record, _, unresolved) = read_record(&txn, id, watermark)?;
-            rows.push(list_entry(&txn, record, now, unresolved)?);
+            let file_lifecycle = file_lifecycle::read(&txn, &record, watermark)?;
+            rows.push(list_entry(
+                &txn,
+                record,
+                now,
+                unresolved,
+                file_lifecycle.as_ref(),
+            )?);
         }
         let next = if more {
             rows.last().map(|row| QuarantineCursor {
@@ -730,9 +752,20 @@ impl Store {
         )?;
         let (_, watermark) = read_settings(&txn)?;
         let (record, events, unresolved) = read_record(&txn, id, watermark)?;
-        let entry = list_entry(&txn, record, wall_now(), unresolved)?;
+        let file_lifecycle = file_lifecycle::read(&txn, &record, watermark)?;
+        let entry = list_entry(
+            &txn,
+            record,
+            wall_now(),
+            unresolved,
+            file_lifecycle.as_ref(),
+        )?;
         sql("quarantine_detail_end", txn.commit())?;
-        Ok(QuarantineDetail { entry, events })
+        Ok(QuarantineDetail {
+            entry,
+            events,
+            file_lifecycle,
+        })
     }
     /// A native read-only check can receive only the actually stored receipt
     /// for the selected unchanged entry, not a UI-reconstructed path/digest.
