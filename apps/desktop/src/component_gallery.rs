@@ -9,7 +9,7 @@ use gpui::{
     WindowOptions, actions, div, prelude::*, px, size,
 };
 
-use crate::{
+use rustyclear_ui::{
     assets::{BundledAssets, IconName, IconSize, icon, register_fonts},
     components::{
         ButtonSize, ButtonState, ButtonVariant, HistoryRowData, HistoryState, HistoryTone,

@@ -1,4 +1,6 @@
 mod app;
+#[cfg(all(test, target_os = "windows"))]
+mod component_gallery;
 #[cfg(test)]
 mod fixture;
 mod inventory;
