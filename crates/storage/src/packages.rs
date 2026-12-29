@@ -8,7 +8,7 @@ use crate::{
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rustyclear_domain::{
     MAX_PACKAGE_EXAMINED, MAX_PACKAGE_IDENTITIES, MAX_PACKAGE_RETAINED_TEXT_BYTES,
-    PackageCatalogEntry, PackageCatalogSnapshot, PackageMetadata, PackageScanId, PackageScanResult,
+    PackageCatalogEntry, PackageCatalogSnapshot, PackageMetadata, PackageScanResult,
     PackageScanSummary, RegisteredPackageId, TimestampMs, UserSid,
 };
 use std::{
