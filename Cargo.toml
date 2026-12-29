@@ -1,0 +1,16 @@
+[workspace]
+members = ["apps/desktop", "crates/ui", "crates/windows"]
+default-members = ["apps/desktop"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.101"
+license = "MIT"
+
+[workspace.dependencies]
+gpui = { version = "=0.2.2", default-features = false }
+windows = "=0.61.3"
+rustyclear-ui = { path = "crates/ui" }
+rustyclear-windows = { path = "crates/windows" }

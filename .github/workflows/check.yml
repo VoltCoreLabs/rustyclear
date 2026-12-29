@@ -1,0 +1,41 @@
+name: Windows checks
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Rust / Windows x64
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Prepare Rust stable
+        run: |
+          rustup update stable --no-self-update
+          rustup component add rustfmt clippy --toolchain stable
+      - name: Locate Windows SDK FXC
+        shell: pwsh
+        run: |
+          $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $fxc = Get-ChildItem -LiteralPath $kits -Directory |
+            Where-Object Name -Match '^\d+\.\d+\.\d+\.\d+$' |
+            Sort-Object { [version]$_.Name } -Descending |
+            ForEach-Object { Join-Path $_.FullName 'x64\fxc.exe' } |
+            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+            Select-Object -First 1
+          if (!$fxc) { throw 'Windows SDK x64 FXC was not found' }
+          "GPUI_FXC_PATH=$fxc" | Out-File -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Format
+        run: cargo +stable fmt --all -- --check
+      - name: Clippy
+        run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
+      - name: Build
+        run: cargo +stable build --locked --workspace
+      - name: Test
+        run: cargo +stable test --locked --workspace

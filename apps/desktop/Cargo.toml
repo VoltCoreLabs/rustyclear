@@ -1,0 +1,15 @@
+[package]
+name = "rustyclear-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rustyclear"
+path = "src/main.rs"
+
+[dependencies]
+gpui.workspace = true
+rustyclear-ui.workspace = true
+rustyclear-windows.workspace = true
