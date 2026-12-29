@@ -9,15 +9,19 @@ use crate::{
 use gpui::{Div, ElementId, Window, div, prelude::*, px};
 use rustyclear_domain::{
     EvidenceCoverageStatus, EvidenceMsiComponent, EvidenceMsiContext, EvidenceMsiCoverage,
-    EvidenceMsiKeyPathStatus, EvidenceMsiReport, EvidenceMsiScope, IdentityKey, MsiContext,
+    EvidenceMsiKeyPathStatus, EvidenceMsiRegistryCoverage, EvidenceMsiRegistryOrigin,
+    EvidenceMsiRegistryOutcome, EvidenceMsiRegistryRelation, EvidenceMsiRegistryReport,
+    EvidenceMsiRegistryScope, EvidenceMsiReport, EvidenceMsiScope, IdentityKey, MsiContext,
 };
 use rustyclear_ui::{
     components::{
         ButtonState, ButtonVariant, button,
         evidence::msi::{
             MsiClientCoverageRow, MsiClientRow, MsiComponentDetailsData, MsiComponentRowData,
-            MsiCoverageData, MsiEvidenceContext, MsiKeyPathStatus, msi_component_details,
-            msi_component_row, msi_components_table, msi_coverage_panel,
+            MsiCoverageData, MsiEvidenceContext, MsiKeyPathStatus, MsiRegistryCoverageData,
+            MsiRegistryKeyData, MsiRegistryOrigin, MsiRegistryOutcome, MsiRegistryRelationData,
+            msi_component_details, msi_component_row, msi_components_table, msi_coverage_panel,
+            msi_registry_context_panel, msi_registry_coverage_panel,
         },
     },
     theme::{ColorRole, Palette, Spacing, TextStyle, geometry},
@@ -30,6 +34,12 @@ pub(super) fn scope_label(scope: EvidenceMsiScope) -> &'static str {
     }
 }
 
+pub(super) fn registry_scope_label(scope: EvidenceMsiRegistryScope) -> &'static str {
+    match scope {
+        EvidenceMsiRegistryScope::NotRequested => "MSI-ключи: не запрошены",
+        EvidenceMsiRegistryScope::SelectedSharedKeyContexts => "MSI-ключи: точные контексты",
+    }
+}
 pub(super) fn selected_label(identity: &IdentityKey) -> Option<String> {
     let IdentityKey::Msi {
         product_code,
@@ -71,6 +81,96 @@ pub(super) fn coverage_panel(coverage: &EvidenceMsiCoverage, palette: Palette) -
     )
 }
 
+pub(super) fn registry_coverage_panel(
+    coverage: Option<&EvidenceMsiRegistryCoverage>,
+    palette: Palette,
+) -> Div {
+    let data = coverage.map(|coverage| MsiRegistryCoverageData {
+        status: ui_status(coverage.status),
+        reason: ui_reason(coverage.reason),
+        components: coverage.components,
+        registry_locators: coverage.registry_locators,
+        eligible: coverage.eligible,
+        emitted: coverage.emitted,
+        metadata_attempts: coverage.metadata_attempts,
+        issues: coverage.issues,
+    });
+    msi_registry_coverage_panel(data.as_ref(), palette)
+}
+pub(super) fn registry_report_partial(report: &EvidenceMsiRegistryReport) -> bool {
+    report.coverage.status != EvidenceCoverageStatus::Complete || report.coverage.issues != 0
+}
+fn registry_report(session: &EvidenceSession) -> Option<&EvidenceMsiRegistryReport> {
+    session.result.as_ref()?.msi_registry.as_ref()
+}
+fn registry_relation<'a>(
+    session: &'a EvidenceSession,
+    component: &EvidenceMsiComponent,
+) -> Option<&'a EvidenceMsiRegistryRelation> {
+    registry_report(session)?
+        .relations
+        .iter()
+        .find(|relation| relation.component_code == component.component_code)
+}
+fn registry_outcome(outcome: EvidenceMsiRegistryOutcome) -> MsiRegistryOutcome {
+    match outcome {
+        EvidenceMsiRegistryOutcome::NotChecked => MsiRegistryOutcome::NotChecked,
+        EvidenceMsiRegistryOutcome::NoLocalRegistryLocator => {
+            MsiRegistryOutcome::NoLocalRegistryLocator
+        }
+        EvidenceMsiRegistryOutcome::AmbiguousValue => MsiRegistryOutcome::AmbiguousValue,
+        EvidenceMsiRegistryOutcome::UnsupportedHiveView => MsiRegistryOutcome::UnsupportedHiveView,
+        EvidenceMsiRegistryOutcome::UnapprovedKey => MsiRegistryOutcome::UnapprovedKey,
+        EvidenceMsiRegistryOutcome::LocatorUnavailable => MsiRegistryOutcome::LocatorUnavailable,
+        EvidenceMsiRegistryOutcome::KeyUnavailable => MsiRegistryOutcome::KeyUnavailable,
+        EvidenceMsiRegistryOutcome::KeyChanged => MsiRegistryOutcome::KeyChanged,
+        EvidenceMsiRegistryOutcome::ObservedKey => MsiRegistryOutcome::ObservedKey,
+    }
+}
+fn registry_relation_panel(
+    session: &EvidenceSession,
+    component: &EvidenceMsiComponent,
+    palette: Palette,
+) -> Div {
+    let data = registry_relation(session, component).map(|relation| {
+        let node = if relation.outcome == EvidenceMsiRegistryOutcome::ObservedKey {
+            relation
+                .node_id
+                .and_then(|id| {
+                    registry_report(session)?
+                        .nodes
+                        .iter()
+                        .find(|node| node.id == id)
+                })
+                .map(|node| MsiRegistryKeyData {
+                    origin: match node.key.origin {
+                        EvidenceMsiRegistryOrigin::OwnSoftwareKey => {
+                            MsiRegistryOrigin::OwnSoftwareKey
+                        }
+                        EvidenceMsiRegistryOrigin::MachineAppPathsKey => {
+                            MsiRegistryOrigin::MachineAppPathsKey
+                        }
+                        EvidenceMsiRegistryOrigin::MachineTypeLibKey => {
+                            MsiRegistryOrigin::MachineTypeLibKey
+                        }
+                    },
+                    location: safe_display(&node.key.key.display_lossy()).into(),
+                    last_write: super::filetime_label(node.key.last_write).into(),
+                    subkeys: node.key.subkeys,
+                    values: node.key.values,
+                    existing_object: node.existing_object.is_some(),
+                })
+        } else {
+            None
+        };
+        MsiRegistryRelationData {
+            outcome: registry_outcome(relation.outcome),
+            observed_at: format!("{} UTC", super::utc_label(relation.observed_at.get())).into(),
+            node,
+        }
+    });
+    msi_registry_context_panel(data.as_ref(), palette)
+}
 fn component_partial(component: &EvidenceMsiComponent) -> bool {
     component
         .client_coverage
@@ -84,7 +184,7 @@ pub(super) fn report_partial(report: &EvidenceMsiReport) -> bool {
         || report.components.iter().any(component_partial)
 }
 
-fn row_data(component: &EvidenceMsiComponent) -> MsiComponentRowData {
+fn row_data(session: &EvidenceSession, component: &EvidenceMsiComponent) -> MsiComponentRowData {
     MsiComponentRowData {
         key: ElementId::Uuid(component.component_code),
         title: component.component_code.to_string().into(),
@@ -114,6 +214,8 @@ fn row_data(component: &EvidenceMsiComponent) -> MsiComponentRowData {
             .fold(0u32, u32::saturating_add),
         partial: component_partial(component),
         file_linked: component.file_object.is_some(),
+        registry_context: registry_relation(session, component)
+            .map(|relation| registry_outcome(relation.outcome)),
     }
 }
 
@@ -158,7 +260,7 @@ fn details_data(
             }),
     );
     MsiComponentDetailsData {
-        row: row_data(component),
+        row: row_data(session, component),
         observed_at: format!("{} UTC", super::utc_label(component.observed_at.get())).into(),
         clients,
         coverage: component
@@ -211,7 +313,18 @@ fn inspector(
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .child(msi_component_details(&data, palette)),
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(Spacing::S8.px())
+                        .child(msi_component_details(&data, palette))
+                        .when(
+                            session.scope.msi_registry_scope
+                                == EvidenceMsiRegistryScope::SelectedSharedKeyContexts,
+                            |this| this.child(registry_relation_panel(session, component, palette)),
+                        ),
+                ),
         )
 }
 
@@ -268,6 +381,7 @@ pub(super) fn report_screen(
     }
     if session.show_msi_coverage || report.components.is_empty() {
         let coverage=div().flex().flex_col().gap(Spacing::S8.px()).child(coverage_panel(&report.coverage,palette))
+            .when(session.scope.msi_registry_scope==EvidenceMsiRegistryScope::SelectedSharedKeyContexts,|this|this.child(registry_coverage_panel(registry_report(session).map(|result|&result.coverage),palette)))
             .when(report.components.is_empty(),|this|this.child(TextStyle::Body.apply(div().whitespace_normal().child("Компонентные связи не получены. Смотрите фактический статус покрытия; это не доказывает отсутствие компонентов."))));
         return content
             .when(session.show_msi_coverage, |this| {
@@ -297,6 +411,7 @@ pub(super) fn report_screen(
         "Компонентов: {}. Это связи регистраций, не равенство файлов или право на удаление; в число файловых кандидатов не входят.",
         report.components.len()
     )))).child(control(button("evidence-msi-coverage","Покрытие индекса MSI",ButtonVariant::Secondary,ButtonState::Enabled,palette),&desktop.evidence_msi_coverage_focus,Command::ToggleEvidenceMsiCoverage(generation),cx));
+    content=content.when_some(registry_report(session),|this,report|this.child(TextStyle::Caption.apply(div().whitespace_normal().text_color(palette.color(ColorRole::TextSecondary)).child(format!("Контекстов ключей MSI: {} · подтверждённых связей компонентов: {}. Это не кандидаты удаления.",report.nodes.len(),report.coverage.emitted)))));
     let table = msi_components_table(
         report.components.len(),
         session.msi_scroll.clone(),
@@ -313,7 +428,7 @@ pub(super) fn report_screen(
             range
                 .filter_map(|index| {
                     let component = session.msi_component(index)?;
-                    let row = row_data(component);
+                    let row = row_data(session, component);
                     let focused = session.msi_focused == Some(index)
                         && this.evidence_msi_list_focus.is_focused(window);
                     let selected = session.msi_inspected == Some(index);

@@ -11,11 +11,11 @@ use gpui::{Div, ElementId, Window, div, prelude::*, px};
 use rustyclear_domain::{
     ApplicationScope, DataCategory, EvidenceCoverage, EvidenceCoverageStatus, EvidenceFileOrigin,
     EvidenceFileOriginCoverage, EvidenceFileScope, EvidenceGraphRow, EvidenceKind,
-    EvidenceMsiScope, EvidenceObjectKind, EvidenceOrigin, EvidenceOriginCoverage,
-    EvidenceOriginReason, EvidencePolarity, EvidenceRelationship, EvidenceScanMode,
-    EvidenceShortcutSource, EvidenceSource, EvidenceSourceKind, EvidenceValueRead, ObjectLocation,
-    Ownership, Protection, RegistryHive, RegistryLinkProof, RegistryValueName, RegistryView,
-    RestoreCapability, ReviewSuggestion,
+    EvidenceMsiRegistryScope, EvidenceMsiScope, EvidenceObjectKind, EvidenceOrigin,
+    EvidenceOriginCoverage, EvidenceOriginReason, EvidencePolarity, EvidenceRelationship,
+    EvidenceScanMode, EvidenceShortcutSource, EvidenceSource, EvidenceSourceKind,
+    EvidenceValueRead, ObjectLocation, Ownership, Protection, RegistryHive, RegistryLinkProof,
+    RegistryValueName, RegistryView, RestoreCapability, ReviewSuggestion,
 };
 use rustyclear_ui::{
     assets::IconName,
@@ -79,12 +79,13 @@ pub(super) fn evidence_screen(
             control(
                 start,
                 &desktop.evidence_start_focus,
-                Command::StartEvidence(
+                Command::StartEvidence((
                     generation,
                     session.scope.mode,
                     session.scope.file_scope,
                     session.scope.msi_scope,
-                ),
+                    session.scope.msi_registry_scope,
+                )),
                 cx,
             )
         } else {
@@ -179,12 +180,13 @@ pub(super) fn evidence_screen(
         )
         .child(
             TextStyle::BodyEmphasis.apply(div().whitespace_normal().child(format!(
-                "{} · {} · {} · {} · {}",
+                "{} · {} · {} · {} · {} · {}",
                 safe_display(&session.binding.target.name),
                 scope_label(&session.binding.target.scope),
                 mode_label(session.scope.mode),
                 file_scope_label(session.scope.file_scope),
-                msi::scope_label(session.scope.msi_scope)
+                msi::scope_label(session.scope.msi_scope),
+                msi::registry_scope_label(session.scope.msi_registry_scope)
             ))),
         )
         .when(session.phase==EvidencePhase::Consent && session.scope.file_scope==EvidenceFileScope::ExpandedVerifiedFiles,|this|{
@@ -200,6 +202,9 @@ pub(super) fn evidence_screen(
         .when(session.phase==EvidencePhase::Consent && session.scope.msi_scope==EvidenceMsiScope::SelectedProductComponents,|this|{
             let label=session.scope.msi_selected.as_ref().and_then(msi::selected_label).unwrap_or_else(||"Точная MSI-регистрация не подтверждена".to_owned());
             this.child(TextStyle::Caption.apply(div().whitespace_normal().text_color(palette.color(ColorRole::TextSecondary)).child(format!("{label}. Ограниченный индекс ID и временные коды клиентов в этом контексте для фильтра, затем клиенты подтверждённых компонентов."))))
+        })
+        .when(session.phase==EvidencePhase::Consent && session.scope.msi_registry_scope==EvidenceMsiRegistryScope::SelectedSharedKeyContexts,|this|{
+            this.child(TextStyle::Caption.apply(div().whitespace_normal().text_color(palette.color(ColorRole::TextSecondary)).child("Дополнительно: только точные терминальные ключи по LOCAL-локаторам компонентов выбранного MSI; метаданные, без значений, обхода веток или действий.")))
         });
     if session.show_msi && session.phase == EvidencePhase::Ready {
         return screen.child(msi::report_screen(
@@ -259,6 +264,7 @@ pub(super) fn evidence_screen(
             .when(session.phase==EvidencePhase::Consent,|this|this.child(scope_summary(desktop,session,generation,palette,cx)))
             .when(!coverage.is_empty(),|this|this.child(evidence_coverage(&coverage,palette)))
             .when_some(session.msi_progress.as_ref(),|this,coverage|this.child(msi::coverage_panel(coverage,palette)))
+            .when_some(session.msi_registry_progress.as_ref(),|this,coverage|this.child(msi::registry_coverage_panel(Some(coverage),palette)))
             .when_some(session.message.as_ref(),|this,message|this.child(TextStyle::Caption.apply(div().text_color(palette.color(ColorRole::TextSecondary)).child(message.clone()))))
             .when(session.phase==EvidencePhase::Saving,|this|this.child(TextStyle::Caption.apply(div().child("Объекты не изменяются. Если выйти сейчас, переданная на сохранение запись метаданных в локальную базу может завершиться."))))
             .when(desktop.evidence.busy()&&matches!(session.phase,EvidencePhase::Consent|EvidencePhase::Invalidated),|this|this.child(TextStyle::Caption.apply(div().child("Предыдущий запрос ещё завершается. Его устаревшие сведения не будут показаны; начатая локальная транзакция не отзывается."))));
@@ -516,6 +522,17 @@ fn scope_summary(
             })
         ))
         .child(TextStyle::BodyEmphasis.apply(div().child(msi::scope_label(session.scope.msi_scope))))
+        .child(div().flex().flex_wrap().gap(Spacing::S8.px()).children(
+            [EvidenceMsiRegistryScope::NotRequested,EvidenceMsiRegistryScope::SelectedSharedKeyContexts].into_iter().zip(&desktop.evidence_msi_registry_scope_focus).enumerate().map(|(index,(scope,focus))| {
+                let enabled=!desktop.evidence.busy()&&desktop.evidence_binding().is_some() && (scope==EvidenceMsiRegistryScope::NotRequested||(session.scope.msi_scope==EvidenceMsiScope::SelectedProductComponents && session.scope.msi_selected.is_some()));
+                let button=button(["evidence-msi-registry-off","evidence-msi-registry-on"][index],["Без контекстов ключей MSI","Точные контексты ключей MSI"][index],
+                    if session.scope.msi_registry_scope==scope{ButtonVariant::Primary}else{ButtonVariant::Secondary},
+                    if enabled{ButtonState::Enabled}else{ButtonState::Disabled},palette);
+                if enabled{control(button,focus,Command::SelectEvidenceMsiRegistryScope(generation,scope),cx)}else{button}
+            })
+        ))
+        .child(TextStyle::BodyEmphasis.apply(div().child(msi::registry_scope_label(session.scope.msi_registry_scope))))
+        .when(session.scope.msi_scope==EvidenceMsiScope::NotRequested,|this|this.child(TextStyle::Caption.apply(div().whitespace_normal().text_color(palette.color(ColorRole::TextSecondary)).child("Контексты ключей MSI доступны только после отдельного выбора компонентов точного текущего MSI-продукта. При отключении компонентов этот режим выключается."))))
         .child(TextStyle::Body.apply(div().whitespace_normal().child("Базовая проверка: метаданные точной регистрации выбранного приложения и заявленного каталога установки. Для подтверждения области при необходимости повторно читается только точное значение пути InstallLocation. Это не доказательство принадлежности. Содержимое EXE и обычных файлов не читается; для прочих значений реестра берутся только имя, тип и длина. Другие профили, произвольные корни и диски, сетевые/съёмные тома не обходятся.")))
         .child(TextStyle::Body.apply(div().whitespace_normal().child("После допустимой проверки её метаданные, в том числе частичные сведения, расположения, идентификаторы, размеры и признаки связи, сохраняются в локальной базе RustyClear. Не создаётся операция, изменение Windows, резервная копия или разрешение на очистку. Переданная на сохранение запись может завершиться после выхода.")));
     if session.scope.msi_eligible.is_none() {
@@ -533,8 +550,19 @@ fn scope_summary(
         }
         content=content.child(TextStyle::Body.apply(div().whitespace_normal().child("Дополнительно Windows Installer перечислит до 20 000 идентификаторов компонентов только в точном контексте выбранного продукта. Для каждого ID временно читаются коды клиентских регистраций только в том же контексте, чтобы найти выбранный ProductCode; несвязанные идентификаторы и связи отбрасываются. Их пути, свойства, содержимое и клиенты в других контекстах не запрашиваются.")))
             .child(TextStyle::Body.apply(div().whitespace_normal().child("Только для компонентов с подтверждённым участием выбранного ProductCode проверяются коды зарегистрированных клиентов в трёх отдельных контекстах: машинном и двух текущего пользователя. Идентификаторы других клиентов не сохраняются и не показываются; известные текущие локальные записи (не более 4 096 в таблице сопоставления) связываются по точной идентичности, остальные учитываются общим числом. Связь регистрации не доказывает общую физическую собственность или эксклюзивность.")))
-            .child(TextStyle::Body.apply(div().whitespace_normal().child("Точный путь ключевого объекта запрашивается только для выбранного продукта, если уже есть допустимые файловые наблюдения в этой же проверке. Только совпавший существующий файловый объект может стать локальной связью в графе; несопоставленные пути не сохраняются. Содержимое ключевых объектов или установочного пакета не читается. Нет all-user, чтения cache/MSI-базы, восстановления, установки, запуска или изменения Windows Installer.")))
+            .child(TextStyle::Body.apply(div().whitespace_normal().child("Для сопоставления с физическим файлом точный локатор ключевого объекта запрашивается только для выбранного продукта, когда в этой же проверке есть допустимые файловые наблюдения. Только совпавший существующий файловый объект может стать локальной связью в графе; несопоставленные пути не сохраняются. Дополнительная проверка регистровых локаторов требует отдельного режима MSI-ключей. Содержимое ключевых объектов или установочного пакета не читается. Нет all-user, чтения cache/MSI-базы, восстановления, установки, запуска или изменения Windows Installer.")))
             .child(TextStyle::Caption.apply(div().whitespace_normal().text_color(palette.color(ColorRole::TextSecondary)).child("Пределы этапа MSI: 80 000 попыток API индекса, клиентов и ключевого пути, 512 компонентов, 64 клиента на компонент. Обязательные ограниченные перепроверки уже выбранной регистрации и корня относятся к базовой проверке отдельно; других областей не добавляют. Дополнительный бюджет до 30 секунд только в пределах срока проверки. Отмена кооперативная между вызовами; это не гарантия длительности системного вызова.")));
+    }
+    if session.scope.msi_registry_scope == EvidenceMsiRegistryScope::SelectedSharedKeyContexts {
+        content=content.child(TextStyle::Body.apply(div().whitespace_normal().child("В отдельном режиме контекстов ключей MSI для каждого уже подтверждённого компонента проверяется его точный LOCAL-локатор от Windows Installer для выбранного ProductCode в выбранном контексте. Это возможно и без файлового корня. Неподдерживаемые, неоднозначные и чужие локаторы отбрасываются; их исходный текст не показывается и не сохраняется.")))
+            .child(TextStyle::BodyEmphasis.apply(div().child("Допустимы только точные терминальные ключи в документированной общей проекции (Shared):")))
+            .child(TextStyle::Body.apply(div().whitespace_normal().child(match &session.binding.target.scope {
+                ApplicationScope::User(_)=>"Только собственный уже загруженный HKCU Software — допустимый дочерний путь приложения (не общий корень, исключены чувствительные и защищённые имена). Принадлежность не установлена. Машинные и чужие пользовательские ключи не запрашиваются.",
+                ApplicationScope::Machine=>r"Только выбранная машинная область: HKLM\Software\Microsoft\Windows\CurrentVersion\App Paths\<точное имя .exe> или HKLM\Software\Classes\TypeLib\{GUID}. Это защищённые контексты, не разрешение на действие. Пользовательские и прочие машинные ветки не запрашиваются.",
+                _=>"Собственная или машинная область не подтверждена.",
+            })))
+            .child(TextStyle::Body.apply(div().whitespace_normal().child("Читаются только метаданные открытого стабильного ключа: точное допустимое имя, проекция, метка изменения, число дочерних ключей и значений. Ни дочерние ключи, ни значения (в том числе по умолчанию) не перечисляются и не читаются. Проверка цепи исключает переход через ссылки; доступны только тип/размер служебного маркера ссылки без его данных. Нет альтернативных проекций, перебора соседей, поиска обработчиков, COM, запуска, записи или удаления.")))
+            .child(TextStyle::Caption.apply(div().whitespace_normal().text_color(palette.color(ColorRole::TextSecondary)).child("Предел дополнительной проверки: до 32 768 попыток метаданных в том же бюджете MSI/сроке выбранной проверки. Сохраняются только подтверждённые метаданные ключа и связь компонента с ним, не значения. Общая проекция не доказывает общую или исключительную принадлежность. Отдельная проверка App Paths из общего режима реестра имеет собственное согласие; этот режим MSI не читает значение по умолчанию.")));
     }
     if session.scope.mode == EvidenceScanMode::ExpandedRegistry {
         content=content.child(TextStyle::Body.apply(div().whitespace_normal().child("Дополнительно: только точная запись App Paths по имени ранее физически наблюдавшегося EXE. Для подтверждения ссылки временно читается и буквально сравнивается только её значение по умолчанию REG_SZ; никаких команд не исполняется, переменные не раскрываются, исходные значения не показываются и не сохраняются.")))
@@ -723,7 +751,14 @@ fn is_partial(session: &EvidenceSession) -> bool {
             .as_ref()
             .and_then(|result| result.msi.as_ref())
             .is_none_or(msi::report_partial);
-    registry_partial || files_partial || msi_partial
+    let msi_registry_partial = session.scope.msi_registry_scope
+        == EvidenceMsiRegistryScope::SelectedSharedKeyContexts
+        && session
+            .result
+            .as_ref()
+            .and_then(|result| result.msi_registry.as_ref())
+            .is_none_or(msi::registry_report_partial);
+    registry_partial || files_partial || msi_partial || msi_registry_partial
 }
 fn coverage_rows(session: &EvidenceSession) -> Vec<EvidenceCoverageRow> {
     let mut rows = Vec::new();

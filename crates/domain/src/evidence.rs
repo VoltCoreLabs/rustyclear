@@ -169,6 +169,7 @@ pub fn validate_shortcut_hints(
 /// never new roots to inspect or proof of ownership.
 #[derive(Clone)]
 pub struct EvidenceScanScope {
+    pub msi_registry_scope: crate::EvidenceMsiRegistryScope,
     pub mode: EvidenceScanMode,
     pub file_scope: EvidenceFileScope,
     pub msi_scope: EvidenceMsiScope,
@@ -229,6 +230,11 @@ impl EvidenceScanScope {
         }
         if !keys.contains(&self.application.identity) {
             return Err(DomainError::InvalidIdentity);
+        }
+        if self.msi_registry_scope == crate::EvidenceMsiRegistryScope::SelectedSharedKeyContexts
+            && self.msi_scope != EvidenceMsiScope::SelectedProductComponents
+        {
+            return Err(DomainError::InvalidMetadata);
         }
         match (self.msi_scope, &self.msi_binding) {
             (EvidenceMsiScope::NotRequested, None)
@@ -815,6 +821,7 @@ pub enum EvidenceProgress {
     Origin(EvidenceOriginCoverage),
     FileOrigin(EvidenceFileOriginCoverage),
     Msi(EvidenceMsiCoverage),
+    MsiRegistry(crate::EvidenceMsiRegistryCoverage),
 }
 
 /// No path/content-bearing Debug formatting; raw registry bytes or file
@@ -836,6 +843,7 @@ pub enum EvidenceNativeEvent {
     OriginProgress(EvidenceOriginCoverage),
     FileOriginProgress(EvidenceFileOriginCoverage),
     MsiProgress(EvidenceMsiCoverage),
+    MsiRegistryProgress(crate::EvidenceMsiRegistryCoverage),
     Batch(Vec<EvidenceNativeObject>),
 }
 pub struct EvidenceNativeSummary {
@@ -1330,6 +1338,8 @@ impl EvidenceGraphRow {
 }
 
 pub struct EvidenceScanResult {
+    pub msi_registry_scope: crate::EvidenceMsiRegistryScope,
+    pub msi_registry: Option<crate::EvidenceMsiRegistryReport>,
     pub msi_scope: EvidenceMsiScope,
     pub msi: Option<EvidenceMsiReport>,
     pub id: EvidenceScanId,
@@ -1369,6 +1379,28 @@ impl EvidenceScanResult {
                                 && matches!(&row.candidate.object.location, ObjectLocation::File { identity:Some(identity), .. } if Some(*identity)==component.file_identity)
                         })
                     {
+                        return Err(DomainError::InvalidMetadata);
+                    }
+                }
+            }
+            _ => return Err(DomainError::InvalidMetadata),
+        }
+        use crate::EvidenceMsiRegistryScope as RegistryScope;
+        match (self.msi_registry_scope, &self.msi_registry, &self.msi) {
+            (RegistryScope::NotRequested, None, _) => {}
+            (RegistryScope::SelectedSharedKeyContexts, Some(report), Some(msi)) => {
+                report.validate(msi, None)?;
+                for node in &report.nodes {
+                    let actual = self
+                        .rows
+                        .iter()
+                        .find(|row| row.candidate.object.id == node.id);
+                    if let Some(id) = node.existing_object {
+                        if !actual.is_some_and(|row| row.candidate.object.id==id && row.kind==EvidenceObjectKind::RegistryKey
+                            && matches!(&row.candidate.object.location,ObjectLocation::RegistryKey{hive,view,..} if *hive==node.key.hive && *view==node.key.view)) {
+                            return Err(DomainError::InvalidMetadata);
+                        }
+                    } else if actual.is_some() {
                         return Err(DomainError::InvalidMetadata);
                     }
                 }
@@ -1588,6 +1620,10 @@ impl EvidenceScanResult {
                 .any(|coverage| coverage.status == EvidenceCoverageStatus::Cancelled)
             || self
                 .msi
+                .as_ref()
+                .is_some_and(|report| report.coverage.status == EvidenceCoverageStatus::Cancelled)
+            || self
+                .msi_registry
                 .as_ref()
                 .is_some_and(|report| report.coverage.status == EvidenceCoverageStatus::Cancelled)
     }

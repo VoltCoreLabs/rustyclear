@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior, limits::Limit};
 use crate::error::{StorageError, sql};
 
 pub(crate) const APPLICATION_ID: u32 = 0x52535443;
-pub(crate) const SCHEMA_VERSION: u32 = 11;
+pub(crate) const SCHEMA_VERSION: u32 = 12;
 pub(crate) const MAX_DATABASE_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const MAX_RECORD_BYTES: usize = 2 * 1024 * 1024;
 
@@ -225,6 +225,25 @@ const SCHEMA_V11: &[(&str, &str, &str)] = &[
         "table",
         "evidence_msi_clients",
         "CREATE TABLE evidence_msi_clients (scan_id TEXT NOT NULL, ordinal INTEGER NOT NULL, application_id TEXT NOT NULL REFERENCES applications(id), context INTEGER NOT NULL CHECK(typeof(context)='integer' AND context BETWEEN 1 AND 3), PRIMARY KEY(scan_id,ordinal,application_id,context), FOREIGN KEY(scan_id,ordinal) REFERENCES evidence_msi_components(scan_id,ordinal))",
+    ),
+];
+
+// Independent selected-component key context, no value or candidate creation.
+const SCHEMA_V12: &[(&str, &str, &str)] = &[
+    (
+        "table",
+        "evidence_msi_registry_scan_modes",
+        "CREATE TABLE evidence_msi_registry_scan_modes (scan_id TEXT PRIMARY KEY NOT NULL REFERENCES evidence_msi_scan_modes(scan_id), mode INTEGER NOT NULL CHECK(typeof(mode)='integer' AND mode IN (0,1,2)), coverage BLOB, CHECK((mode IN (0,1) AND coverage IS NULL) OR (mode=2 AND typeof(coverage)='blob' AND length(coverage) BETWEEN 1 AND 4096)))",
+    ),
+    (
+        "table",
+        "evidence_msi_registry_nodes",
+        "CREATE TABLE evidence_msi_registry_nodes (scan_id TEXT NOT NULL REFERENCES evidence_msi_registry_scan_modes(scan_id), ordinal INTEGER NOT NULL CHECK(typeof(ordinal)='integer' AND ordinal BETWEEN 0 AND 511), node_id TEXT NOT NULL, existing_object TEXT CHECK(existing_object IS NULL OR existing_object=node_id), record BLOB NOT NULL CHECK(typeof(record)='blob' AND length(record) BETWEEN 1 AND 65536), PRIMARY KEY(scan_id,ordinal), UNIQUE(scan_id,node_id), FOREIGN KEY(scan_id,existing_object) REFERENCES evidence_objects(scan_id,object_id))",
+    ),
+    (
+        "table",
+        "evidence_msi_registry_relations",
+        "CREATE TABLE evidence_msi_registry_relations (scan_id TEXT NOT NULL REFERENCES evidence_msi_registry_scan_modes(scan_id), component_ordinal INTEGER NOT NULL, node_id TEXT, observed_at INTEGER NOT NULL CHECK(typeof(observed_at)='integer' AND observed_at>=0), outcome BLOB NOT NULL CHECK(typeof(outcome)='blob' AND length(outcome) BETWEEN 1 AND 256), PRIMARY KEY(scan_id,component_ordinal), FOREIGN KEY(scan_id,component_ordinal) REFERENCES evidence_msi_components(scan_id,ordinal), FOREIGN KEY(scan_id,node_id) REFERENCES evidence_msi_registry_nodes(scan_id,node_id))",
     ),
 ];
 
@@ -471,6 +490,20 @@ pub(crate) fn initialize(connection: &mut Connection, created: bool) -> Result<(
                 return Err(StorageError::CorruptDatabase);
             }
         }
+        if version < 12 {
+            for (_, _, definition) in SCHEMA_V12 {
+                sql("migration_v12", txn.execute_batch(definition))?;
+            }
+            let previous: i64 = sql(
+                "msi_registry_legacy_count",
+                txn.query_row("SELECT COUNT(*) FROM evidence_scans", [], |row| row.get(0)),
+            )?;
+            let inserted=sql("msi_registry_legacy_modes",txn.execute(
+                "INSERT INTO evidence_msi_registry_scan_modes(scan_id,mode,coverage) SELECT id,0,NULL FROM evidence_scans",[]))?;
+            if i64::try_from(inserted).ok() != Some(previous) {
+                return Err(StorageError::CorruptDatabase);
+            }
+        }
         sql(
             "migration_version",
             txn.pragma_update(None, "user_version", SCHEMA_VERSION),
@@ -613,6 +646,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
     let origins = if version >= 9 { SCHEMA_V9 } else { &[] };
     let file_origins = if version >= 10 { SCHEMA_V10 } else { &[] };
     let msi = if version >= 11 { SCHEMA_V11 } else { &[] };
+    let msi_registry = if version >= 12 { SCHEMA_V12 } else { &[] };
     let mut statement = sql(
         "schema_read",
         connection.prepare(
@@ -644,6 +678,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
             .chain(origins.iter())
             .chain(file_origins.iter())
             .chain(msi.iter())
+            .chain(msi_registry.iter())
             .any(|(expected_kind, expected_name, expected_definition)| {
                 kind == *expected_kind
                     && name == *expected_name
@@ -666,6 +701,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
             + origins.len()
             + file_origins.len()
             + msi.len()
+            + msi_registry.len()
     {
         return Err(StorageError::CorruptDatabase);
     }

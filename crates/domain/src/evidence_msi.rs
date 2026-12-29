@@ -197,6 +197,7 @@ pub struct EvidenceMsiNativeComponent {
     pub file: Option<EvidenceMsiFileLink>,
 }
 pub struct EvidenceMsiNativeSummary {
+    pub registry: Option<crate::EvidenceMsiRegistryNativeSummary>,
     pub coverage: EvidenceMsiCoverage,
     pub components: Vec<EvidenceMsiNativeComponent>,
 }

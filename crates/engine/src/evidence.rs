@@ -1,5 +1,6 @@
 //! Selected-app evidence acquisition and conservative graph projection.
 //! No operation, mutation, backup or authorization is created by this module.
+mod msi_registry;
 use rustyclear_domain::{
     ApplicationScope, Candidate, CandidateId, Confidence, DataCategory, EvidenceDeclaredRoot,
     EvidenceFactReason, EvidenceFileOrigin, EvidenceFileScope, EvidenceGraphRow,
@@ -180,6 +181,17 @@ pub fn scan_selected(
                             return Err(EvidenceScanError::Cancelled);
                         }
                     }
+                    EvidenceNativeEvent::MsiRegistryProgress(coverage) => {
+                        coverage
+                            .validate()
+                            .map_err(|_| EvidenceScanError::InvalidNativeEvidence)?;
+                        if anchor.scope().msi_registry_scope != rustyclear_domain::EvidenceMsiRegistryScope::SelectedSharedKeyContexts {
+                            return Err(EvidenceScanError::InvalidNativeEvidence);
+                        }
+                        if emit(EvidenceProgress::MsiRegistry(coverage)).is_break() {
+                            return Err(EvidenceScanError::Cancelled);
+                        }
+                    }
                     EvidenceNativeEvent::Batch(batch) => {
                         if batch.is_empty()
                             || batch.len() > 64
@@ -221,8 +233,13 @@ pub fn scan_selected(
         return Err(EvidenceScanError::Invalidated);
     }
     let finished_at = time.check(cancel)?;
-    let msi = project_msi(anchor.scope(), summary.msi, &rows)?;
+    let mut native_msi = summary.msi;
+    let native_registry = native_msi.as_mut().and_then(|msi| msi.registry.take());
+    let msi = project_msi(anchor.scope(), native_msi, &rows)?;
+    let msi_registry = msi_registry::project(anchor.scope(), msi.as_ref(), native_registry, &rows)?;
     let result = EvidenceScanResult {
+        msi_registry_scope: anchor.scope().msi_registry_scope,
+        msi_registry,
         msi_scope: anchor.scope().msi_scope,
         msi,
         id: anchor.id(),
@@ -611,6 +628,7 @@ mod tests {
         let root = text(r"C:\Program Files\Fixture");
         let competing = text(r"C:\Program Files\Fixture\Other");
         let scope = EvidenceScanScope {
+            msi_registry_scope: rustyclear_domain::EvidenceMsiRegistryScope::NotRequested,
             msi_scope: EvidenceMsiScope::NotRequested,
             msi_binding: None,
             mode: EvidenceScanMode::Quick,

@@ -5,10 +5,10 @@ use crate::review::ReviewTarget;
 use gpui::{ScrollHandle, UniformListScrollHandle};
 use rustyclear_domain::{
     ApplicationId, CandidateId, EvidenceCoverage, EvidenceFileOriginCoverage, EvidenceFileScope,
-    EvidenceMsiComponent, EvidenceMsiCoverage, EvidenceMsiScope, EvidenceObjectKind,
-    EvidenceOriginCoverage, EvidenceProgress, EvidenceScanId, EvidenceScanMode, EvidenceScanResult,
-    EvidenceShortcutHint, FileIdentity, IdentityKey, MAX_EVIDENCE_OBJECTS, ObjectLocation,
-    WindowsText,
+    EvidenceMsiComponent, EvidenceMsiCoverage, EvidenceMsiRegistryCoverage,
+    EvidenceMsiRegistryScope, EvidenceMsiScope, EvidenceObjectKind, EvidenceOriginCoverage,
+    EvidenceProgress, EvidenceScanId, EvidenceScanMode, EvidenceScanResult, EvidenceShortcutHint,
+    FileIdentity, IdentityKey, MAX_EVIDENCE_OBJECTS, ObjectLocation, WindowsText,
 };
 use rustyclear_storage::{EvidencePrepareRequest, EvidenceScanAnchor, PlanVersion};
 use std::{
@@ -35,6 +35,7 @@ pub(crate) struct EvidenceScopeHint {
     pub mode: EvidenceScanMode,
     pub file_scope: EvidenceFileScope,
     pub msi_scope: EvidenceMsiScope,
+    pub msi_registry_scope: EvidenceMsiRegistryScope,
     pub msi_eligible: Option<IdentityKey>,
     pub msi_selected: Option<IdentityKey>,
     pub shortcut_hints: Vec<EvidenceShortcutHint>,
@@ -49,12 +50,32 @@ pub(crate) struct EvidenceScopeHint {
     pub declared_unrenderable: bool,
 }
 
-/// A delayed UI callback cannot confirm a different displayed mode.
+/// Exact complete consent stamp carried by a delayed Start UI callback.
+pub(crate) type EvidenceConsentStamp = (
+    u64,
+    EvidenceScanMode,
+    EvidenceFileScope,
+    EvidenceMsiScope,
+    EvidenceMsiRegistryScope,
+);
 pub(crate) fn mode_stamp_matches(
-    current: (u64, EvidenceScanMode, EvidenceFileScope, EvidenceMsiScope),
-    rendered: (u64, EvidenceScanMode, EvidenceFileScope, EvidenceMsiScope),
+    current: EvidenceConsentStamp,
+    rendered: EvidenceConsentStamp,
 ) -> bool {
     current == rendered
+}
+
+/// Deselecting D1 always removes dependent D2a consent; selecting D1
+/// anew never re-enables it implicitly.
+pub(crate) fn retained_msi_registry_scope(
+    msi_scope: EvidenceMsiScope,
+    previous: EvidenceMsiRegistryScope,
+) -> EvidenceMsiRegistryScope {
+    if msi_scope == EvidenceMsiScope::NotRequested {
+        EvidenceMsiRegistryScope::NotRequested
+    } else {
+        previous
+    }
 }
 
 /// A Store-side validation may remove an unqualified EXE hint, never
@@ -302,6 +323,7 @@ pub(crate) struct EvidenceSession {
     pub origin_coverage: Vec<EvidenceOriginCoverage>,
     pub file_origin_coverage: Vec<EvidenceFileOriginCoverage>,
     pub msi_progress: Option<EvidenceMsiCoverage>,
+    pub msi_registry_progress: Option<EvidenceMsiRegistryCoverage>,
     pub result: Option<EvidenceScanResult>,
     pub totals: EvidenceFileTotals,
     pub message: Option<String>,
@@ -329,6 +351,7 @@ impl EvidenceSession {
             origin_coverage: Vec::new(),
             file_origin_coverage: Vec::new(),
             msi_progress: None,
+            msi_registry_progress: None,
             result: None,
             totals: EvidenceFileTotals::default(),
             message: None,
@@ -352,6 +375,7 @@ impl EvidenceSession {
         self.origin_coverage.clear();
         self.file_origin_coverage.clear();
         self.msi_progress = None;
+        self.msi_registry_progress = None;
         self.result = None;
         self.totals = EvidenceFileTotals::default();
         self.visible.clear();
@@ -442,6 +466,13 @@ impl EvidenceSession {
                     *previous = event;
                 } else {
                     self.coverage.push(event);
+                }
+            }
+            EvidenceProgress::MsiRegistry(event) => {
+                if self.scope.msi_registry_scope
+                    == EvidenceMsiRegistryScope::SelectedSharedKeyContexts
+                {
+                    self.msi_registry_progress = Some(event);
                 }
             }
             EvidenceProgress::Msi(event) => {
@@ -599,12 +630,14 @@ impl EvidenceState {
                     session.scope.mode,
                     session.scope.file_scope,
                     session.scope.msi_scope,
+                    session.scope.msi_registry_scope,
                 ),
                 (
                     generation,
                     request.mode,
                     request.file_scope,
                     request.msi_scope,
+                    request.msi_registry_scope,
                 ),
             )
         {
@@ -657,6 +690,7 @@ impl EvidenceState {
                     && anchor.scope().mode == session.scope.mode
                     && anchor.scope().file_scope == session.scope.file_scope
                     && anchor.scope().msi_scope == session.scope.msi_scope
+                    && anchor.scope().msi_registry_scope == session.scope.msi_registry_scope
                     && anchor
                         .scope()
                         .msi_binding
@@ -768,6 +802,7 @@ impl EvidenceState {
                     && result.mode == session.scope.mode
                     && result.file_scope == session.scope.file_scope
                     && result.msi_scope == session.scope.msi_scope
+                    && result.msi_registry_scope == session.scope.msi_registry_scope
                     && result.application_id == session.binding.target.application_id
                     && result.rows.len() <= MAX_EVIDENCE_OBJECTS
                     && !result.coverage.iter().any(|row| {
@@ -803,6 +838,7 @@ impl EvidenceState {
         session.origin_coverage = result.origin_coverage.clone();
         session.file_origin_coverage = result.file_origin_coverage.clone();
         session.msi_progress = result.msi.as_ref().map(|report| report.coverage);
+        session.msi_registry_progress = result.msi_registry.as_ref().map(|report| report.coverage);
         session.phase = EvidencePhase::Saving;
         Some(EvidenceCommitJob {
             generation: completion.generation,
@@ -829,12 +865,15 @@ impl EvidenceState {
                     && result.mode == session.scope.mode
                     && result.file_scope == session.scope.file_scope
                     && result.msi_scope == session.scope.msi_scope
+                    && result.msi_registry_scope == session.scope.msi_registry_scope
                     && result.application_id == session.binding.target.application_id =>
             {
                 session.coverage = result.coverage.clone();
                 session.origin_coverage = result.origin_coverage.clone();
                 session.file_origin_coverage = result.file_origin_coverage.clone();
                 session.msi_progress = result.msi.as_ref().map(|report| report.coverage);
+                session.msi_registry_progress =
+                    result.msi_registry.as_ref().map(|report| report.coverage);
                 session.phase = EvidencePhase::Ready;
                 session.totals = EvidenceFileTotals::from_result(&result);
                 session.result = Some(result);
@@ -1059,23 +1098,40 @@ mod tests {
         use EvidenceFileScope::{ExpandedVerifiedFiles, InstallTreeOnly};
         use EvidenceMsiScope::{NotRequested, SelectedProductComponents};
         use EvidenceScanMode::{ExpandedRegistry, Quick};
-        let stamp = (4, Quick, InstallTreeOnly, NotRequested);
+        let off = EvidenceMsiRegistryScope::NotRequested;
+        let on = EvidenceMsiRegistryScope::SelectedSharedKeyContexts;
+        let stamp = (4, Quick, InstallTreeOnly, NotRequested, off);
         assert!(mode_stamp_matches(stamp, stamp));
         assert!(!mode_stamp_matches(
             stamp,
-            (5, Quick, InstallTreeOnly, NotRequested)
+            (5, Quick, InstallTreeOnly, NotRequested, off)
         ));
         assert!(!mode_stamp_matches(
             stamp,
-            (4, ExpandedRegistry, InstallTreeOnly, NotRequested)
+            (4, ExpandedRegistry, InstallTreeOnly, NotRequested, off)
         ));
         assert!(!mode_stamp_matches(
             stamp,
-            (4, Quick, ExpandedVerifiedFiles, NotRequested)
+            (4, Quick, ExpandedVerifiedFiles, NotRequested, off)
         ));
         assert!(!mode_stamp_matches(
             stamp,
-            (4, Quick, InstallTreeOnly, SelectedProductComponents)
+            (4, Quick, InstallTreeOnly, SelectedProductComponents, off)
+        ));
+        let cleared = retained_msi_registry_scope(NotRequested, on);
+        assert_eq!(cleared, off);
+        assert_eq!(
+            retained_msi_registry_scope(SelectedProductComponents, cleared),
+            off
+        );
+        assert_eq!(
+            retained_msi_registry_scope(SelectedProductComponents, on),
+            on
+        );
+        let selected = (5, Quick, InstallTreeOnly, SelectedProductComponents, off);
+        assert!(!mode_stamp_matches(
+            selected,
+            (5, Quick, InstallTreeOnly, SelectedProductComponents, on)
         ));
     }
 

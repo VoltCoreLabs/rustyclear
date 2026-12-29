@@ -167,8 +167,34 @@ pub fn msi_component_row(
     let focus = palette
         .color(if focused { C::Focus } else { C::Window })
         .opacity(if focused { 1. } else { 0. });
-    let tooltip: SharedString =
-        format!("{}\nОткрыть сведения о регистрациях компонента", data.title).into();
+    let tooltip: SharedString = if let Some(outcome) = data.registry_context {
+        format!(
+            "{}\nРеестр: {}\nОткрыть сведения о регистрациях компонента",
+            data.title,
+            outcome.label()
+        )
+        .into()
+    } else {
+        format!("{}\nОткрыть сведения о регистрациях компонента", data.title).into()
+    };
+    let mut component_cell = cell(COLUMNS[0].0)
+        .id("msi-component")
+        .flex()
+        .flex_col()
+        .justify_center()
+        .child(div().min_w_0().truncate().child(data.title.clone()));
+    if let Some(outcome) = data.registry_context {
+        component_cell = component_cell.child(
+            TextStyle::Caption.apply(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(palette.color(outcome.role()))
+                    .child(format!("Реестр: {}", outcome.label())),
+            ),
+        );
+    }
+    let component_cell = component_cell.tooltip(tooltip_builder(tooltip, palette));
 
     TextStyle::Table.apply(
         div()
@@ -193,13 +219,7 @@ pub fn msi_component_row(
                     .h_full()
                     .when(selected, |this| this.bg(palette.color(C::Accent))),
             )
-            .child(
-                cell(COLUMNS[0].0)
-                    .id("msi-component")
-                    .truncate()
-                    .child(data.title.clone())
-                    .tooltip(tooltip_builder(tooltip, palette)),
-            )
+            .child(component_cell)
             .child(value_cell(
                 "key-path-status",
                 1,

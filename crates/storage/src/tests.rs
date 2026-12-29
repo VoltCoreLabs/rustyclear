@@ -1967,7 +1967,7 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
         schema::configure(&connection).expect("fixture config");
         connection
             .execute_batch(
-                "DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes;
+                "DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes;
              DROP TABLE evidence_object_origins;
              DROP TABLE evidence_origin_coverage; DROP TABLE evidence_scan_modes;
              DROP INDEX evidence_scan_history;
@@ -1994,6 +1994,7 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
     let mut scan_request = request.clone();
     scan_request.previous = Some(current);
     let prepare = crate::EvidencePrepareRequest {
+        msi_registry_scope: rustyclear_domain::EvidenceMsiRegistryScope::NotRequested,
         msi_scope: rustyclear_domain::EvidenceMsiScope::NotRequested,
         msi_selected: None,
         review: scan_request,
@@ -2075,6 +2076,8 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
         link_bytes_read: 0,
     };
     let mut evidence = EvidenceScanResult {
+        msi_registry_scope: rustyclear_domain::EvidenceMsiRegistryScope::NotRequested,
+        msi_registry: None,
         msi_scope: rustyclear_domain::EvidenceMsiScope::NotRequested,
         msi: None,
         id: anchor.id(),
@@ -2193,7 +2196,7 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
     {
         let connection = Connection::open(&path).expect("isolated v8 fixture");
         schema::configure(&connection).expect("fixture config");
-        connection.execute_batch("DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes; DROP TABLE evidence_object_origins; DROP TABLE evidence_origin_coverage; DROP TABLE evidence_scan_modes; PRAGMA user_version=8;").expect("construct v8 fixture");
+        connection.execute_batch("DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes; DROP TABLE evidence_object_origins; DROP TABLE evidence_origin_coverage; DROP TABLE evidence_scan_modes; PRAGMA user_version=8;").expect("construct v8 fixture");
     }
     let mut db = store(&dir).expect("migrate v8 with real graph");
     let legacy_graph = db
@@ -2272,6 +2275,7 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
         )
         .expect("synthetic current metadata");
     let expanded = crate::EvidencePrepareRequest {
+        msi_registry_scope: rustyclear_domain::EvidenceMsiRegistryScope::NotRequested,
         msi_scope: rustyclear_domain::EvidenceMsiScope::NotRequested,
         msi_selected: None,
         review: request.clone(),
@@ -2328,6 +2332,8 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
         Some(64),
     );
     let mut linked = EvidenceScanResult {
+        msi_registry_scope: rustyclear_domain::EvidenceMsiRegistryScope::NotRequested,
+        msi_registry: None,
         msi_scope: rustyclear_domain::EvidenceMsiScope::NotRequested,
         msi: None,
         id: linked_anchor.id(),
@@ -2478,6 +2484,7 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
     // metadata, then remove only v10 sidecars in the disposable fixture to
     // exercise actual v9→v10 broad-only legacy preservation.
     let standard_prepare = crate::EvidencePrepareRequest {
+        msi_registry_scope: rustyclear_domain::EvidenceMsiRegistryScope::NotRequested,
         msi_scope: rustyclear_domain::EvidenceMsiScope::NotRequested,
         msi_selected: None,
         review: expanded.review.clone(),
@@ -2575,6 +2582,8 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
                        sources: Vec<EvidenceFileOriginCoverage>| {
         let count = rows.len() as u32;
         EvidenceScanResult {
+            msi_registry_scope: rustyclear_domain::EvidenceMsiRegistryScope::NotRequested,
+            msi_registry: None,
             msi_scope: rustyclear_domain::EvidenceMsiScope::NotRequested,
             msi: None,
             id: anchor.id(),
@@ -2659,7 +2668,7 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
     {
         let connection = Connection::open(&path).expect("isolated v9 fixture");
         schema::configure(&connection).expect("fixture config");
-        connection.execute_batch("DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes; PRAGMA user_version=9;").expect("construct v9 file fixture");
+        connection.execute_batch("DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes; PRAGMA user_version=9;").expect("construct v9 file fixture");
     }
     let mut db = store(&dir).expect("migrate v9 graph to v10");
     let legacy_file = db
@@ -2673,6 +2682,7 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
     );
 
     let direct_prepare = crate::EvidencePrepareRequest {
+        msi_registry_scope: rustyclear_domain::EvidenceMsiRegistryScope::NotRequested,
         msi_scope: rustyclear_domain::EvidenceMsiScope::NotRequested,
         msi_selected: None,
         review: expanded.review.clone(),
@@ -2824,7 +2834,7 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
     {
         let connection = Connection::open(&path).expect("isolated v10 fixture");
         schema::configure(&connection).expect("fixture config");
-        connection.execute_batch("DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; PRAGMA user_version=10;").expect("construct v10 fixture");
+        connection.execute_batch("DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; PRAGMA user_version=10;").expect("construct v10 fixture");
     }
     let mut db = store(&dir).expect("migrate v10 graph to v11");
     let old = db
@@ -2993,6 +3003,7 @@ fn v11_msi_components_bind_current_primary_and_distinct_registered_clients() {
     let root = WindowsText::new(r"C:\Program Files\SyntheticMSI".encode_utf16().collect())
         .expect("fixture root");
     let mut request = crate::EvidencePrepareRequest {
+        msi_registry_scope: EvidenceMsiRegistryScope::NotRequested,
         review,
         version,
         mode: EvidenceScanMode::Quick,
@@ -3148,6 +3159,8 @@ fn v11_msi_components_bind_current_primary_and_distinct_registered_clients() {
         components: vec![component.clone()],
     };
     let mut result = EvidenceScanResult {
+        msi_registry_scope: EvidenceMsiRegistryScope::NotRequested,
+        msi_registry: None,
         id: anchor.id(),
         application_id: selected.id,
         mode: EvidenceScanMode::Quick,
@@ -3285,5 +3298,175 @@ fn v11_msi_components_bind_current_primary_and_distinct_registered_clients() {
     let report = page.header.msi.expect("report");
     assert!(report.components[0] == component);
     assert_eq!(page.rows[1].candidate.ownership, Ownership::Unknown);
+    assert_eq!(
+        page.header.msi_registry_scope,
+        Some(EvidenceMsiRegistryScope::NotRequested)
+    );
+    assert!(db.snapshot().expect("metadata only").history.is_empty());
+    drop(db);
+    {
+        let connection = rusqlite::Connection::open(dir.path().join("state.sqlite3"))
+            .expect("isolated v11 fixture");
+        schema::configure(&connection).expect("fixture config");
+        connection.execute_batch("DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; PRAGMA user_version=11;").expect("construct v11 fixture");
+    }
+    let mut db = store(&dir).expect("v11 graph migrates to v12");
+    let previous = db
+        .evidence_scan_page(id, 0, 2)
+        .expect("actual old MSI graph");
+    assert_eq!(previous.header.msi_registry_scope, None);
+    assert!(previous.header.msi_registry.is_none());
+    assert!(previous.header.msi.expect("preserved D1").components[0] == component);
+    request.msi_registry_scope = EvidenceMsiRegistryScope::SelectedSharedKeyContexts;
+    request.msi_scope = EvidenceMsiScope::NotRequested;
+    request.msi_selected = None;
+    assert!(
+        db.prepare_evidence_scan_at(&request, time(1101)).is_err(),
+        "no registry context without actual D1 consent"
+    );
+    request.msi_scope = EvidenceMsiScope::SelectedProductComponents;
+    request.msi_selected = Some(selected.identity.clone());
+    let registry_anchor = db
+        .prepare_evidence_scan_at(&request, time(1101))
+        .expect("explicit selected shared key context");
+    result.id = registry_anchor.id();
+    result.msi_registry_scope = EvidenceMsiRegistryScope::SelectedSharedKeyContexts;
+    let msi = result.msi.as_mut().expect("D1 current component graph");
+    // Actual component membership only, no local file key path for the two
+    // registered TypeLib-context components.
+    let mut a = component.clone();
+    a.component_code = uuid::Uuid::new_v4();
+    a.key_path_status = EvidenceMsiKeyPathStatus::RegistryReference;
+    a.file_object = None;
+    a.file_identity = None;
+    let mut b = a.clone();
+    b.component_code = uuid::Uuid::new_v4();
+    msi.components.extend([a.clone(), b.clone()]);
+    msi.coverage.indexed = 3;
+    msi.coverage.matched = 3;
+    msi.coverage.emitted = 3;
+    msi.coverage.api_attempts = 60;
+    let key = EvidenceMsiRegistryKey {
+        origin: EvidenceMsiRegistryOrigin::MachineTypeLibKey,
+        hive: RegistryHive::Machine,
+        view: RegistryView::Shared,
+        key: WindowsText::new(
+            format!(r"Software\Classes\TypeLib\{{{}}}", uuid::Uuid::new_v4())
+                .encode_utf16()
+                .collect(),
+        )
+        .expect("exact TypeLib key"),
+        last_write: 1,
+        subkeys: 0,
+        values: 1,
+    };
+    let node_id = ObjectId::new();
+    let node = EvidenceMsiRegistryNode {
+        id: node_id,
+        key: key.clone(),
+        existing_object: None,
+    };
+    let contexts = EvidenceMsiRegistryReport {
+        coverage: EvidenceMsiRegistryCoverage {
+            status: EvidenceCoverageStatus::Complete,
+            reason: EvidenceOriginReason::Completed,
+            components: 3,
+            registry_locators: 2,
+            eligible: 2,
+            emitted: 2,
+            metadata_attempts: 48,
+            issues: 0,
+        },
+        nodes: vec![node.clone()],
+        relations: vec![
+            EvidenceMsiRegistryRelation {
+                component_code: component.component_code,
+                observed_at: at,
+                outcome: EvidenceMsiRegistryOutcome::NoLocalRegistryLocator,
+                node_id: None,
+            },
+            EvidenceMsiRegistryRelation {
+                component_code: a.component_code,
+                observed_at: at,
+                outcome: EvidenceMsiRegistryOutcome::ObservedKey,
+                node_id: Some(node_id),
+            },
+            EvidenceMsiRegistryRelation {
+                component_code: b.component_code,
+                observed_at: at,
+                outcome: EvidenceMsiRegistryOutcome::ObservedKey,
+                node_id: Some(node_id),
+            },
+        ],
+    };
+    result.msi_registry = Some(contexts.clone());
+    let wrong = result.msi_registry.as_mut().expect("contexts");
+    wrong.nodes[0].key.view = RegistryView::View64;
+    assert!(
+        db.commit_evidence_scan_at(&registry_anchor, &result, time(1104))
+            .is_err(),
+        "no guessed WOW64 view"
+    );
+    result.msi_registry = Some(contexts.clone());
+    let wrong = result.msi_registry.as_mut().expect("contexts");
+    wrong.relations[1].component_code = uuid::Uuid::new_v4();
+    assert!(
+        db.commit_evidence_scan_at(&registry_anchor, &result, time(1104))
+            .is_err(),
+        "no context without current D1 membership"
+    );
+    result.msi_registry = Some(contexts.clone());
+    let wrong = result.msi_registry.as_mut().expect("contexts");
+    let mut duplicate = wrong.nodes[0].clone();
+    duplicate.id = ObjectId::new();
+    duplicate.key.key = WindowsText::new(
+        String::from_utf16(duplicate.key.key.as_wide())
+            .expect("ascii")
+            .to_ascii_uppercase()
+            .encode_utf16()
+            .collect(),
+    )
+    .expect("same logical key");
+    wrong.relations[2].node_id = Some(duplicate.id);
+    wrong.nodes.push(duplicate);
+    assert!(
+        db.commit_evidence_scan_at(&registry_anchor, &result, time(1104))
+            .is_err(),
+        "no ordinal duplicate logical key"
+    );
+    result.msi_registry = Some(contexts.clone());
+    let wrong = result.msi_registry.as_mut().expect("contexts");
+    wrong.nodes[0].id = object;
+    wrong.nodes[0].existing_object = Some(object);
+    wrong.relations[1].node_id = Some(object);
+    wrong.relations[2].node_id = Some(object);
+    assert!(
+        db.commit_evidence_scan_at(&registry_anchor, &result, time(1104))
+            .is_err(),
+        "ordinary file never an existing logical registry key"
+    );
+    result.msi_registry = Some(contexts.clone());
+    let wrong = result.msi_registry.as_mut().expect("contexts");
+    wrong.coverage.metadata_attempts = 1;
+    assert!(
+        db.commit_evidence_scan_at(&registry_anchor, &result, time(1104))
+            .is_err(),
+        "insufficient actual metadata proof attempts"
+    );
+    result.msi_registry = Some(contexts.clone());
+    let id = db
+        .commit_evidence_scan_at(&registry_anchor, &result, time(1104))
+        .expect("deduplicated component key context graph");
+    drop(db);
+    let db = store(&dir).expect("reopen v12");
+    let current = db
+        .evidence_scan_page(id, 0, 2)
+        .expect("read exact key context graph");
+    assert_eq!(
+        current.header.msi_registry_scope,
+        Some(EvidenceMsiRegistryScope::SelectedSharedKeyContexts)
+    );
+    assert!(current.header.msi_registry.expect("contexts") == contexts);
+    assert_eq!(current.rows.len(), 2, "no new cleanup candidate");
     assert!(db.snapshot().expect("metadata only").history.is_empty());
 }
