@@ -195,10 +195,9 @@ fn after_mutation(
 ) -> RuleMutation {
     // Successful write receipt is retained even if the subsequent reads fail.
     let catalog = store.rule_catalog().map_err(|error| error.to_string());
-    let generation = catalog.as_ref().map_or_else(
-        |_| Some(detail.generation),
-        |catalog| Some(catalog.generation),
-    );
+    let generation = catalog
+        .as_ref()
+        .map_or(Some(detail.generation), |catalog| Some(catalog.generation));
     let evaluation = evaluate(store, context, generation, cancel);
     RuleMutation {
         detail,
