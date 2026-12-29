@@ -1593,7 +1593,9 @@ fn v6_history_preserves_legacy_gaps_and_records_exact_new_phase_and_name() {
 
 #[test]
 fn history_distinguishes_reboot_partial_and_unresolved_effects_without_execution() {
-    use rustyclear_domain::{FailureKind, FailureStage, NativeErrorCode, OperationFailure};
+    use rustyclear_domain::{
+        FailureKind, FailureStage, NativeErrorCode, OperationFailure, Precondition,
+    };
     let dir = fixture();
     let mut db = store(&dir).expect("store");
     let app = application();
@@ -1625,7 +1627,12 @@ fn history_distinguishes_reboot_partial_and_unresolved_effects_without_execution
                 index: 0,
                 action: PlanAction::Uninstall,
                 target: PlanTarget::Application(app.id),
-                preconditions: vec![],
+                preconditions: vec![
+                    Precondition::ScopeVerified,
+                    Precondition::IdentityRevalidated,
+                    Precondition::ProtectionChecked,
+                    Precondition::ConfirmationBoundToRevision,
+                ],
             }],
         )
         .expect("synthetic recorded plan");
