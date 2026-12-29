@@ -3,6 +3,11 @@
 use super::*;
 mod msi;
 mod msi_registry;
+mod rules;
+pub use rules::{
+    RuleActivationRequest, RuleAuthorRequest, RuleCatalog, RuleChange, RuleChangeKind, RuleDetail,
+    RuleDraft, RuleSaveMode, RuleSummary,
+};
 use rustyclear_domain::{
     Candidate, Evidence, EvidenceCoverage, EvidenceDeclaredRoot, EvidenceExecutableHint,
     EvidenceFileOrigin, EvidenceFileOriginCoverage, EvidenceFileScope, EvidenceGraphRow,
@@ -974,6 +979,7 @@ impl Store {
         }
         msi::persist(&txn, anchor, result, cancel)?;
         msi_registry::persist(&txn, anchor, result, cancel)?;
+        rules::persist_evaluation(&txn, anchor, result, cancel)?;
         if refresh_clock {
             let (last_wall, last_effective) = self.review_clock.now().map_err(binding_error)?;
             if last_wall < now || last_effective >= anchor.expires_at {

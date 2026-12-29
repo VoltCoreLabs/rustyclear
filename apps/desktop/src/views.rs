@@ -22,14 +22,19 @@ pub(super) fn render(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
     let compact = desktop
         .sidebar_preference
         .compact(window.viewport_size().width);
-    let content = match desktop.page {
-        Page::Overview => screens::overview(desktop, window, palette, cx),
-        Page::Programs if desktop.loaded_scope.active => {
-            screens::loaded_scope(desktop, palette, cx)
+    let rules_active = desktop.rules.active.is_some();
+    let content = if rules_active {
+        screens::rules_screen(desktop, window, palette, cx)
+    } else {
+        match desktop.page {
+            Page::Overview => screens::overview(desktop, window, palette, cx),
+            Page::Programs if desktop.loaded_scope.active => {
+                screens::loaded_scope(desktop, palette, cx)
+            }
+            Page::Programs => screens::programs(desktop, window, palette, cx),
+            Page::History => screens::history(desktop, palette, cx),
+            Page::Settings => screens::settings(desktop, palette, cx),
         }
-        Page::Programs => screens::programs(desktop, window, palette, cx),
-        Page::History => screens::history(desktop, palette, cx),
-        Page::Settings => screens::settings(desktop, palette, cx),
     };
     TextStyle::Body.apply(
         div()
@@ -81,18 +86,21 @@ pub(super) fn render(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                             .min_w_0()
                             .min_h_0()
                             .when(
-                                desktop.page != Page::Programs
+                                !rules_active
+                                    && desktop.page != Page::Programs
                                     && (desktop.page != Page::History
                                         || desktop.history.detail_id.is_some()),
                                 |this| this.overflow_y_scroll(),
                             )
                             .when(
-                                desktop.page == Page::History
+                                !rules_active
+                                    && desktop.page == Page::History
                                     && desktop.history.detail_id.is_some(),
                                 |this| this.track_scroll(&desktop.history_detail_scroll),
                             )
                             .when(
-                                desktop.page == Page::Programs
+                                rules_active
+                                    || desktop.page == Page::Programs
                                     || (desktop.page == Page::History
                                         && desktop.history.detail_id.is_none()),
                                 |this| this.flex().flex_col().overflow_hidden(),

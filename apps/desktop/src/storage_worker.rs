@@ -17,6 +17,7 @@ use crate::{
     },
     history_state::{HistoryCompletion, HistoryRequest},
     inventory::{CommitRequest, CommitResult, query::IndexedApplication},
+    local_rules::{RuleCompletion, RuleEvaluationState, RuleFailure, RuleJob},
     review::{ReviewCompletion, ReviewRequest},
 };
 use rustyclear_domain::ThemePreference;
@@ -28,21 +29,25 @@ const WORKER_ERROR: &str = "Поток локального хранилища �
 pub(crate) enum EvidenceStorageJob {
     Prepare(Box<EvidencePrepareJob>),
     Commit(Box<EvidenceCommitJob>),
+    Rule(Box<RuleJob>),
 }
 #[derive(Clone, Copy)]
 enum EvidenceStorageKind {
     Prepare(u64),
     Commit(u64),
+    Rule(u64),
 }
 pub(crate) enum EvidenceStorageCompletion {
     Prepare(Box<EvidencePrepareCompletion>),
     Commit(Box<EvidenceCommitCompletion>),
+    Rule(Box<RuleCompletion>),
 }
 impl EvidenceStorageJob {
     fn kind(&self) -> EvidenceStorageKind {
         match self {
             Self::Prepare(job) => EvidenceStorageKind::Prepare(job.generation),
             Self::Commit(job) => EvidenceStorageKind::Commit(job.generation),
+            Self::Rule(job) => EvidenceStorageKind::Rule(job.generation),
         }
     }
     fn run(self, opened: Result<&mut Store, String>) -> EvidenceStorageCompletion {
@@ -79,10 +84,16 @@ impl EvidenceStorageJob {
                             let id = db
                                 .commit_evidence_scan(&job.anchor, &job.result, &job.cancelled)
                                 .map_err(|error| EvidenceFailure::storage(error, false))?;
-                            Ok((id, job.result))
+                            let evaluation = RuleEvaluationState::from_query(
+                                id,
+                                crate::local_rules::RuleEvaluationProvenance::Captured,
+                                db.rule_evaluation(id).map_err(|error| error.to_string()),
+                            );
+                            Ok((id, job.result, evaluation))
                         }),
                 }))
             }
+            Self::Rule(job) => EvidenceStorageCompletion::Rule(Box::new(job.run(opened))),
         }
     }
 }
@@ -101,6 +112,10 @@ impl EvidenceStorageKind {
                     result: Err(EvidenceFailure::new(EvidencePhase::Error, WORKER_ERROR)),
                 }))
             }
+            Self::Rule(generation) => EvidenceStorageCompletion::Rule(Box::new(RuleCompletion {
+                generation,
+                result: Err(RuleFailure::unavailable(WORKER_ERROR)),
+            })),
         }
     }
 }

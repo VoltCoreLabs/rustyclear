@@ -12,6 +12,7 @@ mod id;
 mod operation;
 mod plan;
 mod quarantine;
+mod rules;
 mod window_geometry;
 mod windows_text;
 
@@ -27,6 +28,7 @@ pub use id::*;
 pub use operation::*;
 pub use plan::*;
 pub use quarantine::*;
+pub use rules::*;
 pub use window_geometry::WindowGeometry;
 pub use windows_text::*;
 

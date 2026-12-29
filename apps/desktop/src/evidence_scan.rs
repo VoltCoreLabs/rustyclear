@@ -1,7 +1,7 @@
 //! Explicit selected-app, read-only object evidence lifecycle. Native I/O is
 //! downstream of a fresh Store anchor and a separate consent/start action.
 //! No operation, mutation plan, helper launch or deletion selection is created.
-use crate::review::ReviewTarget;
+use crate::{local_rules::RuleEvaluationState, review::ReviewTarget};
 use gpui::{ScrollHandle, UniformListScrollHandle};
 use rustyclear_domain::{
     ApplicationId, CandidateId, EvidenceCoverage, EvidenceFileOriginCoverage, EvidenceFileScope,
@@ -181,7 +181,7 @@ pub(crate) struct EvidenceCommitJob {
 }
 pub(crate) struct EvidenceCommitCompletion {
     pub generation: u64,
-    pub result: Result<(EvidenceScanId, EvidenceScanResult), EvidenceFailure>,
+    pub result: Result<(EvidenceScanId, EvidenceScanResult, RuleEvaluationState), EvidenceFailure>,
 }
 
 fn scan_failure(error: rustyclear_engine::evidence::EvidenceScanError) -> EvidenceFailure {
@@ -325,6 +325,7 @@ pub(crate) struct EvidenceSession {
     pub msi_progress: Option<EvidenceMsiCoverage>,
     pub msi_registry_progress: Option<EvidenceMsiRegistryCoverage>,
     pub result: Option<EvidenceScanResult>,
+    pub rule_evaluation: RuleEvaluationState,
     pub totals: EvidenceFileTotals,
     pub message: Option<String>,
     pub filter: EvidenceFilter,
@@ -353,6 +354,7 @@ impl EvidenceSession {
             msi_progress: None,
             msi_registry_progress: None,
             result: None,
+            rule_evaluation: RuleEvaluationState::NotRequested,
             totals: EvidenceFileTotals::default(),
             message: None,
             filter: EvidenceFilter::All,
@@ -377,6 +379,7 @@ impl EvidenceSession {
         self.msi_progress = None;
         self.msi_registry_progress = None;
         self.result = None;
+        self.rule_evaluation = RuleEvaluationState::NotRequested;
         self.totals = EvidenceFileTotals::default();
         self.visible.clear();
         self.focused = None;
@@ -860,7 +863,7 @@ impl EvidenceState {
             return true;
         };
         match completion.result {
-            Ok((id, result))
+            Ok((id, result, evaluation))
                 if id == result.id
                     && result.mode == session.scope.mode
                     && result.file_scope == session.scope.file_scope
@@ -877,6 +880,7 @@ impl EvidenceState {
                 session.phase = EvidencePhase::Ready;
                 session.totals = EvidenceFileTotals::from_result(&result);
                 session.result = Some(result);
+                session.rule_evaluation = evaluation;
                 session.filter = EvidenceFilter::All;
                 session.apply_filter();
             }

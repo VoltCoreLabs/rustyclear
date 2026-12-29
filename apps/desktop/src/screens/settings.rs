@@ -88,6 +88,14 @@ pub(crate) fn settings(desktop: &Desktop, palette: Palette, cx: &Context<Desktop
         )
         .child(shell_settings(desktop, palette, cx))
         .child(helper_settings(desktop, palette, cx))
+        .child(panel(palette)
+            .child(TextStyle::SectionTitle.apply(div().child("Локальные правила")))
+            .child(TextStyle::Body.apply(div().whitespace_normal().child("История неизменяемых локальных правил ручной проверки и исключения. Здесь можно прочитать и выключить активное правило; создать или активировать его можно только из точного текущего наблюдения.")))
+            .child({
+                let enabled=!desktop.rules.busy()&&!desktop.evidence.busy();
+                let open=button("settings-local-rules","Открыть локальные правила",ButtonVariant::Secondary,if enabled{ButtonState::Enabled}else{ButtonState::Disabled},palette);
+                if enabled{control(open,&desktop.settings_rules_focus,Command::OpenRulesSettings,cx)}else{open}
+            }))
         .child(storage_panel(&desktop.storage, palette))
         .child(
             panel(palette)

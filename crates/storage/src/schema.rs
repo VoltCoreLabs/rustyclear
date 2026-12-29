@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior, limits::Limit};
 use crate::error::{StorageError, sql};
 
 pub(crate) const APPLICATION_ID: u32 = 0x52535443;
-pub(crate) const SCHEMA_VERSION: u32 = 12;
+pub(crate) const SCHEMA_VERSION: u32 = 13;
 pub(crate) const MAX_DATABASE_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const MAX_RECORD_BYTES: usize = 2 * 1024 * 1024;
 
@@ -244,6 +244,51 @@ const SCHEMA_V12: &[(&str, &str, &str)] = &[
         "table",
         "evidence_msi_registry_relations",
         "CREATE TABLE evidence_msi_registry_relations (scan_id TEXT NOT NULL REFERENCES evidence_msi_registry_scan_modes(scan_id), component_ordinal INTEGER NOT NULL, node_id TEXT, observed_at INTEGER NOT NULL CHECK(typeof(observed_at)='integer' AND observed_at>=0), outcome BLOB NOT NULL CHECK(typeof(outcome)='blob' AND length(outcome) BETWEEN 1 AND 256), PRIMARY KEY(scan_id,component_ordinal), FOREIGN KEY(scan_id,component_ordinal) REFERENCES evidence_msi_components(scan_id,ordinal), FOREIGN KEY(scan_id,node_id) REFERENCES evidence_msi_registry_nodes(scan_id,node_id))",
+    ),
+];
+
+// Typed inert local revisions and exact activation/evaluation history.
+// Never a source of native paths or operation authority.
+const SCHEMA_V13: &[(&str, &str, &str)] = &[
+    (
+        "table",
+        "rule_catalog_state",
+        "CREATE TABLE rule_catalog_state (singleton INTEGER PRIMARY KEY CHECK(singleton=1), generation INTEGER NOT NULL CHECK(typeof(generation)='integer' AND generation BETWEEN 0 AND 16384))",
+    ),
+    (
+        "table",
+        "rules",
+        "CREATE TABLE rules (id TEXT PRIMARY KEY NOT NULL, application_id TEXT NOT NULL REFERENCES applications(id))",
+    ),
+    (
+        "table",
+        "rule_revisions",
+        "CREATE TABLE rule_revisions (rule_id TEXT NOT NULL REFERENCES rules(id), revision INTEGER NOT NULL CHECK(typeof(revision)='integer' AND revision BETWEEN 1 AND 32), capture_scan TEXT NOT NULL, capture_object TEXT NOT NULL, record BLOB NOT NULL CHECK(typeof(record)='blob' AND length(record) BETWEEN 1 AND 65536), PRIMARY KEY(rule_id,revision), FOREIGN KEY(capture_scan,capture_object) REFERENCES evidence_objects(scan_id,object_id))",
+    ),
+    (
+        "table",
+        "rule_active",
+        "CREATE TABLE rule_active (rule_id TEXT PRIMARY KEY NOT NULL REFERENCES rules(id), revision INTEGER NOT NULL, FOREIGN KEY(rule_id,revision) REFERENCES rule_revisions(rule_id,revision))",
+    ),
+    (
+        "table",
+        "rule_changes",
+        "CREATE TABLE rule_changes (sequence INTEGER PRIMARY KEY CHECK(sequence BETWEEN 1 AND 16384), rule_id TEXT NOT NULL, revision INTEGER NOT NULL, kind INTEGER NOT NULL CHECK(typeof(kind)='integer' AND kind BETWEEN 1 AND 5), at INTEGER NOT NULL CHECK(typeof(at)='integer' AND at>=0), previous_active INTEGER, next_active INTEGER, FOREIGN KEY(rule_id,revision) REFERENCES rule_revisions(rule_id,revision), FOREIGN KEY(rule_id,previous_active) REFERENCES rule_revisions(rule_id,revision), FOREIGN KEY(rule_id,next_active) REFERENCES rule_revisions(rule_id,revision))",
+    ),
+    (
+        "index",
+        "rule_change_family_sequence",
+        "CREATE INDEX rule_change_family_sequence ON rule_changes(rule_id,sequence)",
+    ),
+    (
+        "table",
+        "evidence_rule_scan_modes",
+        "CREATE TABLE evidence_rule_scan_modes (scan_id TEXT PRIMARY KEY NOT NULL REFERENCES evidence_scans(id), mode INTEGER NOT NULL CHECK(typeof(mode)='integer' AND mode IN (0,1)), generation INTEGER, CHECK((mode=0 AND generation IS NULL) OR (mode=1 AND typeof(generation)='integer' AND generation BETWEEN 0 AND 16384)))",
+    ),
+    (
+        "table",
+        "evidence_rule_evaluations",
+        "CREATE TABLE evidence_rule_evaluations (scan_id TEXT NOT NULL REFERENCES evidence_rule_scan_modes(scan_id), rule_id TEXT NOT NULL, revision INTEGER NOT NULL, object_id TEXT, record BLOB NOT NULL CHECK(typeof(record)='blob' AND length(record) BETWEEN 1 AND 4096), PRIMARY KEY(scan_id,rule_id), FOREIGN KEY(rule_id,revision) REFERENCES rule_revisions(rule_id,revision), FOREIGN KEY(scan_id,object_id) REFERENCES evidence_objects(scan_id,object_id))",
     ),
 ];
 
@@ -504,6 +549,26 @@ pub(crate) fn initialize(connection: &mut Connection, created: bool) -> Result<(
                 return Err(StorageError::CorruptDatabase);
             }
         }
+        if version < 13 {
+            for (_, _, definition) in SCHEMA_V13 {
+                sql("migration_v13", txn.execute_batch(definition))?;
+            }
+            sql(
+                "rules_initial_generation",
+                txn.execute(
+                    "INSERT INTO rule_catalog_state(singleton,generation) VALUES(1,0)",
+                    [],
+                ),
+            )?;
+            let previous: i64 = sql(
+                "rules_legacy_count",
+                txn.query_row("SELECT COUNT(*) FROM evidence_scans", [], |row| row.get(0)),
+            )?;
+            let inserted=sql("rules_legacy_markers",txn.execute("INSERT INTO evidence_rule_scan_modes(scan_id,mode,generation) SELECT id,0,NULL FROM evidence_scans",[]))?;
+            if i64::try_from(inserted).ok() != Some(previous) {
+                return Err(StorageError::CorruptDatabase);
+            }
+        }
         sql(
             "migration_version",
             txn.pragma_update(None, "user_version", SCHEMA_VERSION),
@@ -647,6 +712,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
     let file_origins = if version >= 10 { SCHEMA_V10 } else { &[] };
     let msi = if version >= 11 { SCHEMA_V11 } else { &[] };
     let msi_registry = if version >= 12 { SCHEMA_V12 } else { &[] };
+    let rules = if version >= 13 { SCHEMA_V13 } else { &[] };
     let mut statement = sql(
         "schema_read",
         connection.prepare(
@@ -679,6 +745,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
             .chain(file_origins.iter())
             .chain(msi.iter())
             .chain(msi_registry.iter())
+            .chain(rules.iter())
             .any(|(expected_kind, expected_name, expected_definition)| {
                 kind == *expected_kind
                     && name == *expected_name
@@ -702,6 +769,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
             + file_origins.len()
             + msi.len()
             + msi_registry.len()
+            + rules.len()
     {
         return Err(StorageError::CorruptDatabase);
     }
