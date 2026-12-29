@@ -15,6 +15,7 @@ pub mod helper_diagnostics;
 pub mod loaded_scope;
 pub mod local_rules;
 pub mod navigation;
+pub mod packages;
 pub mod plan_review;
 pub mod portable_catalog;
 pub mod programs;

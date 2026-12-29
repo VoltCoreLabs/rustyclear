@@ -10,6 +10,7 @@ mod inventory;
 mod loaded_scope;
 mod local_rules;
 mod navigation;
+mod packages;
 mod portable;
 mod program_menu;
 mod quarantine;
@@ -78,6 +79,10 @@ fn run_desktop(
                 KeyBinding::new("down", ListNext, Some("RustyClearQuarantineList")),
                 KeyBinding::new("up", ListPrevious, Some("RustyClearQuarantineList")),
                 KeyBinding::new("enter", ListOpen, Some("RustyClearQuarantineList")),
+                KeyBinding::new("escape", CloseDetails, Some("RustyClearPackages")),
+                KeyBinding::new("down", ListNext, Some("RustyClearPackagesList")),
+                KeyBinding::new("up", ListPrevious, Some("RustyClearPackagesList")),
+                KeyBinding::new("enter", ListOpen, Some("RustyClearPackagesList")),
                 KeyBinding::new("escape", CloseDetails, Some("RustyClearPortable")),
                 KeyBinding::new("down", ListNext, Some("RustyClearPortableList")),
                 KeyBinding::new("up", ListPrevious, Some("RustyClearPortableList")),

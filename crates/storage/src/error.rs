@@ -40,6 +40,12 @@ pub enum StorageError {
     PortableCancelled,
     #[error("Запрос карантина отменён")]
     QuarantineCancelled,
+    #[error("Область каталога пакетов недоступна")]
+    PackageOwnerUnavailable,
+    #[error("Наблюдение пакетов или каталог устарели")]
+    PackageStale,
+    #[error("Сохранение каталога пакетов отменено")]
+    PackageCancelled,
 }
 
 pub(crate) fn io<T>(stage: &'static str, result: std::io::Result<T>) -> Result<T, StorageError> {

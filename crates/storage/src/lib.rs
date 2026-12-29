@@ -6,6 +6,7 @@ mod error;
 mod history;
 mod inventory;
 mod journal;
+mod packages;
 mod portable;
 mod preferences;
 mod profile;
@@ -42,6 +43,7 @@ pub use quarantine::{
     RecoveryRestoreEvidence, RecoveryReviewReason, RecoverySourceEvidence, RecoveryWorklistCursor,
     RecoveryWorklistPage, RecoveryWorklistRow, RecoveryWorklistStamp,
 };
+pub use rustyclear_domain::{PackageCatalogEntry, PackageCatalogSnapshot};
 pub use shell_preferences::{ShellPreferences, SidebarPreference, WindowGeometry};
 
 pub use review::{

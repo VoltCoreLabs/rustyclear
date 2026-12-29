@@ -48,6 +48,12 @@ const PROGRAMS: Item = Item::new(
     IconName::Package,
     Some(Page::Programs),
 );
+const PACKAGES: Item = Item::new(
+    "store",
+    "Microsoft Store / MSIX",
+    IconName::Store,
+    Some(Page::Packages),
+);
 const PORTABLE: Item = Item::new(
     "portable",
     "Portable",
@@ -74,7 +80,7 @@ const GROUPS: &[(SidebarGroup, &[Item])] = &[
         &[
             OVERVIEW,
             PROGRAMS,
-            Item::new("store", "Microsoft Store", IconName::Store, None),
+            PACKAGES,
             PORTABLE,
             Item::new("leftovers", "Остатки", IconName::Leftovers, None),
         ],
@@ -133,6 +139,7 @@ pub(super) fn render(
         // The rail offers every implemented route, independently of saved group state.
         list.child(active_row(OVERVIEW, desktop, palette, true, cx))
             .child(active_row(PROGRAMS, desktop, palette, true, cx))
+            .child(active_row(PACKAGES, desktop, palette, true, cx))
             .child(active_row(PORTABLE, desktop, palette, true, cx))
             .child(active_row(QUARANTINE, desktop, palette, true, cx))
             .child(active_row(HISTORY, desktop, palette, true, cx))
@@ -222,6 +229,7 @@ fn active_row(
 ) -> gpui::Stateful<Div> {
     let (page, focus) = match item.page {
         Some(Page::Programs) => (Page::Programs, &desktop.programs_focus),
+        Some(Page::Packages) => (Page::Packages, &desktop.packages_focus),
         Some(Page::Portable) => (Page::Portable, &desktop.portable_focus),
         Some(Page::Quarantine) => (Page::Quarantine, &desktop.quarantine_focus),
         Some(Page::History) => (Page::History, &desktop.history_focus),

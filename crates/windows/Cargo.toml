@@ -13,6 +13,11 @@ image = { version = "=0.25.10", default-features = false, features = ["ico", "pn
 [target.'cfg(windows)'.dependencies]
 sha2 = "=0.10.9"
 windows = { workspace = true, features = [
+    "ApplicationModel",
+    "Management_Deployment",
+    "System",
+    "Win32_System_WinRT",
+    "Win32_Storage_Packaging_Appx",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_SystemInformation",
