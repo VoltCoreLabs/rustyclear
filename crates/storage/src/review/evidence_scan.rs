@@ -3,6 +3,7 @@
 use super::*;
 mod msi;
 mod msi_registry;
+mod msi_service;
 mod rules;
 pub use rules::{
     RuleActivationRequest, RuleAuthorRequest, RuleCatalog, RuleChange, RuleChangeKind, RuleDetail,
@@ -19,7 +20,9 @@ use rustyclear_domain::{
     RegistryValueName, RegistryView, WindowsText, validate_shortcut_hints,
 };
 use rustyclear_domain::{EvidenceMsiRegistryReport, EvidenceMsiRegistryScope};
-use rustyclear_domain::{EvidenceMsiReport, EvidenceMsiScope};
+use rustyclear_domain::{
+    EvidenceMsiReport, EvidenceMsiScope, EvidenceMsiServiceReport, EvidenceMsiServiceScope,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     cmp::Ordering,
@@ -31,6 +34,7 @@ const PAGE_LIMIT: u32 = 100;
 const GRAPH_BYTES: usize = 40 * 1024 * 1024;
 
 pub struct EvidencePrepareRequest {
+    pub msi_service_scope: EvidenceMsiServiceScope,
     pub msi_registry_scope: EvidenceMsiRegistryScope,
     pub msi_scope: EvidenceMsiScope,
     pub msi_selected: Option<IdentityKey>,
@@ -79,6 +83,9 @@ impl EvidenceScanAnchor {
     }
 }
 pub struct EvidenceScanHeader {
+    /// None is pre-v14 legacy, not actual service evidence.
+    pub msi_service_scope: Option<EvidenceMsiServiceScope>,
+    pub msi_services: Option<EvidenceMsiServiceReport>,
     /// None means pre-v12, not an actual registry context scan.
     pub msi_registry_scope: Option<EvidenceMsiRegistryScope>,
     pub msi_registry: Option<EvidenceMsiRegistryReport>,
@@ -480,6 +487,7 @@ fn current_scope(
         application.id,
     )?;
     let scope = EvidenceScanScope {
+        msi_service_scope: request.msi_service_scope,
         msi_registry_scope: request.msi_registry_scope,
         msi_scope: request.msi_scope,
         msi_binding,
@@ -831,6 +839,7 @@ impl Store {
             || result.file_scope != anchor.scope.file_scope
             || result.msi_scope != anchor.scope.msi_scope
             || result.msi_registry_scope != anchor.scope.msi_registry_scope
+            || result.msi_service_scope != anchor.scope.msi_service_scope
             || result.application_id != anchor.scope.application.id
             || result.cancelled()
             || result.started_at < anchor.prepared_at
@@ -840,6 +849,7 @@ impl Store {
             return Err(StorageError::Conflict("evidence scan stale/cancelled"));
         }
         let request = EvidencePrepareRequest {
+            msi_service_scope: anchor.scope.msi_service_scope,
             msi_registry_scope: anchor.scope.msi_registry_scope,
             msi_scope: anchor.scope.msi_scope,
             msi_selected: anchor
@@ -871,6 +881,7 @@ impl Store {
             || scope.file_scope != anchor.scope.file_scope
             || scope.msi_scope != anchor.scope.msi_scope
             || scope.msi_registry_scope != anchor.scope.msi_registry_scope
+            || scope.msi_service_scope != anchor.scope.msi_service_scope
             || scope.msi_binding != anchor.scope.msi_binding
             || scope.shortcut_hints != anchor.scope.shortcut_hints
             || scope.shortcut_hints_limited != anchor.scope.shortcut_hints_limited
@@ -979,6 +990,7 @@ impl Store {
         }
         msi::persist(&txn, anchor, result, cancel)?;
         msi_registry::persist(&txn, anchor, result, cancel)?;
+        msi_service::persist(&txn, anchor, result, cancel)?;
         rules::persist_evaluation(&txn, anchor, result, cancel)?;
         if refresh_clock {
             let (last_wall, last_effective) = self.review_clock.now().map_err(binding_error)?;
@@ -1099,6 +1111,8 @@ fn read_header(
     rustyclear_domain::validate_file_origin_scope(bound.plan.scope(), &file_origin_coverage)
         .map_err(|_| StorageError::CorruptDatabase)?;
     let mut header = EvidenceScanHeader {
+        msi_service_scope: None,
+        msi_services: None,
         msi_registry_scope: None,
         msi_registry: None,
         msi_scope: None,
@@ -1181,6 +1195,8 @@ fn read_header(
         msi::read_report(connection, &header, bound.plan.scope(), &bound.identity)?;
     (header.msi_registry_scope, header.msi_registry) =
         msi_registry::read_report(connection, &header, bound.plan.scope())?;
+    (header.msi_service_scope, header.msi_services) =
+        msi_service::read_report(connection, &header, bound.plan.scope())?;
     Ok(header)
 }
 fn origin_code(code: u8) -> Result<EvidenceOrigin, StorageError> {

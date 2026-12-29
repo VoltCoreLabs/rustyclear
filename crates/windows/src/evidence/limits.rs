@@ -3,11 +3,11 @@ use crate::discovery::ProofReadTally;
 use rustyclear_domain::{
     EvidenceCoverage, EvidenceCoverageStatus as Status, EvidenceFileOrigin as FileOrigin,
     EvidenceFileOriginCoverage, EvidenceFileScope, EvidenceMsiCoverage, EvidenceMsiNativeSummary,
-    EvidenceMsiRegistryCoverage, EvidenceNativeEvent, EvidenceNativeObject, EvidenceNativeSummary,
-    EvidenceObjectKind, EvidenceOrigin as Origin, EvidenceOriginCoverage,
-    EvidenceOriginReason as Reason, EvidenceScanMode as Mode, EvidenceSourceKind as Source,
-    FileIdentity, MAX_EVIDENCE_OBJECTS, MAX_EVIDENCE_PATH_UNITS, ObjectLocation, RegistryValueName,
-    TimestampMs, WindowsText,
+    EvidenceMsiRegistryCoverage, EvidenceMsiServiceCoverage, EvidenceNativeEvent,
+    EvidenceNativeObject, EvidenceNativeSummary, EvidenceObjectKind, EvidenceOrigin as Origin,
+    EvidenceOriginCoverage, EvidenceOriginReason as Reason, EvidenceScanMode as Mode,
+    EvidenceSourceKind as Source, FileIdentity, MAX_EVIDENCE_OBJECTS, MAX_EVIDENCE_PATH_UNITS,
+    ObjectLocation, RegistryValueName, TimestampMs, WindowsText,
 };
 use std::{
     collections::{HashMap, hash_map::Entry},
@@ -447,6 +447,11 @@ impl<'a, F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>> Scan<'a, F> {
     pub(super) fn msi_registry_progress(&mut self, coverage: EvidenceMsiRegistryCoverage) {
         if coverage.validate().is_ok() {
             self.send(EvidenceNativeEvent::MsiRegistryProgress(coverage));
+        }
+    }
+    pub(super) fn msi_service_progress(&mut self, coverage: EvidenceMsiServiceCoverage) {
+        if coverage.validate().is_ok() {
+            self.send(EvidenceNativeEvent::MsiServiceProgress(coverage));
         }
     }
     pub(super) fn msi_cancelled(&self) -> bool {

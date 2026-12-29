@@ -1967,7 +1967,7 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
         schema::configure(&connection).expect("fixture config");
         connection
             .execute_batch(
-                "DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes;
+                "DROP TABLE evidence_msi_service_relations; DROP TABLE evidence_msi_service_nodes; DROP TABLE evidence_msi_service_scan_modes; DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes;
              DROP TABLE evidence_object_origins;
              DROP TABLE evidence_origin_coverage; DROP TABLE evidence_scan_modes;
              DROP INDEX evidence_scan_history;
@@ -1994,6 +1994,7 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
     let mut scan_request = request.clone();
     scan_request.previous = Some(current);
     let prepare = crate::EvidencePrepareRequest {
+        msi_service_scope: rustyclear_domain::EvidenceMsiServiceScope::NotRequested,
         msi_registry_scope: rustyclear_domain::EvidenceMsiRegistryScope::NotRequested,
         msi_scope: rustyclear_domain::EvidenceMsiScope::NotRequested,
         msi_selected: None,
@@ -2076,6 +2077,8 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
         link_bytes_read: 0,
     };
     let mut evidence = EvidenceScanResult {
+        msi_service_scope: rustyclear_domain::EvidenceMsiServiceScope::NotRequested,
+        msi_services: None,
         msi_registry_scope: rustyclear_domain::EvidenceMsiRegistryScope::NotRequested,
         msi_registry: None,
         msi_scope: rustyclear_domain::EvidenceMsiScope::NotRequested,
@@ -2196,7 +2199,7 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
     {
         let connection = Connection::open(&path).expect("isolated v8 fixture");
         schema::configure(&connection).expect("fixture config");
-        connection.execute_batch("DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes; DROP TABLE evidence_object_origins; DROP TABLE evidence_origin_coverage; DROP TABLE evidence_scan_modes; PRAGMA user_version=8;").expect("construct v8 fixture");
+        connection.execute_batch("DROP TABLE evidence_msi_service_relations; DROP TABLE evidence_msi_service_nodes; DROP TABLE evidence_msi_service_scan_modes; DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes; DROP TABLE evidence_object_origins; DROP TABLE evidence_origin_coverage; DROP TABLE evidence_scan_modes; PRAGMA user_version=8;").expect("construct v8 fixture");
     }
     let mut db = store(&dir).expect("migrate v8 with real graph");
     let legacy_graph = db
@@ -2275,6 +2278,7 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
         )
         .expect("synthetic current metadata");
     let expanded = crate::EvidencePrepareRequest {
+        msi_service_scope: rustyclear_domain::EvidenceMsiServiceScope::NotRequested,
         msi_registry_scope: rustyclear_domain::EvidenceMsiRegistryScope::NotRequested,
         msi_scope: rustyclear_domain::EvidenceMsiScope::NotRequested,
         msi_selected: None,
@@ -2332,6 +2336,8 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
         Some(64),
     );
     let mut linked = EvidenceScanResult {
+        msi_service_scope: rustyclear_domain::EvidenceMsiServiceScope::NotRequested,
+        msi_services: None,
         msi_registry_scope: rustyclear_domain::EvidenceMsiRegistryScope::NotRequested,
         msi_registry: None,
         msi_scope: rustyclear_domain::EvidenceMsiScope::NotRequested,
@@ -2484,6 +2490,7 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
     // metadata, then remove only v10 sidecars in the disposable fixture to
     // exercise actual v9→v10 broad-only legacy preservation.
     let standard_prepare = crate::EvidencePrepareRequest {
+        msi_service_scope: rustyclear_domain::EvidenceMsiServiceScope::NotRequested,
         msi_registry_scope: rustyclear_domain::EvidenceMsiRegistryScope::NotRequested,
         msi_scope: rustyclear_domain::EvidenceMsiScope::NotRequested,
         msi_selected: None,
@@ -2582,6 +2589,8 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
                        sources: Vec<EvidenceFileOriginCoverage>| {
         let count = rows.len() as u32;
         EvidenceScanResult {
+            msi_service_scope: rustyclear_domain::EvidenceMsiServiceScope::NotRequested,
+            msi_services: None,
             msi_registry_scope: rustyclear_domain::EvidenceMsiRegistryScope::NotRequested,
             msi_registry: None,
             msi_scope: rustyclear_domain::EvidenceMsiScope::NotRequested,
@@ -2668,7 +2677,7 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
     {
         let connection = Connection::open(&path).expect("isolated v9 fixture");
         schema::configure(&connection).expect("fixture config");
-        connection.execute_batch("DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes; PRAGMA user_version=9;").expect("construct v9 file fixture");
+        connection.execute_batch("DROP TABLE evidence_msi_service_relations; DROP TABLE evidence_msi_service_nodes; DROP TABLE evidence_msi_service_scan_modes; DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes; PRAGMA user_version=9;").expect("construct v9 file fixture");
     }
     let mut db = store(&dir).expect("migrate v9 graph to v10");
     let legacy_file = db
@@ -2682,6 +2691,7 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
     );
 
     let direct_prepare = crate::EvidencePrepareRequest {
+        msi_service_scope: rustyclear_domain::EvidenceMsiServiceScope::NotRequested,
         msi_registry_scope: rustyclear_domain::EvidenceMsiRegistryScope::NotRequested,
         msi_scope: rustyclear_domain::EvidenceMsiScope::NotRequested,
         msi_selected: None,
@@ -2834,7 +2844,7 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
     {
         let connection = Connection::open(&path).expect("isolated v10 fixture");
         schema::configure(&connection).expect("fixture config");
-        connection.execute_batch("DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; PRAGMA user_version=10;").expect("construct v10 fixture");
+        connection.execute_batch("DROP TABLE evidence_msi_service_relations; DROP TABLE evidence_msi_service_nodes; DROP TABLE evidence_msi_service_scan_modes; DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; PRAGMA user_version=10;").expect("construct v10 fixture");
     }
     let mut db = store(&dir).expect("migrate v10 graph to v11");
     let old = db
@@ -3003,6 +3013,7 @@ fn v11_msi_components_bind_current_primary_and_distinct_registered_clients() {
     let root = WindowsText::new(r"C:\Program Files\SyntheticMSI".encode_utf16().collect())
         .expect("fixture root");
     let mut request = crate::EvidencePrepareRequest {
+        msi_service_scope: rustyclear_domain::EvidenceMsiServiceScope::NotRequested,
         msi_registry_scope: EvidenceMsiRegistryScope::NotRequested,
         review,
         version,
@@ -3159,6 +3170,8 @@ fn v11_msi_components_bind_current_primary_and_distinct_registered_clients() {
         components: vec![component.clone()],
     };
     let mut result = EvidenceScanResult {
+        msi_service_scope: rustyclear_domain::EvidenceMsiServiceScope::NotRequested,
+        msi_services: None,
         msi_registry_scope: EvidenceMsiRegistryScope::NotRequested,
         msi_registry: None,
         id: anchor.id(),
@@ -3308,7 +3321,7 @@ fn v11_msi_components_bind_current_primary_and_distinct_registered_clients() {
         let connection = rusqlite::Connection::open(dir.path().join("state.sqlite3"))
             .expect("isolated v11 fixture");
         schema::configure(&connection).expect("fixture config");
-        connection.execute_batch("DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; PRAGMA user_version=11;").expect("construct v11 fixture");
+        connection.execute_batch("DROP TABLE evidence_msi_service_relations; DROP TABLE evidence_msi_service_nodes; DROP TABLE evidence_msi_service_scan_modes; DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; PRAGMA user_version=11;").expect("construct v11 fixture");
     }
     let mut db = store(&dir).expect("v11 graph migrates to v12");
     let previous = db
@@ -3482,7 +3495,7 @@ fn v11_msi_components_bind_current_primary_and_distinct_registered_clients() {
         let connection = rusqlite::Connection::open(dir.path().join("state.sqlite3"))
             .expect("isolated v12 fixture");
         schema::configure(&connection).expect("fixture config");
-        connection.execute_batch("DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; PRAGMA user_version=12;").expect("construct exact v12 fixture");
+        connection.execute_batch("DROP TABLE evidence_msi_service_relations; DROP TABLE evidence_msi_service_nodes; DROP TABLE evidence_msi_service_scan_modes; DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; PRAGMA user_version=12;").expect("construct exact v12 fixture");
     }
     let mut db = store(&dir).expect("v12 graph to v13");
     assert!(db.rule_evaluation(id).expect("legacy").is_none());
@@ -3761,5 +3774,203 @@ fn v11_msi_components_bind_current_primary_and_distinct_registered_clients() {
         ),
         (2, None, 6)
     );
+    assert!(db.snapshot().expect("metadata only").history.is_empty());
+    drop(db);
+    {
+        let connection = rusqlite::Connection::open(dir.path().join("state.sqlite3"))
+            .expect("isolated v13 fixture");
+        schema::configure(&connection).expect("fixture config");
+        connection.execute_batch("DROP TABLE evidence_msi_service_relations; DROP TABLE evidence_msi_service_nodes; DROP TABLE evidence_msi_service_scan_modes; PRAGMA user_version=13;").expect("exact v13 fixture");
+    }
+    let mut db = store(&dir).expect("v13 nonempty rule and graph to v14");
+    let historical = db
+        .evidence_scan_page(matched_id, 0, 2)
+        .expect("previous graph");
+    assert_eq!(historical.header.msi_service_scope, None);
+    assert!(historical.header.msi_services.is_none());
+    assert_eq!(
+        db.rule_detail(rule_id).expect("v13 preserved").generation,
+        6
+    );
+    assert!(
+        db.rule_evaluation(matched_id)
+            .expect("immutable old rule evaluation")
+            .expect("actual capture")
+            == actual
+    );
+    request.msi_service_scope = EvidenceMsiServiceScope::SelectedMachineServices;
+    request.msi_registry_scope = EvidenceMsiRegistryScope::NotRequested;
+    request.msi_scope = EvidenceMsiScope::NotRequested;
+    request.msi_selected = None;
+    assert!(
+        db.prepare_evidence_scan_at(&request, time(1130)).is_err(),
+        "no service scope without D1"
+    );
+    request.msi_scope = EvidenceMsiScope::SelectedProductComponents;
+    request.msi_selected = Some(selected.identity.clone());
+    let anchor = db
+        .prepare_evidence_scan_at(&request, time(1130))
+        .expect("explicit selected machine service scope");
+    refresh_result(&mut result, &anchor, 1130, 1131, 1132);
+    let contradictory_registry = result.msi_registry.clone();
+    result.msi_registry_scope = EvidenceMsiRegistryScope::NotRequested;
+    result.msi_registry = None;
+    result.msi_service_scope = EvidenceMsiServiceScope::SelectedMachineServices;
+    let msi = result.msi.as_ref().expect("actual current D1");
+    let metadata = EvidenceServiceMetadata {
+        name: WindowsText::new("SyntheticUpdater".encode_utf16().collect()).expect("fixture name"),
+        start: EvidenceServiceStart::Demand,
+        state: EvidenceServiceState::Stopped,
+        account: EvidenceServiceAccount::Other,
+        dependency_count: 1,
+        arguments_present: true,
+    };
+    let service = EvidenceMsiServiceReport {
+        coverage: EvidenceMsiServiceCoverage {
+            status: EvidenceCoverageStatus::Complete,
+            reason: EvidenceOriginReason::Completed,
+            components: 3,
+            service_locators: 2,
+            eligible: 2,
+            locator_attempts: 2,
+            emitted: 2,
+            api_attempts: 13,
+            issues: 0,
+        },
+        nodes: vec![EvidenceMsiServiceNode {
+            id: 0,
+            metadata,
+            file_object: result.rows[1].candidate.object.id,
+            file_identity: replacement,
+        }],
+        relations: msi
+            .components
+            .iter()
+            .enumerate()
+            .map(|(index, c)| EvidenceMsiServiceRelation {
+                component_code: c.component_code,
+                observed_at: c.observed_at,
+                outcome: if index == 0 {
+                    EvidenceMsiServiceOutcome::NoExactTerminalLocator
+                } else {
+                    EvidenceMsiServiceOutcome::ObservedService
+                },
+                node: (index != 0).then_some(0),
+            })
+            .collect(),
+        task_anchor: EvidenceTaskAnchorAvailability::UnavailableNoExactAnchor,
+    };
+    result.msi_services = Some(service.clone());
+    result.msi_services.as_mut().expect("service fixture").nodes[0].file_object =
+        result.rows[0].candidate.object.id;
+    assert!(
+        db.commit_evidence_scan_at(&anchor, &result, time(1133))
+            .is_err(),
+        "service only actual ordinary file, not root Directory"
+    );
+    result.msi_services = Some(service.clone());
+    result.msi_services.as_mut().expect("service fixture").nodes[0].file_identity = FileIdentity {
+        volume_serial: 1,
+        file_id: [7; 16],
+    };
+    assert!(
+        db.commit_evidence_scan_at(&anchor, &result, time(1133))
+            .is_err(),
+        "service requires same observed physical identity"
+    );
+    result.msi_services = Some(service.clone());
+    result
+        .msi_services
+        .as_mut()
+        .expect("service fixture")
+        .coverage
+        .api_attempts = 12;
+    assert!(
+        db.commit_evidence_scan_at(&anchor, &result, time(1133))
+            .is_err(),
+        "one manager and six calls per accepted relation"
+    );
+    result.msi_services = Some(service.clone());
+    result
+        .msi_services
+        .as_mut()
+        .expect("service fixture")
+        .relations[2]
+        .component_code = uuid::Uuid::new_v4();
+    assert!(
+        db.commit_evidence_scan_at(&anchor, &result, time(1133))
+            .is_err(),
+        "no synthetic unselected relation"
+    );
+    result.msi_services = Some(service.clone());
+    let ObjectLocation::File { path, .. } = &mut result.rows[1].candidate.object.location else {
+        panic!("fixture file")
+    };
+    let old_path = std::mem::replace(
+        path,
+        WindowsText::new(
+            r"C:\Program Files\SyntheticMSI\fixture.dat"
+                .encode_utf16()
+                .collect(),
+        )
+        .expect("nonexecutable fixture"),
+    );
+    assert!(
+        db.commit_evidence_scan_at(&anchor, &result, time(1133))
+            .is_err(),
+        "service link must be actual .exe row"
+    );
+    let mut no_matches = service.clone();
+    no_matches.nodes.clear();
+    no_matches.coverage.service_locators = 0;
+    no_matches.coverage.eligible = 0;
+    no_matches.coverage.locator_attempts = 0;
+    no_matches.coverage.emitted = 0;
+    no_matches.coverage.api_attempts = 0;
+    for relation in &mut no_matches.relations {
+        relation.outcome = EvidenceMsiServiceOutcome::NoExactTerminalLocator;
+        relation.node = None;
+    }
+    result.msi_services = Some(no_matches);
+    assert!(
+        db.commit_evidence_scan_at(&anchor, &result, time(1133))
+            .is_err(),
+        "even empty complete scope requires actual accepted one-link exe index"
+    );
+    result.msi_services = Some(service.clone());
+    let ObjectLocation::File { path, .. } = &mut result.rows[1].candidate.object.location else {
+        panic!("fixture file")
+    };
+    *path = old_path;
+    request.msi_registry_scope = EvidenceMsiRegistryScope::SelectedSharedKeyContexts;
+    let both = db
+        .prepare_evidence_scan_at(&request, time(1130))
+        .expect("both independent explicit modes");
+    result.id = both.id();
+    result.msi_registry_scope = request.msi_registry_scope;
+    result.msi_registry = contradictory_registry;
+    assert!(
+        db.commit_evidence_scan_at(&both, &result, time(1133))
+            .is_err(),
+        "same actual component cannot be TypeLib key and terminal Services locator"
+    );
+    result.id = anchor.id();
+    result.msi_registry_scope = EvidenceMsiRegistryScope::NotRequested;
+    result.msi_registry = None;
+    let service_id = db
+        .commit_evidence_scan_at(&anchor, &result, time(1133))
+        .expect("two actual component links and one service node");
+    drop(db);
+    let db = store(&dir).expect("reopen v14");
+    let page = db
+        .evidence_scan_page(service_id, 0, 2)
+        .expect("read-only service graph");
+    assert_eq!(
+        page.header.msi_service_scope,
+        Some(EvidenceMsiServiceScope::SelectedMachineServices)
+    );
+    assert!(page.header.msi_services.expect("exact service report") == service);
+    assert_eq!(page.rows.len(), 2);
+    assert_eq!(page.rows[1].candidate.ownership, Ownership::Unknown);
     assert!(db.snapshot().expect("metadata only").history.is_empty());
 }

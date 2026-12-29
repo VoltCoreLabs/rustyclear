@@ -5,6 +5,7 @@ mod api;
 mod clients;
 mod path;
 mod registry_context;
+mod service;
 use super::{
     files::HeldTree,
     limits::{Scan, observed_now},
@@ -15,9 +16,11 @@ use rustyclear_domain::{
     EvidenceCoverageStatus as Status, EvidenceMsiCoverage, EvidenceMsiKeyPathStatus as PathStatus,
     EvidenceMsiNativeComponent, EvidenceMsiNativeSummary, EvidenceMsiRegistryCoverage,
     EvidenceMsiRegistryNativeSummary, EvidenceMsiRegistryObservation, EvidenceMsiRegistryOutcome,
-    EvidenceMsiRegistryScope, EvidenceMsiScope, EvidenceNativeEvent,
-    EvidenceOriginReason as Reason, EvidenceScanScope, IdentityKey, MAX_EVIDENCE_MSI_CLIENTS,
-    MAX_EVIDENCE_MSI_COMPONENTS, MAX_EVIDENCE_MSI_INDEX_IDS, UserSid,
+    EvidenceMsiRegistryScope, EvidenceMsiScope, EvidenceMsiServiceCoverage,
+    EvidenceMsiServiceNativeSummary, EvidenceMsiServiceObservation, EvidenceMsiServiceOutcome,
+    EvidenceMsiServiceScope, EvidenceNativeEvent, EvidenceOriginReason as Reason,
+    EvidenceScanScope, IdentityKey, MAX_EVIDENCE_MSI_CLIENTS, MAX_EVIDENCE_MSI_COMPONENTS,
+    MAX_EVIDENCE_MSI_INDEX_IDS, UserSid,
 };
 use std::{
     collections::HashSet,
@@ -107,6 +110,65 @@ fn registry_summary(
         observations,
     })
 }
+fn service_requested(request: &EvidenceScanScope) -> bool {
+    request.msi_service_scope == EvidenceMsiServiceScope::SelectedMachineServices
+}
+fn service_coverage(
+    d1: &EvidenceMsiCoverage,
+    observations: &[EvidenceMsiServiceObservation],
+    budget: &service::Budget,
+    scope_available: bool,
+) -> EvidenceMsiServiceCoverage {
+    let issues = observations
+        .iter()
+        .filter(|row| !row.outcome.completed())
+        .count() as u32;
+    let (status, reason) = if d1.status == Status::Cancelled || d1.reason == Reason::Invalidated {
+        (d1.status, d1.reason)
+    } else if d1.status == Status::Unavailable {
+        (Status::Unavailable, d1.reason)
+    } else if !scope_available {
+        (Status::Unavailable, Reason::ScopeUnavailable)
+    } else if budget.limited() || d1.status == Status::Truncated {
+        (Status::Truncated, Reason::Limit)
+    } else if d1.status == Status::Complete && issues == 0 {
+        (Status::Complete, Reason::Completed)
+    } else {
+        (Status::Partial, Reason::ScopeUnavailable)
+    };
+    EvidenceMsiServiceCoverage {
+        status,
+        reason,
+        components: observations.len() as u32,
+        service_locators: observations
+            .iter()
+            .filter(|row| row.outcome.encoded())
+            .count() as u32,
+        eligible: observations
+            .iter()
+            .filter(|row| row.outcome.eligible())
+            .count() as u32,
+        locator_attempts: budget.locators(),
+        emitted: observations
+            .iter()
+            .filter(|row| row.outcome.observed())
+            .count() as u32,
+        api_attempts: budget.attempts(),
+        issues,
+    }
+}
+fn service_summary(
+    request: &EvidenceScanScope,
+    d1: &EvidenceMsiCoverage,
+    observations: Vec<EvidenceMsiServiceObservation>,
+    budget: &service::Budget,
+    scope_available: bool,
+) -> Option<EvidenceMsiServiceNativeSummary> {
+    service_requested(request).then(|| EvidenceMsiServiceNativeSummary {
+        coverage: service_coverage(d1, &observations, budget, scope_available),
+        observations,
+    })
+}
 /// Requested but not performed is explicit, never a fabricated zero index.
 /// The context, if an anchor was supplied, is the requested scope only.
 pub(super) fn initial_summary(
@@ -123,6 +185,7 @@ pub(super) fn initial_summary(
         let row = coverage(request, status, reason);
         EvidenceMsiNativeSummary {
             registry: registry_summary(request, &row, vec![], &registry_context::Budget::default()),
+            services: service_summary(request, &row, vec![], &service::Budget::default(), false),
             coverage: row,
             components: vec![],
         }
@@ -139,6 +202,7 @@ fn finish_empty(
     row.issues = u32::from(row.api_attempts != 0 && status != Status::Cancelled);
     EvidenceMsiNativeSummary {
         registry: registry_summary(request, &row, vec![], &registry_context::Budget::default()),
+        services: service_summary(request, &row, vec![], &service::Budget::default(), false),
         coverage: row,
         components: vec![],
     }
@@ -183,6 +247,11 @@ pub(super) fn scan<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
     let Some(selected_context) = Context::selected(context, owner) else {
         return initial_summary(request, Status::Unavailable, Reason::ScopeUnavailable);
     };
+    if service_requested(request)
+        && selected_context.tag != rustyclear_domain::EvidenceMsiContext::Machine
+    {
+        return initial_summary(request, Status::Unavailable, Reason::ScopeUnavailable);
+    }
     let Some(known) = clients::known_clients(binding, owner) else {
         return initial_summary(request, Status::Unavailable, Reason::ScopeUnavailable);
     };
@@ -198,6 +267,7 @@ pub(super) fn scan<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
         return initial_summary(request, Status::Unavailable, Reason::Invalidated);
     }
     let index = scan.take_msi_files();
+    let service_file_scope = service_requested(request) && service::file_scope(held, &index);
     let full_deadline = scan.native_deadline();
     let work_deadline = full_deadline
         .checked_sub(FINAL_BINDING_RESERVE)
@@ -252,11 +322,21 @@ pub(super) fn scan<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
     let mut nodes = Vec::new();
     let mut registry_observations = Vec::new();
     let mut registry_budget = registry_context::Budget::default();
+    let mut service_observations = Vec::new();
+    let mut service_budget = service::Budget::default();
     if registry_requested(request) {
         scan.msi_registry_progress(registry_coverage(
             &row,
             &registry_observations,
             &registry_budget,
+        ));
+    }
+    if service_requested(request) {
+        scan.msi_service_progress(service_coverage(
+            &row,
+            &service_observations,
+            &service_budget,
+            service_file_scope,
         ));
     }
     let mut selected_ids = HashSet::new();
@@ -338,8 +418,15 @@ pub(super) fn scan<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
                     index: &index,
                     deadline: work_deadline,
                     registry_owner: registry_requested(request).then_some(owner),
+                    service_requested: service_requested(request),
+                    service_file_scope,
                 };
-                let mut path = match path_request.initial(&mut budget, &mut registry_budget, scan) {
+                let mut path = match path_request.initial(
+                    &mut budget,
+                    &mut registry_budget,
+                    &mut service_budget,
+                    scan,
+                ) {
                     Ok(path) => path,
                     Err(failure) => {
                         row.issues += 1;
@@ -381,16 +468,21 @@ pub(super) fn scan<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
                     incomplete = true;
                     continue;
                 }
-                let path_stable =
-                    match path_request.finish(&mut path, &mut budget, &mut registry_budget, scan) {
-                        Ok(stable) => stable,
-                        Err(failure) => {
-                            row.issues += 1;
-                            limited |= matches!(failure, Failure::Limit | Failure::Stopped);
-                            incomplete = true;
-                            break;
-                        }
-                    };
+                let path_stable = match path_request.finish(
+                    &mut path,
+                    &mut budget,
+                    &mut registry_budget,
+                    &mut service_budget,
+                    scan,
+                ) {
+                    Ok(stable) => stable,
+                    Err(failure) => {
+                        row.issues += 1;
+                        limited |= matches!(failure, Failure::Limit | Failure::Stopped);
+                        incomplete = true;
+                        break;
+                    }
+                };
                 if !path_stable
                     || matches!(
                         path.status,
@@ -419,7 +511,7 @@ pub(super) fn scan<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
                 let (edges, client_coverage) =
                     after.project(selected_context.tag, *product_code, &known);
                 let key_path_status = path.status;
-                let (file, registry) = path.parts(component, observed_at);
+                let (file, registry, service) = path.parts(component, observed_at);
                 if registry_requested(request) {
                     // Every actual emitted D1 component has one explicit D2
                     // outcome. This fallback is non-positive and never invents
@@ -432,6 +524,15 @@ pub(super) fn scan<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
                             key: None,
                         },
                     ));
+                }
+                if service_requested(request) {
+                    service_observations.push(service.unwrap_or(EvidenceMsiServiceObservation {
+                        component_code: component,
+                        observed_at,
+                        outcome: EvidenceMsiServiceOutcome::NotChecked,
+                        metadata: None,
+                        file: None,
+                    }));
                 }
                 nodes.push(EvidenceMsiNativeComponent {
                     component_code: component,
@@ -462,6 +563,14 @@ pub(super) fn scan<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
                     &registry_budget,
                 ));
             }
+            if service_requested(request) {
+                scan.msi_service_progress(service_coverage(
+                    &row,
+                    &service_observations,
+                    &service_budget,
+                    service_file_scope,
+                ));
+            }
         }
     }
     if !index_finished && index_failure.is_none() {
@@ -474,6 +583,13 @@ pub(super) fn scan<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
         row.api_attempts = budget.attempts();
         return Some(EvidenceMsiNativeSummary {
             registry: registry_summary(request, &row, registry_observations, &registry_budget),
+            services: service_summary(
+                request,
+                &row,
+                service_observations,
+                &service_budget,
+                service_file_scope,
+            ),
             coverage: row,
             components: nodes,
         });
@@ -503,6 +619,13 @@ pub(super) fn scan<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
         };
         return Some(EvidenceMsiNativeSummary {
             registry: registry_summary(request, &row, registry_observations, &registry_budget),
+            services: service_summary(
+                request,
+                &row,
+                service_observations,
+                &service_budget,
+                service_file_scope,
+            ),
             coverage: row,
             components: nodes,
         });
@@ -529,6 +652,13 @@ pub(super) fn scan<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
     };
     Some(EvidenceMsiNativeSummary {
         registry: registry_summary(request, &row, registry_observations, &registry_budget),
+        services: service_summary(
+            request,
+            &row,
+            service_observations,
+            &service_budget,
+            service_file_scope,
+        ),
         coverage: row,
         components: nodes,
     })

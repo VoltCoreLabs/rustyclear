@@ -11,7 +11,10 @@ use rustyclear_domain::{
     EvidenceCoverageStatus, EvidenceMsiComponent, EvidenceMsiContext, EvidenceMsiCoverage,
     EvidenceMsiKeyPathStatus, EvidenceMsiRegistryCoverage, EvidenceMsiRegistryOrigin,
     EvidenceMsiRegistryOutcome, EvidenceMsiRegistryRelation, EvidenceMsiRegistryReport,
-    EvidenceMsiRegistryScope, EvidenceMsiReport, EvidenceMsiScope, IdentityKey, MsiContext,
+    EvidenceMsiRegistryScope, EvidenceMsiReport, EvidenceMsiScope, EvidenceMsiServiceCoverage,
+    EvidenceMsiServiceOutcome, EvidenceMsiServiceReport, EvidenceMsiServiceScope,
+    EvidenceObjectKind, EvidenceServiceAccount, EvidenceServiceStart, EvidenceServiceState,
+    EvidenceTaskAnchorAvailability, IdentityKey, MsiContext, ObjectLocation,
 };
 use rustyclear_ui::{
     components::{
@@ -20,8 +23,11 @@ use rustyclear_ui::{
             MsiClientCoverageRow, MsiClientRow, MsiComponentDetailsData, MsiComponentRowData,
             MsiCoverageData, MsiEvidenceContext, MsiKeyPathStatus, MsiRegistryCoverageData,
             MsiRegistryKeyData, MsiRegistryOrigin, MsiRegistryOutcome, MsiRegistryRelationData,
+            MsiServiceAccount, MsiServiceCoverageData, MsiServiceNodeData, MsiServiceOutcome,
+            MsiServiceRelationData, MsiServiceStart, MsiServiceState, MsiTaskAnchorAvailability,
             msi_component_details, msi_component_row, msi_components_table, msi_coverage_panel,
-            msi_registry_context_panel, msi_registry_coverage_panel,
+            msi_registry_context_panel, msi_registry_coverage_panel, msi_service_context_panel,
+            msi_service_coverage_panel,
         },
     },
     theme::{ColorRole, Palette, Spacing, TextStyle, geometry},
@@ -39,6 +45,21 @@ pub(super) fn registry_scope_label(scope: EvidenceMsiRegistryScope) -> &'static 
         EvidenceMsiRegistryScope::NotRequested => "MSI-ключи: не запрошены",
         EvidenceMsiRegistryScope::SelectedSharedKeyContexts => "MSI-ключи: точные контексты",
     }
+}
+pub(super) fn service_scope_label(scope: EvidenceMsiServiceScope) -> &'static str {
+    match scope {
+        EvidenceMsiServiceScope::NotRequested => "Службы MSI: не запрошены",
+        EvidenceMsiServiceScope::SelectedMachineServices => "Службы MSI: точные машинные контексты",
+    }
+}
+pub(super) fn service_eligible(session: &EvidenceSession) -> bool {
+    matches!(
+        session.scope.msi_selected.as_ref(),
+        Some(IdentityKey::Msi {
+            context: MsiContext::Machine,
+            ..
+        })
+    )
 }
 pub(super) fn selected_label(identity: &IdentityKey) -> Option<String> {
     let IdentityKey::Msi {
@@ -170,6 +191,132 @@ fn registry_relation_panel(
         }
     });
     msi_registry_context_panel(data.as_ref(), palette)
+}
+pub(super) fn service_coverage_panel(
+    coverage: Option<&EvidenceMsiServiceCoverage>,
+    task_anchor: Option<EvidenceTaskAnchorAvailability>,
+    palette: Palette,
+) -> Div {
+    let data = coverage.map(|coverage| MsiServiceCoverageData {
+        status: ui_status(coverage.status),
+        reason: ui_reason(coverage.reason),
+        components: coverage.components,
+        service_locators: coverage.service_locators,
+        eligible: coverage.eligible,
+        locator_attempts: coverage.locator_attempts,
+        emitted: coverage.emitted,
+        api_attempts: coverage.api_attempts,
+        issues: coverage.issues,
+        task_anchor: task_anchor.map(|anchor| match anchor {
+            EvidenceTaskAnchorAvailability::UnavailableNoExactAnchor => {
+                MsiTaskAnchorAvailability::UnavailableNoExactAnchor
+            }
+        }),
+    });
+    msi_service_coverage_panel(data.as_ref(), palette)
+}
+pub(super) fn service_report_partial(report: &EvidenceMsiServiceReport) -> bool {
+    report.coverage.status != EvidenceCoverageStatus::Complete || report.coverage.issues != 0
+}
+fn service_report(session: &EvidenceSession) -> Option<&EvidenceMsiServiceReport> {
+    session.result.as_ref()?.msi_services.as_ref()
+}
+fn service_outcome(outcome: EvidenceMsiServiceOutcome) -> MsiServiceOutcome {
+    match outcome {
+        EvidenceMsiServiceOutcome::NotChecked => MsiServiceOutcome::NotChecked,
+        EvidenceMsiServiceOutcome::NoObservedRoot => MsiServiceOutcome::NoObservedRoot,
+        EvidenceMsiServiceOutcome::NoExactTerminalLocator => {
+            MsiServiceOutcome::NoExactTerminalLocator
+        }
+        EvidenceMsiServiceOutcome::UnsupportedLocator => MsiServiceOutcome::UnsupportedLocator,
+        EvidenceMsiServiceOutcome::LocatorUnavailable => MsiServiceOutcome::LocatorUnavailable,
+        EvidenceMsiServiceOutcome::ServiceUnavailable => MsiServiceOutcome::ServiceUnavailable,
+        EvidenceMsiServiceOutcome::UnsupportedConfig => MsiServiceOutcome::UnsupportedConfig,
+        EvidenceMsiServiceOutcome::NoMatchingObservedFile => {
+            MsiServiceOutcome::NoMatchingObservedFile
+        }
+        EvidenceMsiServiceOutcome::Changed => MsiServiceOutcome::Changed,
+        EvidenceMsiServiceOutcome::Limit => MsiServiceOutcome::Limit,
+        EvidenceMsiServiceOutcome::ObservedService => MsiServiceOutcome::ObservedService,
+    }
+}
+fn service_relation_panel(
+    session: &EvidenceSession,
+    component: &EvidenceMsiComponent,
+    palette: Palette,
+) -> Div {
+    let data = service_report(session).and_then(|report| {
+        let relation = report
+            .relations
+            .iter()
+            .find(|relation| relation.component_code == component.component_code)?;
+        let node = if relation.outcome == EvidenceMsiServiceOutcome::ObservedService {
+            relation
+                .node
+                .and_then(|id| report.nodes.iter().find(|node| node.id == id))
+                .map(|node| {
+                    let observed_file = session.result.as_ref().and_then(|result| {
+                        result.rows.iter().find_map(|row| {
+                            let object = &row.candidate.object;
+                            if object.id != node.file_object || row.kind != EvidenceObjectKind::File
+                            {
+                                return None;
+                            }
+                            match &object.location {
+                                ObjectLocation::File {
+                                    path,
+                                    identity: Some(identity),
+                                    ..
+                                } if *identity == node.file_identity => {
+                                    let path = path.display_lossy();
+                                    let name = path.rsplit('\\').next()?;
+                                    Some(safe_display(name).into())
+                                }
+                                _ => None,
+                            }
+                        })
+                    });
+                    MsiServiceNodeData {
+                        name: safe_display(&node.metadata.name.display_lossy()).into(),
+                        start: match node.metadata.start {
+                            EvidenceServiceStart::Automatic => MsiServiceStart::Automatic,
+                            EvidenceServiceStart::Demand => MsiServiceStart::Demand,
+                            EvidenceServiceStart::Disabled => MsiServiceStart::Disabled,
+                        },
+                        state: match node.metadata.state {
+                            EvidenceServiceState::Stopped => MsiServiceState::Stopped,
+                            EvidenceServiceState::StartPending => MsiServiceState::StartPending,
+                            EvidenceServiceState::StopPending => MsiServiceState::StopPending,
+                            EvidenceServiceState::Running => MsiServiceState::Running,
+                            EvidenceServiceState::ContinuePending => {
+                                MsiServiceState::ContinuePending
+                            }
+                            EvidenceServiceState::PausePending => MsiServiceState::PausePending,
+                            EvidenceServiceState::Paused => MsiServiceState::Paused,
+                        },
+                        account: match node.metadata.account {
+                            EvidenceServiceAccount::LocalSystem => MsiServiceAccount::LocalSystem,
+                            EvidenceServiceAccount::LocalService => MsiServiceAccount::LocalService,
+                            EvidenceServiceAccount::NetworkService => {
+                                MsiServiceAccount::NetworkService
+                            }
+                            EvidenceServiceAccount::Other => MsiServiceAccount::Other,
+                        },
+                        dependency_count: node.metadata.dependency_count,
+                        arguments_present: node.metadata.arguments_present,
+                        observed_file,
+                    }
+                })
+        } else {
+            None
+        };
+        Some(MsiServiceRelationData {
+            outcome: service_outcome(relation.outcome),
+            observed_at: format!("{} UTC", super::utc_label(relation.observed_at.get())).into(),
+            node,
+        })
+    });
+    msi_service_context_panel(data.as_ref(), palette)
 }
 fn component_partial(component: &EvidenceMsiComponent) -> bool {
     component
@@ -323,6 +470,11 @@ fn inspector(
                             session.scope.msi_registry_scope
                                 == EvidenceMsiRegistryScope::SelectedSharedKeyContexts,
                             |this| this.child(registry_relation_panel(session, component, palette)),
+                        )
+                        .when(
+                            session.scope.msi_service_scope
+                                == EvidenceMsiServiceScope::SelectedMachineServices,
+                            |this| this.child(service_relation_panel(session, component, palette)),
                         ),
                 ),
         )
@@ -382,6 +534,10 @@ pub(super) fn report_screen(
     if session.show_msi_coverage || report.components.is_empty() {
         let coverage=div().flex().flex_col().gap(Spacing::S8.px()).child(coverage_panel(&report.coverage,palette))
             .when(session.scope.msi_registry_scope==EvidenceMsiRegistryScope::SelectedSharedKeyContexts,|this|this.child(registry_coverage_panel(registry_report(session).map(|result|&result.coverage),palette)))
+            .when(session.scope.msi_service_scope==EvidenceMsiServiceScope::SelectedMachineServices,|this| {
+                let report=service_report(session);
+                this.child(service_coverage_panel(report.map(|report|&report.coverage),report.map(|report|report.task_anchor),palette))
+            })
             .when(report.components.is_empty(),|this|this.child(TextStyle::Body.apply(div().whitespace_normal().child("Компонентные связи не получены. Смотрите фактический статус покрытия; это не доказывает отсутствие компонентов."))));
         return content
             .when(session.show_msi_coverage, |this| {

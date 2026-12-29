@@ -224,6 +224,7 @@ mod tests {
             context: MsiContext::Machine,
         };
         let scope = EvidenceScanScope {
+            msi_service_scope: rustyclear_domain::EvidenceMsiServiceScope::NotRequested,
             msi_registry_scope: EvidenceMsiRegistryScope::SelectedSharedKeyContexts,
             msi_scope: EvidenceMsiScope::SelectedProductComponents,
             msi_binding: Some(EvidenceMsiBinding {
