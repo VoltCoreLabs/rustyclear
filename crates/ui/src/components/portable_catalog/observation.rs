@@ -48,7 +48,6 @@ pub fn portable_observation_panel(
     view: PortableObservationView,
     palette: Palette,
 ) -> Div {
-    let coverage = data.coverage;
     let panel = section(
         match view {
             PortableObservationView::Preview => "Предпросмотр Portable",
