@@ -253,6 +253,19 @@ fn status_bar(desktop: &Desktop, palette: Palette) -> Div {
         "Не удалось прочитать записи журнала"
     } else if desktop.page == Page::History && desktop.history.copy_feedback.is_some() {
         "Код ошибки передан буферу обмена"
+    } else if let Some(session) = &desktop.evidence.active {
+        match session.phase {
+            crate::evidence_scan::EvidencePhase::Preparing => {
+                "Проверяем актуальность выбранного обзора"
+            }
+            crate::evidence_scan::EvidencePhase::Scanning => {
+                "Читаем связанные объекты · только метаданные"
+            }
+            crate::evidence_scan::EvidencePhase::Saving => {
+                "Сохраняем локальные сведения сканирования"
+            }
+            _ => "Связанные объекты · только просмотр",
+        }
     } else if desktop.review.loading() {
         "Предварительная проверка · без изменения Windows"
     } else if desktop.inventory.phase == ScanPhase::Running {

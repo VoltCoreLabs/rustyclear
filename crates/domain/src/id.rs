@@ -58,6 +58,7 @@ id!(PlanId);
 id!(OperationId);
 id!(ObjectId);
 id!(CandidateId);
+id!(EvidenceScanId);
 id!(QuarantineId);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

@@ -234,6 +234,75 @@ fn read_property<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
     Err(MsiFailure::Limit)
 }
 
+/// Re-read only exact current installed ProductCode/context and location for
+/// an explicit selected app. No enumeration/repair/other-user or package open.
+pub(crate) fn selected_msi_snapshot(
+    identity: &IdentityKey,
+    cancel: &std::sync::atomic::AtomicBool,
+    deadline: std::time::Instant,
+    read_location: bool,
+) -> Result<Option<WindowsText>, ()> {
+    if cancel.load(std::sync::atomic::Ordering::Acquire) || std::time::Instant::now() >= deadline {
+        return Err(());
+    }
+    let IdentityKey::Msi {
+        product_code,
+        context,
+    } = identity
+    else {
+        return Err(());
+    };
+    if product_code.is_nil() {
+        return Err(());
+    }
+    super::sid::ensure_unimpersonated().map_err(|_| ())?;
+    let own = super::sid::current_user_sid().map_err(|_| ())?;
+    let (source, native_context) = match context {
+        MsiContext::Machine => (DiscoverySource::MsiMachine, MSIINSTALLCONTEXT_MACHINE),
+        MsiContext::UserManaged(sid) if *sid == own => (
+            DiscoverySource::MsiUserManaged,
+            MSIINSTALLCONTEXT_USERMANAGED,
+        ),
+        MsiContext::UserUnmanaged(sid) if *sid == own => (
+            DiscoverySource::MsiUserUnmanaged,
+            MSIINSTALLCONTEXT_USERUNMANAGED,
+        ),
+        _ => return Err(()),
+    };
+    let code: Vec<u16> = format!("{{{}}}", product_code.hyphenated())
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let code: [u16; 39] = code.try_into().map_err(|_| ())?;
+    let product = ProductInstance {
+        code,
+        product_id: *product_code,
+        context: native_context,
+    };
+    let mut scan = Scan::selected_evidence(cancel, deadline, |_| ControlFlow::Continue(()));
+    let state = read_property(&mut scan, source, &product, INSTALLPROPERTY_PRODUCTSTATE)
+        .map_err(|_| ())?
+        .ok_or(())?;
+    if state.as_wide() != [53] {
+        return Err(());
+    }
+    // Explicit registry-only evidence requests never fetch an InstallLocation
+    // payload. ProductState is the exact current installed-instance proof.
+    let location = if read_location {
+        read_property(&mut scan, source, &product, INSTALLPROPERTY_INSTALLLOCATION)
+            .map_err(|_| ())?
+    } else {
+        None
+    };
+    let state = read_property(&mut scan, source, &product, INSTALLPROPERTY_PRODUCTSTATE)
+        .map_err(|_| ())?
+        .ok_or(())?;
+    if state.as_wide() != [53] {
+        return Err(());
+    }
+    Ok(location)
+}
+
 fn optional_property<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
     scan: &mut Scan<'_, F>,
     source: DiscoverySource,

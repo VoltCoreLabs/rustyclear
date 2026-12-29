@@ -32,6 +32,7 @@ pub(super) fn review_screen(desktop: &Desktop, palette: Palette, cx: &Context<De
         });
     let actions = div()
         .flex()
+        .flex_wrap()
         .gap(Spacing::S8.px())
         .items_center()
         .child(control(
@@ -46,6 +47,20 @@ pub(super) fn review_screen(desktop: &Desktop, palette: Palette, cx: &Context<De
             Command::CloseReview,
             cx,
         ))
+        .when(desktop.evidence_binding().is_some(), |this| {
+            this.child(control(
+                button(
+                    "review-evidence",
+                    "Связанные объекты",
+                    ButtonVariant::Secondary,
+                    ButtonState::Enabled,
+                    palette,
+                ),
+                &desktop.evidence_open_focus,
+                Command::OpenEvidence(session.sequence),
+                cx,
+            ))
+        })
         .when(recheck, |this| {
             this.child(control(
                 button(

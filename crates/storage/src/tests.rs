@@ -1811,7 +1811,7 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
         connection.execute("INSERT INTO dry_run_reviews(plan_id,revision,scan_id,observed_identity,observed_at) VALUES(?1,1,?2,?3,1000)",params![legacy.id.to_string(),scan.to_string(),&raw_identity]).expect("old binding");
     }
     let mut db = store(&dir).expect("migrate v6");
-    assert_eq!(db.schema_version(), 7);
+    assert_eq!(db.schema_version(), schema::SCHEMA_VERSION);
     assert_eq!(
         db.load_shell_preferences().expect("prior shell").sidebar,
         SidebarPreference::Compact
@@ -1958,6 +1958,181 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
     );
     db.verify_dry_run_seal_at(&request, current, next.seal, time(1301))
         .expect("new revision");
+    // Re-create the exact prior branded v7 schema in this disposable fixture,
+    // preserving real v7 review bytes; only the empty new evidence tables are
+    // removed. Reopen exercises actual v7→v8 additive migration.
+    drop(db);
+    {
+        let connection = Connection::open(&path).expect("isolated v7 fixture");
+        schema::configure(&connection).expect("fixture config");
+        connection
+            .execute_batch(
+                "DROP INDEX evidence_scan_history;
+             DROP TABLE evidence_dependencies; DROP TABLE evidence_facts;
+             DROP TABLE evidence_objects; DROP TABLE evidence_scans;
+             PRAGMA user_version=7;",
+            )
+            .expect("construct v7 fixture");
+    }
+    let mut db = store(&dir).expect("migrate v7 with real sealed review");
+    assert_eq!(db.schema_version(), schema::SCHEMA_VERSION);
+    db.verify_dry_run_seal_at(&request, current, next.seal, time(1301))
+        .expect("v7 seal preserved");
+    use rustyclear_domain::{
+        Candidate, CandidateId, Confidence, DataCategory, EvidenceCoverage, EvidenceCoverageStatus,
+        EvidenceFactReason, EvidenceGraphRow, EvidenceObjectKind, EvidenceOwnerEdge,
+        EvidenceRelationship, EvidenceScanResult, EvidenceSourceKind, ObjectId, ObjectLocation,
+        ObjectRef, ObjectSnapshot, Ownership, RegistryValueName, RestoreCapability,
+    };
+    let mut scan_request = request.clone();
+    scan_request.previous = Some(current);
+    let prepare = crate::EvidencePrepareRequest {
+        review: scan_request,
+        version: current,
+        declared_install_location: None,
+        competing_roots: vec![],
+    };
+    let anchor = db
+        .prepare_evidence_scan_at(&prepare, time(1301))
+        .expect("current exact read-only anchor");
+    let IdentityKey::Arp { hive, view, key } = &app.identity else {
+        panic!("fixture ARP");
+    };
+    let key_location = ObjectLocation::RegistryKey {
+        hive: hive.clone(),
+        view: *view,
+        key: key.clone(),
+    };
+    let value_location = ObjectLocation::RegistryValue {
+        hive: hive.clone(),
+        view: *view,
+        key: key.clone(),
+        value: RegistryValueName::Default,
+        value_type: 0x7fff,
+    };
+    let row = |location, kind, size| EvidenceGraphRow {
+        candidate: Candidate {
+            id: CandidateId::new(),
+            object: ObjectRef {
+                id: ObjectId::new(),
+                location,
+                snapshot: ObjectSnapshot {
+                    observed_at: time(1302),
+                    logical_bytes: size,
+                    allocated_bytes: None,
+                    content_sha256: None,
+                },
+            },
+            evidence: vec![
+                EvidenceFactReason::ExactRegistration.fact(time(1302)),
+                EvidenceFactReason::UnverifiedProtection.fact(time(1302)),
+                EvidenceFactReason::UnverifiedOwnership.fact(time(1302)),
+            ],
+            confidence: Confidence::new(82).expect("score"),
+            ownership: Ownership::Unknown,
+            protection: Protection::Unknown,
+            category: DataCategory::Unknown,
+            size_bytes: size,
+            restore: RestoreCapability::Unknown,
+        },
+        kind,
+        source: EvidenceSourceKind::Registration,
+        link_count: None,
+        owners: vec![EvidenceOwnerEdge {
+            application_id: app.id,
+            relationship: EvidenceRelationship::Declared,
+        }],
+    };
+    let mut evidence = EvidenceScanResult {
+        id: anchor.id(),
+        application_id: app.id,
+        started_at: time(1301),
+        finished_at: time(1303),
+        coverage: vec![
+            EvidenceCoverage {
+                source: EvidenceSourceKind::InstallTree,
+                status: EvidenceCoverageStatus::NotRun,
+                observed: 0,
+                emitted: 0,
+                skipped: 0,
+                issues: 0,
+            },
+            EvidenceCoverage {
+                source: EvidenceSourceKind::Registration,
+                status: EvidenceCoverageStatus::Complete,
+                observed: 2,
+                emitted: 2,
+                skipped: 0,
+                issues: 0,
+            },
+        ],
+        rows: vec![
+            row(key_location.clone(), EvidenceObjectKind::RegistryKey, None),
+            row(value_location, EvidenceObjectKind::RegistryValue, Some(12)),
+        ],
+    };
+    let original = evidence.rows[0].candidate.object.location.clone();
+    evidence.rows[0].candidate.object.location = ObjectLocation::RegistryKey {
+        hive: hive.clone(),
+        view: RegistryView::View32,
+        key: key.clone(),
+    };
+    assert!(
+        db.commit_evidence_scan_at(&anchor, &evidence, time(1304))
+            .is_err()
+    );
+    evidence.rows[0].candidate.object.location = original;
+    evidence.coverage[1].status = EvidenceCoverageStatus::Cancelled;
+    assert!(
+        db.commit_evidence_scan_at(&anchor, &evidence, time(1304))
+            .is_err()
+    );
+    evidence.coverage[1].status = EvidenceCoverageStatus::Complete;
+    assert!(matches!(
+        db.commit_evidence_scan_cancelled_at(&anchor, &evidence, time(1304)),
+        Err(StorageError::EvidenceCancelled)
+    ));
+    assert_eq!(
+        db.commit_evidence_scan_at(&anchor, &evidence, time(1304))
+            .expect("actual graph metadata transaction"),
+        evidence.id
+    );
+    assert!(
+        db.commit_evidence_scan_at(&anchor, &evidence, time(1304))
+            .is_err()
+    );
+    let first_page = db
+        .evidence_scan_page(evidence.id, 0, 1)
+        .expect("first immutable graph page");
+    assert_eq!(first_page.header.row_count, 2);
+    assert_eq!(first_page.next, Some(1));
+    assert_eq!(first_page.rows[0].candidate.object.location, key_location);
+    let next_page = db.evidence_scan_page(evidence.id, 1, 1).expect("next page");
+    assert_eq!(next_page.next, None);
+    assert_eq!(
+        next_page.rows[0].candidate.object.snapshot.logical_bytes,
+        Some(12)
+    );
+    assert_eq!(next_page.rows[0].candidate.ownership, Ownership::Unknown);
+    assert!(db.evidence_scan_page(evidence.id, 3, 1).is_err());
+    assert!(db.evidence_scan_page(evidence.id, 0, 101).is_err());
+    assert!(db.snapshot().expect("metadata only").history.is_empty());
+    let stored_evidence = evidence.id;
+    let stale_anchor = db
+        .prepare_evidence_scan_at(&prepare, time(1304))
+        .expect("prepare before refresh");
+    evidence.id = stale_anchor.id();
+    evidence.started_at = time(1304);
+    evidence.finished_at = time(1305);
+    for row in &mut evidence.rows {
+        row.candidate.object.snapshot.observed_at = time(1304);
+        row.candidate.evidence = vec![
+            EvidenceFactReason::ExactRegistration.fact(time(1304)),
+            EvidenceFactReason::UnverifiedProtection.fact(time(1304)),
+            EvidenceFactReason::UnverifiedOwnership.fact(time(1304)),
+        ];
+    }
+
     assert!(
         db.verify_dry_run_seal_at(&request, current, next.seal, time(301_000))
             .is_err()
@@ -1975,6 +2150,10 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
     )
     .expect("new partial scan");
     assert!(
+        db.commit_evidence_scan_at(&stale_anchor, &evidence, time(1306))
+            .is_err()
+    );
+    assert!(
         db.verify_dry_run_seal_at(&request, current, next.seal, time(1301))
             .is_err()
     );
@@ -1986,6 +2165,11 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
     );
     drop(db);
     let db = store(&dir).expect("reopen");
+    let page = db
+        .evidence_scan_page(stored_evidence, 0, 2)
+        .expect("historical graph survives new inventory/reopen");
+    assert_eq!(page.rows.len(), 2);
+    assert_eq!(page.header.version, current);
     // Historical exact immutable bytes still readable; never a current-review claim.
     assert_eq!(
         db.load_plan(current.id, current.revision)
@@ -1995,8 +2179,8 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
     db.connection
         .execute(
             "DELETE FROM dry_run_review_seals WHERE plan_id=?1 AND revision=?2",
-            params![current.id.to_string(), current.revision.get()],
+            params![version.id.to_string(), version.revision.get()],
         )
-        .expect("disposable fixture missing new sidecar");
-    assert!(db.load_plan(current.id, current.revision).is_err());
+        .expect("disposable fixture missing unreferenced new sidecar");
+    assert!(db.load_plan(version.id, version.revision).is_err());
 }

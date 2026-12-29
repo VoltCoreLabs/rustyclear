@@ -11,6 +11,10 @@ use std::{
 };
 
 use crate::{
+    evidence_scan::{
+        EvidenceCommitCompletion, EvidenceCommitJob, EvidenceFailure, EvidencePhase,
+        EvidencePrepareCompletion, EvidencePrepareJob,
+    },
     history_state::{HistoryCompletion, HistoryRequest},
     inventory::{CommitRequest, CommitResult, query::IndexedApplication},
     review::{ReviewCompletion, ReviewRequest},
@@ -20,6 +24,86 @@ use rustyclear_storage::{ProgramTablePreferences, ShellPreferences, StorageSnaps
 use rustyclear_ui::theme::ThemeMode;
 
 const WORKER_ERROR: &str = "Поток локального хранилища недоступен.";
+
+pub(crate) enum EvidenceStorageJob {
+    Prepare(Box<EvidencePrepareJob>),
+    Commit(Box<EvidenceCommitJob>),
+}
+#[derive(Clone, Copy)]
+enum EvidenceStorageKind {
+    Prepare(u64),
+    Commit(u64),
+}
+pub(crate) enum EvidenceStorageCompletion {
+    Prepare(Box<EvidencePrepareCompletion>),
+    Commit(Box<EvidenceCommitCompletion>),
+}
+impl EvidenceStorageJob {
+    fn kind(&self) -> EvidenceStorageKind {
+        match self {
+            Self::Prepare(job) => EvidenceStorageKind::Prepare(job.generation),
+            Self::Commit(job) => EvidenceStorageKind::Commit(job.generation),
+        }
+    }
+    fn run(self, opened: Result<&mut Store, String>) -> EvidenceStorageCompletion {
+        match self {
+            Self::Prepare(job) => {
+                EvidenceStorageCompletion::Prepare(Box::new(EvidencePrepareCompletion {
+                    generation: job.generation,
+                    result: opened
+                        .map_err(|detail| EvidenceFailure::new(EvidencePhase::Error, detail))
+                        .and_then(|db| {
+                            if job.cancelled.load(Ordering::Acquire) {
+                                return Err(EvidenceFailure::new(
+                                    EvidencePhase::Cancelled,
+                                    "Подготовка сканирования отменена.",
+                                ));
+                            }
+                            db.prepare_evidence_scan(&job.request)
+                                .map_err(|error| EvidenceFailure::storage(error, true))
+                        }),
+                }))
+            }
+            Self::Commit(job) => {
+                EvidenceStorageCompletion::Commit(Box::new(EvidenceCommitCompletion {
+                    generation: job.generation,
+                    result: opened
+                        .map_err(|detail| EvidenceFailure::new(EvidencePhase::Error, detail))
+                        .and_then(|db| {
+                            if job.cancelled.load(Ordering::Acquire) {
+                                return Err(EvidenceFailure::new(
+                                    EvidencePhase::Cancelled,
+                                    "Запрос снят до передачи на сохранение.",
+                                ));
+                            }
+                            let id = db
+                                .commit_evidence_scan(&job.anchor, &job.result, &job.cancelled)
+                                .map_err(|error| EvidenceFailure::storage(error, false))?;
+                            Ok((id, job.result))
+                        }),
+                }))
+            }
+        }
+    }
+}
+impl EvidenceStorageKind {
+    fn failed(self) -> EvidenceStorageCompletion {
+        match self {
+            Self::Prepare(generation) => {
+                EvidenceStorageCompletion::Prepare(Box::new(EvidencePrepareCompletion {
+                    generation,
+                    result: Err(EvidenceFailure::new(EvidencePhase::Error, WORKER_ERROR)),
+                }))
+            }
+            Self::Commit(generation) => {
+                EvidenceStorageCompletion::Commit(Box::new(EvidenceCommitCompletion {
+                    generation,
+                    result: Err(EvidenceFailure::new(EvidencePhase::Error, WORKER_ERROR)),
+                }))
+            }
+        }
+    }
+}
 
 enum Request {
     Snapshot,
@@ -38,6 +122,7 @@ enum Request {
     Inventory(CommitRequest),
     Review(ReviewRequest),
     History(HistoryRequest),
+    Evidence(Box<EvidenceStorageJob>),
 }
 
 #[derive(Clone, Copy)]
@@ -49,6 +134,7 @@ enum InFlight {
     Inventory(u64),
     Review(u64),
     History(HistoryRequest),
+    Evidence(EvidenceStorageKind),
 }
 
 impl Request {
@@ -61,6 +147,7 @@ impl Request {
             Self::Inventory(request) => InFlight::Inventory(request.generation),
             Self::Review(request) => InFlight::Review(request.sequence),
             Self::History(request) => InFlight::History(*request),
+            Self::Evidence(request) => InFlight::Evidence(request.kind()),
         }
     }
 }
@@ -82,6 +169,7 @@ enum Outcome {
     Inventory(CommitResult),
     Review(Box<ReviewCompletion>),
     History(Box<HistoryCompletion>),
+    Evidence(Box<EvidenceStorageCompletion>),
 }
 
 struct Worker {
@@ -148,6 +236,9 @@ impl Worker {
                                     .map_err(|error| error.to_string())
                             }),
                         }),
+                        Request::Evidence(request) => {
+                            Outcome::Evidence(Box::new(request.run(opened)))
+                        }
                         Request::History(request) => {
                             Outcome::History(Box::new(HistoryCompletion {
                                 request,
@@ -229,6 +320,8 @@ pub(super) struct StorageState {
     pub review_result: Option<ReviewCompletion>,
     history_queued: Option<HistoryRequest>,
     pub history_result: Option<HistoryCompletion>,
+    evidence_queued: Option<Box<EvidenceStorageJob>>,
+    pub evidence_result: Option<EvidenceStorageCompletion>,
     refresh_queued: bool,
     desired_theme: Option<Request>,
     theme_generation: u64,
@@ -257,6 +350,8 @@ impl StorageState {
             review_result: None,
             history_queued: None,
             history_result: None,
+            evidence_queued: None,
+            evidence_result: None,
             refresh_queued: false,
             desired_theme: None,
             theme_generation: 0,
@@ -379,6 +474,17 @@ impl StorageState {
         self.history_result = None;
     }
 
+    pub fn queue_evidence(&mut self, job: EvidenceStorageJob) {
+        // A selected scan admits exactly one prepare or commit stage. Do not
+        // silently replace a waiting local persistence command.
+        if self.evidence_queued.is_some() || matches!(self.in_flight, Some(InFlight::Evidence(_))) {
+            self.evidence_result = Some(job.kind().failed());
+            return;
+        }
+        self.evidence_queued = Some(Box::new(job));
+        self.pump();
+    }
+
     pub fn busy(&self) -> bool {
         self.in_flight.is_some()
     }
@@ -461,6 +567,7 @@ impl StorageState {
             Outcome::Inventory(result) => self.inventory_result = Some(result),
             Outcome::Review(result) => self.review_result = Some(*result),
             Outcome::History(result) => self.history_result = Some(*result),
+            Outcome::Evidence(result) => self.evidence_result = Some(*result),
             Outcome::Saved { generation, result } => {
                 if generation != self.theme_generation {
                     return;
@@ -493,6 +600,8 @@ impl StorageState {
             Request::Inventory(request)
         } else if let Some(request) = self.review_queued.take() {
             Request::Review(request)
+        } else if let Some(request) = self.evidence_queued.take() {
+            Request::Evidence(request)
         } else if let Some(request) = self.history_queued.take() {
             Request::History(request)
         } else if std::mem::take(&mut self.refresh_queued) {
@@ -559,6 +668,17 @@ impl StorageState {
                 request,
                 result: Err(WORKER_ERROR.to_owned()),
             });
+        }
+        let pending_evidence = self
+            .evidence_queued
+            .take()
+            .map(|request| request.kind())
+            .or(match in_flight {
+                Some(InFlight::Evidence(kind)) => Some(kind),
+                _ => None,
+            });
+        if let Some(kind) = pending_evidence {
+            self.evidence_result = Some(kind.failed());
         }
         self.refresh_queued = false;
         self.desired_theme = None;

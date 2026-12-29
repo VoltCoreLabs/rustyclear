@@ -1,0 +1,360 @@
+//! Documented user-mode NtCreateFile existing-only, metadata-only, single
+//! relative component opens. No create/overwrite/delete/write/execute/read-data
+//! operations. Directory list access is obtained only after type and identity
+//! have been observed. No DOS path fallback for descendants.
+use crate::{
+    security::physical::canonical_matches,
+    storage_guard::native::{
+        HeldPath, inspect_candidate_details, proper_component, qualified_prefixes, validate_drive,
+    },
+};
+use rustyclear_domain::FileIdentity;
+use std::{
+    ffi::c_void,
+    fs::File,
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle},
+    },
+    path::{Path, PathBuf},
+};
+use windows::Win32::{
+    Foundation::HANDLE,
+    Storage::FileSystem::{FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx},
+};
+
+// Documented ABI from Microsoft winternl.h: counted UTF-16 UNICODE_STRING,
+// OBJECT_ATTRIBUTES and IO_STATUS_BLOCK. Only FILE_OPEN is ever passed.
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *mut u16,
+}
+#[repr(C)]
+struct ObjectAttributes {
+    length: u32,
+    root_directory: HANDLE,
+    object_name: *mut UnicodeString,
+    attributes: u32,
+    security_descriptor: *const c_void,
+    security_quality_of_service: *const c_void,
+}
+#[repr(C)]
+struct IoStatusBlock {
+    status_or_pointer: isize,
+    information: usize,
+}
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtCreateFile(
+        file_handle: *mut HANDLE,
+        desired_access: u32,
+        object_attributes: *mut ObjectAttributes,
+        io_status_block: *mut IoStatusBlock,
+        allocation_size: *const i64,
+        file_attributes: u32,
+        share_access: u32,
+        create_disposition: u32,
+        create_options: u32,
+        ea_buffer: *const c_void,
+        ea_length: u32,
+    ) -> i32;
+}
+const FILE_OPEN: u32 = 1;
+const FILE_OPENED: usize = 1;
+const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
+const OBJ_CASE_INSENSITIVE: u32 = 0x40;
+const FILE_READ_ATTRIBUTES: u32 = 0x80;
+const READ_CONTROL: u32 = 0x0002_0000;
+const SYNCHRONIZE: u32 = 0x0010_0000;
+const FILE_TRAVERSE: u32 = 0x20;
+const FILE_LIST_DIRECTORY: u32 = 0x1;
+const SHARE_READ_WRITE_NO_DELETE: u32 = 0x3;
+#[derive(Clone, Copy)]
+enum Access {
+    Metadata,
+    Traverse,
+    List,
+}
+fn open_native(
+    parent: HANDLE,
+    name: &[u16],
+    case_insensitive: bool,
+    access: Access,
+) -> Option<File> {
+    let bytes = u16::try_from(name.len().checked_mul(2)?).ok()?;
+    if bytes == 0 || name.contains(&0) {
+        return None;
+    }
+    let mut name = name.to_vec();
+    let mut string = UnicodeString {
+        length: bytes,
+        maximum_length: bytes,
+        buffer: name.as_mut_ptr(),
+    };
+    let mut attributes = ObjectAttributes {
+        length: size_of::<ObjectAttributes>() as u32,
+        root_directory: parent,
+        object_name: &mut string,
+        attributes: if case_insensitive {
+            OBJ_CASE_INSENSITIVE
+        } else {
+            0
+        },
+        security_descriptor: std::ptr::null(),
+        security_quality_of_service: std::ptr::null(),
+    };
+    let mut status = IoStatusBlock {
+        status_or_pointer: 0,
+        information: 0,
+    };
+    let mut handle = HANDLE::default();
+    let rights = FILE_READ_ATTRIBUTES
+        | READ_CONTROL
+        | SYNCHRONIZE
+        | match access {
+            Access::Metadata => 0,
+            Access::Traverse => FILE_TRAVERSE,
+            Access::List => FILE_TRAVERSE | FILE_LIST_DIRECTORY,
+        };
+    // SAFETY: documented NtCreateFile existing-only, type-neutral FILE_OPEN_REPARSE_POINT,
+    // exact NUL-free counted name, held parent obtained by preceding NtCreateFile
+    // (or independently validated fixed DOS volume root), no object inheritance,
+    // no creation/allocation/EA/write/delete rights. All ABI outputs initialized.
+    let result = unsafe {
+        NtCreateFile(
+            &mut handle,
+            rights,
+            &mut attributes,
+            &mut status,
+            std::ptr::null(),
+            0,
+            SHARE_READ_WRITE_NO_DELETE,
+            FILE_OPEN,
+            FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if result < 0 || handle.is_invalid() {
+        return None;
+    }
+    // SAFETY: successful native call returned an owned kernel file handle.
+    let file = unsafe { File::from_raw_handle(handle.0) };
+    if result != 0 || status.information != FILE_OPENED {
+        return None;
+    }
+    Some(file)
+}
+pub(super) fn id(entry: &HeldPath) -> FileIdentity {
+    FileIdentity {
+        volume_serial: entry.identity.VolumeSerialNumber,
+        file_id: entry.identity.FileId.Identifier,
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Stamp {
+    pub identity: FileIdentity,
+    pub logical: u64,
+    pub allocated: u64,
+    pub links: u32,
+    pub attributes: u32,
+    write: i64,
+    change: i64,
+}
+pub(super) fn stamp(entry: &HeldPath, directory: bool) -> Option<Stamp> {
+    let (identity, standard) = inspect_candidate_details(&entry.file, directory).ok()?;
+    if identity.VolumeSerialNumber != entry.identity.VolumeSerialNumber
+        || identity.FileId.Identifier != entry.identity.FileId.Identifier
+        || standard.NumberOfLinks == 0
+    {
+        return None;
+    }
+    let mut basic = FILE_BASIC_INFO::default();
+    // SAFETY: retained metadata-only handle; initialized fixed-size metadata reply.
+    unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(entry.file.as_raw_handle()),
+            FileBasicInfo,
+            (&mut basic as *mut FILE_BASIC_INFO).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    }
+    .ok()?;
+    // Refuse offline/reparse/device on every handle. Ancestors may have the
+    // ordinary system bit; selected entries additionally check that bit.
+    // Recall-on-open/data-access and unpinned cloud placeholders are not
+    // qualified local evidence. No listing/content/network hydration fallback.
+    if basic.FileAttributes & (0x400 | 0x1000 | 0x40 | 0x0004_0000 | 0x0040_0000 | 0x0010_0000) != 0
+    {
+        return None;
+    }
+    Some(Stamp {
+        identity: id(entry),
+        logical: u64::try_from(standard.EndOfFile).ok()?,
+        allocated: u64::try_from(standard.AllocationSize).ok()?,
+        links: standard.NumberOfLinks,
+        attributes: basic.FileAttributes,
+        write: basic.LastWriteTime,
+        change: basic.ChangeTime,
+    })
+}
+fn entry(path: PathBuf, file: File, directory: bool) -> Option<HeldPath> {
+    let (identity, standard) = inspect_candidate_details(&file, directory).ok()?;
+    let entry = HeldPath {
+        path,
+        file,
+        identity,
+        standard,
+    };
+    canonical_matches(&entry).ok()?;
+    stamp(&entry, directory)?;
+    Some(entry)
+}
+pub(super) fn recheck(entry: &HeldPath, directory: bool) -> Option<Stamp> {
+    canonical_matches(entry).ok()?;
+    stamp(entry, directory)
+}
+/// Exact known-folder or previously independently verified selected root, all
+/// components opened from a fixed local volume with retained parent handles.
+pub(super) fn chain(
+    path: &Path,
+    list_leaf: bool,
+    mut checkpoint: impl FnMut() -> bool,
+) -> Option<Vec<HeldPath>> {
+    if !checkpoint() {
+        return None;
+    }
+    let (letter, prefixes) = qualified_prefixes(path).ok()?;
+    validate_drive(letter).ok()?;
+    // The only absolute NT name in this adapter: fixed validated DOS volume
+    // root. All child components are relative to preceding NtCreateFile handles.
+    let volume_name = [92, 63, 63, 92, letter, 58, 92]; // \\??\\C:\\ (counted, not a user path)
+    let mut held = Vec::with_capacity(prefixes.len());
+    let root_path = prefixes.first()?.clone();
+    let root_file = open_native(HANDLE::default(), &volume_name, true, Access::Traverse)?;
+    held.push(entry(root_path, root_file, true)?);
+    for (index, prefix) in prefixes.iter().enumerate().skip(1) {
+        if !checkpoint() {
+            return None;
+        }
+        let name: Vec<u16> = prefix.file_name()?.encode_wide().collect();
+        if !proper_component(&name) {
+            return None;
+        }
+        let parent = held.last()?;
+        let verified = open_relative(
+            parent,
+            &name,
+            prefix.clone(),
+            true,
+            Access::Traverse,
+            true,
+            None,
+        )?;
+        let child = if list_leaf && index + 1 == prefixes.len() {
+            if !checkpoint() {
+                return None;
+            }
+            let list = open_relative(
+                parent,
+                &name,
+                prefix.clone(),
+                true,
+                Access::List,
+                true,
+                Some(id(&verified).file_id),
+            )?;
+            if id(&verified) != id(&list) || recheck(&verified, true)? != recheck(&list, true)? {
+                return None;
+            }
+            list
+        } else {
+            verified
+        };
+        held.push(child);
+    }
+    if !checkpoint() {
+        return None;
+    }
+    validate_drive(letter).ok()?;
+    for entry in &held {
+        if !checkpoint() {
+            return None;
+        }
+        recheck(entry, true)?;
+    }
+    Some(held)
+}
+fn open_relative(
+    parent: &HeldPath,
+    name: &[u16],
+    path: PathBuf,
+    directory: bool,
+    access: Access,
+    case_insensitive: bool,
+    expected: Option<[u8; 16]>,
+) -> Option<HeldPath> {
+    if !proper_component(name) {
+        return None;
+    }
+    recheck(parent, true)?;
+    let file = open_native(
+        HANDLE(parent.file.as_raw_handle()),
+        name,
+        case_insensitive,
+        access,
+    )?;
+    let child = entry(path, file, directory)?;
+    if id(&child).volume_serial != id(parent).volume_serial
+        || expected.is_some_and(|expected| id(&child).file_id != expected)
+    {
+        return None;
+    }
+    recheck(parent, true)?;
+    Some(child)
+}
+/// Exact enumerated name/128-bit file ID, relative to retained source directory.
+/// No case folding of enumerated names; compare actual ID before any listing.
+pub(super) fn observed_child(
+    parent: &HeldPath,
+    name: &[u16],
+    path: PathBuf,
+    directory: bool,
+    expected: [u8; 16],
+    mut checkpoint: impl FnMut() -> bool,
+) -> Option<HeldPath> {
+    if !checkpoint() {
+        return None;
+    }
+    let meta = open_relative(
+        parent,
+        name,
+        path.clone(),
+        directory,
+        Access::Metadata,
+        false,
+        Some(expected),
+    )?;
+    if !checkpoint() {
+        return None;
+    }
+    if !directory {
+        return Some(meta);
+    }
+    let list = open_relative(
+        parent,
+        name,
+        path,
+        true,
+        Access::List,
+        false,
+        Some(expected),
+    )?;
+    if id(&list) != id(&meta) || recheck(&meta, true)? != recheck(&list, true)? {
+        return None;
+    }
+    Some(list)
+}

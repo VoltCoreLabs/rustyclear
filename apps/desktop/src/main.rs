@@ -1,6 +1,7 @@
 mod app;
 #[cfg(all(test, target_os = "windows"))]
 mod component_gallery;
+mod evidence_scan;
 #[cfg(test)]
 mod fixture;
 mod helper_diagnostics;
@@ -63,6 +64,10 @@ fn run_desktop(
                 KeyBinding::new("space", Activate, Some("RustyClearControl")),
                 KeyBinding::new("ctrl-r", Refresh, None),
                 KeyBinding::new("down", ListNext, Some("RustyClearProgramsList")),
+                KeyBinding::new("down", ListNext, Some("RustyClearEvidenceList")),
+                KeyBinding::new("up", ListPrevious, Some("RustyClearEvidenceList")),
+                KeyBinding::new("enter", ListOpen, Some("RustyClearEvidenceList")),
+                KeyBinding::new("escape", CloseDetails, Some("RustyClearEvidence")),
                 KeyBinding::new("up", ListPrevious, Some("RustyClearProgramsList")),
                 KeyBinding::new("shift-down", ListExtendNext, Some("RustyClearProgramsList")),
                 KeyBinding::new(

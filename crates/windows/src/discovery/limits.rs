@@ -18,6 +18,7 @@ pub(super) struct Scan<'a, F> {
     cancel: &'a AtomicBool,
     emit: F,
     started: Instant,
+    selected_deadline: Option<Instant>,
     callback_stopped: bool,
     halt: Option<DiscoveryStatus>,
     coverages: [SourceCoverage; 8],
@@ -34,6 +35,13 @@ impl<'a, F: FnMut(DiscoveryEvent) -> ControlFlow<()>> Scan<'a, F> {
         Self::for_scope(cancel, emit, false)
     }
 
+    /// Reuse bounded exact read helpers for selected-app evidence without
+    /// resetting the worker's absolute monotonic deadline on each registry call.
+    pub(super) fn selected_evidence(cancel: &'a AtomicBool, deadline: Instant, emit: F) -> Self {
+        let mut scan = Self::for_scope(cancel, emit, false);
+        scan.selected_deadline = Some(deadline);
+        scan
+    }
     pub(super) fn explicit_loaded(cancel: &'a AtomicBool, emit: F) -> Self {
         Self::for_scope(cancel, emit, true)
     }
@@ -43,6 +51,7 @@ impl<'a, F: FnMut(DiscoveryEvent) -> ControlFlow<()>> Scan<'a, F> {
             cancel,
             emit,
             started: Instant::now(),
+            selected_deadline: None,
             callback_stopped: false,
             halt: None,
             coverages: DiscoverySource::COVERAGE_SLOTS.map(SourceCoverage::new),
@@ -131,7 +140,11 @@ impl<'a, F: FnMut(DiscoveryEvent) -> ControlFlow<()>> Scan<'a, F> {
             self.halt = Some(DiscoveryStatus::Cancelled);
             return false;
         }
-        if self.started.elapsed() >= SCAN_TIME {
+        if self.started.elapsed() >= SCAN_TIME
+            || self
+                .selected_deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+        {
             self.truncate(source);
             return false;
         }

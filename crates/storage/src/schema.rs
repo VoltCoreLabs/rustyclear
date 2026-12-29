@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior, limits::Limit};
 use crate::error::{StorageError, sql};
 
 pub(crate) const APPLICATION_ID: u32 = 0x52535443;
-pub(crate) const SCHEMA_VERSION: u32 = 7;
+pub(crate) const SCHEMA_VERSION: u32 = 8;
 pub(crate) const MAX_DATABASE_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const MAX_RECORD_BYTES: usize = 2 * 1024 * 1024;
 
@@ -139,6 +139,36 @@ const SCHEMA_V7: &[(&str, &str, &str)] = &[(
     "dry_run_review_seals",
     "CREATE TABLE dry_run_review_seals (plan_id TEXT NOT NULL, revision INTEGER NOT NULL, seal_version INTEGER NOT NULL CHECK(typeof(seal_version)='integer' AND seal_version IN (0,1)), digest BLOB, application_digest BLOB, observation_digest BLOB, PRIMARY KEY(plan_id,revision), FOREIGN KEY(plan_id,revision) REFERENCES dry_run_reviews(plan_id,revision), CHECK((seal_version=0 AND digest IS NULL AND application_digest IS NULL AND observation_digest IS NULL) OR (seal_version=1 AND typeof(digest)='blob' AND length(digest)=32 AND typeof(application_digest)='blob' AND length(application_digest)=32 AND typeof(observation_digest)='blob' AND length(observation_digest)=32)))",
 )];
+
+// Observation history is separate from committed installed-catalog scans and
+// operation audit. No raw registry/file contents or execution claims.
+const SCHEMA_V8: &[(&str, &str, &str)] = &[
+    (
+        "table",
+        "evidence_scans",
+        "CREATE TABLE evidence_scans (id TEXT PRIMARY KEY NOT NULL, application_id TEXT NOT NULL REFERENCES applications(id), plan_id TEXT NOT NULL, revision INTEGER NOT NULL, inventory_scan_id TEXT NOT NULL REFERENCES scans(id), started_at INTEGER NOT NULL CHECK(started_at>=0), finished_at INTEGER NOT NULL CHECK(finished_at>=started_at), row_count INTEGER NOT NULL CHECK(row_count BETWEEN 0 AND 5000), coverage BLOB NOT NULL, FOREIGN KEY(plan_id,revision) REFERENCES dry_run_review_seals(plan_id,revision))",
+    ),
+    (
+        "table",
+        "evidence_objects",
+        "CREATE TABLE evidence_objects (scan_id TEXT NOT NULL REFERENCES evidence_scans(id), ordinal INTEGER NOT NULL CHECK(ordinal BETWEEN 0 AND 4999), object_id TEXT NOT NULL, candidate_id TEXT NOT NULL, source INTEGER NOT NULL CHECK(source IN (1,2)), record BLOB NOT NULL, PRIMARY KEY(scan_id,ordinal), UNIQUE(scan_id,object_id), UNIQUE(scan_id,candidate_id))",
+    ),
+    (
+        "table",
+        "evidence_facts",
+        "CREATE TABLE evidence_facts (scan_id TEXT NOT NULL, ordinal INTEGER NOT NULL, fact_index INTEGER NOT NULL CHECK(fact_index BETWEEN 0 AND 15), record BLOB NOT NULL, PRIMARY KEY(scan_id,ordinal,fact_index), FOREIGN KEY(scan_id,ordinal) REFERENCES evidence_objects(scan_id,ordinal))",
+    ),
+    (
+        "table",
+        "evidence_dependencies",
+        "CREATE TABLE evidence_dependencies (scan_id TEXT NOT NULL, ordinal INTEGER NOT NULL, application_id TEXT NOT NULL REFERENCES applications(id), relationship INTEGER NOT NULL CHECK(relationship IN (1,2)), PRIMARY KEY(scan_id,ordinal,application_id), FOREIGN KEY(scan_id,ordinal) REFERENCES evidence_objects(scan_id,ordinal))",
+    ),
+    (
+        "index",
+        "evidence_scan_history",
+        "CREATE INDEX evidence_scan_history ON evidence_scans(application_id,finished_at DESC,id)",
+    ),
+];
 
 pub(crate) fn configure(connection: &Connection) -> Result<(), StorageError> {
     sql(
@@ -332,6 +362,11 @@ pub(crate) fn initialize(connection: &mut Connection, created: bool) -> Result<(
                 return Err(StorageError::CorruptDatabase);
             }
         }
+        if version < 8 {
+            for (_, _, definition) in SCHEMA_V8 {
+                sql("migration_v8", txn.execute_batch(definition))?;
+            }
+        }
         sql(
             "migration_version",
             txn.pragma_update(None, "user_version", SCHEMA_VERSION),
@@ -470,6 +505,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
     let shell = if version >= 5 { SCHEMA_V5 } else { &[] };
     let history = if version >= 6 { SCHEMA_V6 } else { &[] };
     let seals = if version >= 7 { SCHEMA_V7 } else { &[] };
+    let evidence = if version >= 8 { SCHEMA_V8 } else { &[] };
     let mut statement = sql(
         "schema_read",
         connection.prepare(
@@ -497,6 +533,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
             .chain(shell.iter())
             .chain(history.iter())
             .chain(seals.iter())
+            .chain(evidence.iter())
             .any(|(expected_kind, expected_name, expected_definition)| {
                 kind == *expected_kind
                     && name == *expected_name
@@ -515,6 +552,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
             + shell.len()
             + history.len()
             + seals.len()
+            + evidence.len()
     {
         return Err(StorageError::CorruptDatabase);
     }

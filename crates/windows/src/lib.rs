@@ -4,6 +4,7 @@
 
 mod data_path;
 pub mod discovery;
+pub mod evidence;
 pub mod helper;
 mod host;
 pub mod metadata;

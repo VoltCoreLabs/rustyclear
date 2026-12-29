@@ -1,0 +1,769 @@
+//! Read-only selected-app evidence: explicit scope, actual coverage and typed
+//! current candidates. The UI can inspect evidence, not select deletion targets.
+use super::{banner, history::utc_label, page_title, panel};
+use crate::{
+    app::{CloseDetails, Command, Desktop, ListNext, ListOpen, ListPrevious},
+    evidence_scan::{EvidenceFilter, EvidencePhase, EvidenceSession, safe_display},
+    views::control,
+};
+use gpui::{Div, ElementId, Window, div, prelude::*, px};
+use rustyclear_domain::{
+    ApplicationScope, DataCategory, EvidenceCoverage, EvidenceCoverageStatus, EvidenceGraphRow,
+    EvidenceKind, EvidenceObjectKind, EvidencePolarity, EvidenceRelationship, EvidenceSource,
+    EvidenceSourceKind, ObjectLocation, Ownership, Protection, RegistryHive, RegistryValueName,
+    RegistryView, RestoreCapability, ReviewSuggestion,
+};
+use rustyclear_ui::{
+    assets::IconName,
+    components::{
+        ButtonState, ButtonVariant, button,
+        evidence::{
+            EvidenceCoverageRow, EvidenceCoverageStatus as UiCoverage, EvidenceDetailsData,
+            EvidenceFact, EvidenceOwnerEdge, EvidenceOwnership, EvidencePolarity as UiPolarity,
+            EvidenceProtection, EvidenceRelationship as UiRelationship, EvidenceRowData,
+            EvidenceScanState, evidence_coverage, evidence_details, evidence_row,
+            evidence_scan_status, evidence_table,
+        },
+    },
+    theme::{ColorRole, Palette, Spacing, TextStyle, geometry},
+};
+
+pub(super) fn evidence_screen(
+    desktop: &Desktop,
+    window: &Window,
+    palette: Palette,
+    cx: &Context<Desktop>,
+) -> Div {
+    let Some(session) = &desktop.evidence.active else {
+        return div();
+    };
+    let generation = desktop.evidence.generation();
+    let narrow = window.viewport_size().width < px(geometry::INSPECTOR_OVERLAY_THRESHOLD);
+    let narrow_detail = narrow && session.inspected.is_some();
+    let mut actions = div()
+        .flex()
+        .flex_wrap()
+        .gap(Spacing::S8.px())
+        .items_center()
+        .child(control(
+            button(
+                "evidence-back",
+                "К предварительной проверке",
+                ButtonVariant::Secondary,
+                ButtonState::Enabled,
+                palette,
+            ),
+            &desktop.evidence_back_focus,
+            Command::BackEvidence(generation),
+            cx,
+        ));
+    if matches!(session.phase, EvidencePhase::Consent) {
+        let enabled = !desktop.evidence.busy() && desktop.evidence_binding().is_some();
+        let start = button(
+            "evidence-start",
+            "Начать чтение объектов",
+            ButtonVariant::Primary,
+            if enabled {
+                ButtonState::Enabled
+            } else {
+                ButtonState::Disabled
+            },
+            palette,
+        );
+        actions = actions.child(if enabled {
+            control(
+                start,
+                &desktop.evidence_start_focus,
+                Command::StartEvidence(generation),
+                cx,
+            )
+        } else {
+            start
+        });
+    } else if matches!(
+        session.phase,
+        EvidencePhase::Preparing | EvidencePhase::Scanning
+    ) {
+        actions = actions.child(control(
+            button(
+                "evidence-cancel",
+                "Отменить",
+                ButtonVariant::Secondary,
+                ButtonState::Enabled,
+                palette,
+            ),
+            &desktop.evidence_cancel_focus,
+            Command::CancelEvidence(generation),
+            cx,
+        ));
+    } else if matches!(
+        session.phase,
+        EvidencePhase::Ready
+            | EvidencePhase::Cancelled
+            | EvidencePhase::Denied
+            | EvidencePhase::Error
+    ) && !desktop.evidence.busy()
+    {
+        actions = actions.child(control(
+            button(
+                "evidence-reset",
+                "Новая проверка",
+                ButtonVariant::Secondary,
+                ButtonState::Enabled,
+                palette,
+            ),
+            &desktop.evidence_reset_focus,
+            Command::ResetEvidence(generation),
+            cx,
+        ));
+    }
+    let mut screen = div()
+        .key_context("RustyClearEvidence")
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(Spacing::S8.px())
+        .on_action(cx.listener(|this, _: &CloseDetails, window, cx| {
+            let generation = this.evidence.generation();
+            let command = if this
+                .evidence
+                .active
+                .as_ref()
+                .is_some_and(|session| session.show_coverage)
+            {
+                Command::ToggleEvidenceCoverage(generation)
+            } else if this
+                .evidence
+                .active
+                .as_ref()
+                .is_some_and(|session| session.inspected.is_some())
+            {
+                Command::CloseEvidenceInspector(generation)
+            } else {
+                Command::BackEvidence(generation)
+            };
+            this.dispatch(command, window, cx);
+            cx.stop_propagation();
+        }))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_start()
+                .justify_between()
+                .gap(Spacing::S8.px())
+                .child(page_title(
+                    "Связанные объекты",
+                    "Только метаданные выбранного приложения; без очистки и удаления.",
+                    palette,
+                ))
+                .child(actions),
+        )
+        .child(
+            TextStyle::BodyEmphasis.apply(div().whitespace_normal().child(format!(
+                "{} · {}",
+                safe_display(&session.binding.target.name),
+                scope_label(&session.binding.target.scope)
+            ))),
+        );
+    if session.show_coverage && session.phase == EvidencePhase::Ready {
+        return screen
+            .child(control(
+                button(
+                    "evidence-coverage",
+                    "К списку объектов",
+                    ButtonVariant::Secondary,
+                    ButtonState::Enabled,
+                    palette,
+                ),
+                &desktop.evidence_coverage_focus,
+                Command::ToggleEvidenceCoverage(generation),
+                cx,
+            ))
+            .child(
+                div()
+                    .id("evidence-coverage-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(evidence_coverage(
+                        &session
+                            .coverage
+                            .iter()
+                            .map(coverage_row)
+                            .collect::<Vec<_>>(),
+                        palette,
+                    )),
+            );
+    }
+    if narrow_detail && let Some(row) = session.inspected_row() {
+        return screen.child(inspector(desktop, session, row, generation, palette, cx));
+    }
+    let coverage = session
+        .coverage
+        .iter()
+        .map(coverage_row)
+        .collect::<Vec<_>>();
+    let status = match session.phase {
+        EvidencePhase::Consent => EvidenceScanState::Idle,
+        EvidencePhase::Preparing => EvidenceScanState::Preparing,
+        EvidencePhase::Scanning => EvidenceScanState::Scanning {
+            observed: (!session.coverage.is_empty()).then(|| {
+                session
+                    .coverage
+                    .iter()
+                    .map(|row| row.observed)
+                    .fold(0u32, u32::saturating_add)
+            }),
+        },
+        EvidencePhase::Saving => EvidenceScanState::Saving,
+        EvidencePhase::Ready => EvidenceScanState::Ready {
+            candidate_count: session
+                .result
+                .as_ref()
+                .map_or(0, |result| result.rows.len()),
+            partial: session.coverage.iter().any(|row| {
+                row.status != EvidenceCoverageStatus::Complete
+                    || row.skipped != 0
+                    || row.issues != 0
+            }),
+        },
+        EvidencePhase::Cancelled if desktop.evidence.busy() => EvidenceScanState::Cancelling,
+        EvidencePhase::Cancelled => EvidenceScanState::Cancelled,
+        EvidencePhase::Denied => EvidenceScanState::Denied,
+        EvidencePhase::Error => EvidenceScanState::Error,
+        EvidencePhase::Invalidated => EvidenceScanState::Invalidated,
+    };
+    if session.phase != EvidencePhase::Ready {
+        let body=div().flex().flex_col().gap(Spacing::S8.px())
+            .child(evidence_scan_status(status,palette))
+            .when(session.phase==EvidencePhase::Consent,|this|this.child(scope_summary(session,palette)))
+            .when(!coverage.is_empty(),|this|this.child(evidence_coverage(&coverage,palette)))
+            .when_some(session.message.as_ref(),|this,message|this.child(TextStyle::Caption.apply(div().text_color(palette.color(ColorRole::TextSecondary)).child(message.clone()))))
+            .when(session.phase==EvidencePhase::Saving,|this|this.child(TextStyle::Caption.apply(div().child("Объекты не изменяются. Если выйти сейчас, переданная на сохранение запись метаданных в локальную базу может завершиться."))))
+            .when(desktop.evidence.busy()&&matches!(session.phase,EvidencePhase::Consent|EvidencePhase::Invalidated),|this|this.child(TextStyle::Caption.apply(div().child("Предыдущий запрос ещё завершается. Его устаревшие сведения не будут показаны; начатая локальная транзакция не отзывается."))));
+        return screen.child(
+            div()
+                .id("evidence-status-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(body),
+        );
+    }
+    let totals = &session.totals;
+    let summary = format!(
+        "Путей файлов в результате: {} · уникальных физических ID: {}. Логический объём известных файлов: {} (неизвестно: {}). На диске: {} (неизвестно: {}). Не оценка освобождения места.",
+        totals.paths,
+        totals.unique,
+        format_bytes(totals.logical_known),
+        totals.logical_unknown,
+        format_bytes(totals.allocated_known),
+        totals.allocated_unknown
+    );
+    screen = screen
+        .child(evidence_scan_status(status, palette))
+        .child(
+            TextStyle::Caption.apply(
+                div()
+                    .whitespace_normal()
+                    .text_color(palette.color(ColorRole::TextSecondary))
+                    .child(summary),
+            ),
+        )
+        .child(control(
+            button(
+                "evidence-coverage",
+                "Покрытие источников",
+                ButtonVariant::Secondary,
+                ButtonState::Enabled,
+                palette,
+            ),
+            &desktop.evidence_coverage_focus,
+            Command::ToggleEvidenceCoverage(generation),
+            cx,
+        ));
+    let count = session
+        .result
+        .as_ref()
+        .map_or(0, |result| result.rows.len());
+    if count == 0 {
+        return screen;
+    }
+    screen = screen.child(
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(Spacing::S4.px())
+            .children(
+                EvidenceFilter::ALL
+                    .into_iter()
+                    .zip(&desktop.evidence_filter_focus)
+                    .enumerate()
+                    .map(|(index, (filter, focus))| {
+                        control(
+                            button(
+                                [
+                                    "evidence-filter-all",
+                                    "evidence-filter-files",
+                                    "evidence-filter-registry",
+                                ][index],
+                                filter.label(),
+                                ButtonVariant::Secondary,
+                                ButtonState::Enabled,
+                                palette,
+                            ),
+                            focus,
+                            Command::FilterEvidence(generation, filter),
+                            cx,
+                        )
+                    }),
+            )
+            .child(TextStyle::Caption.apply(div().child(format!(
+                "Фильтр: {} · {} из {}",
+                session.filter.label(),
+                session.visible.len(),
+                count
+            )))),
+    );
+    if session.visible.is_empty() {
+        return screen.child(banner(
+            "Нет записей по фильтру",
+            "Выберите другую категорию. Результат сканирования не изменён.",
+            IconName::Info,
+            ColorRole::Info,
+            ColorRole::InfoSoft,
+            palette,
+        ));
+    }
+    let table = evidence_table(
+        session.visible.len(),
+        session.scroll.clone(),
+        session.horizontal.clone(),
+        cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
+            let mut rows = Vec::with_capacity(range.len());
+            if this.evidence.generation() != generation {
+                return rows;
+            }
+            let Some(session) = &this.evidence.active else {
+                return rows;
+            };
+            for index in range {
+                let Some(row) = session.row(index) else {
+                    continue;
+                };
+                let id = row.candidate.id;
+                let data = row_data(row);
+                let focused =
+                    session.focused == Some(id) && this.evidence_list_focus.is_focused(window);
+                let selected = session.inspected == Some(id);
+                let view = cx.weak_entity();
+                rows.push(evidence_row(
+                    &data,
+                    index,
+                    focused,
+                    selected,
+                    palette,
+                    move |clicked, window, cx| {
+                        if let Some(view) = view.upgrade() {
+                            view.update(cx, |this, cx| {
+                                this.inspect_evidence(generation, clicked, id, window, cx)
+                            });
+                        }
+                    },
+                ));
+            }
+            rows
+        }),
+        palette,
+    );
+    let list = div()
+        .id("evidence-list-focus")
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .border_1()
+        .border_color(palette.color(ColorRole::Border))
+        .focus(move |style| style.border_color(palette.color(ColorRole::Focus)))
+        .track_focus(&desktop.evidence_list_focus)
+        .tab_stop(true)
+        .key_context("RustyClearEvidenceList")
+        .on_action(cx.listener(|this, _: &ListNext, _, cx| {
+            this.evidence_step(true, cx);
+            cx.stop_propagation();
+        }))
+        .on_action(cx.listener(|this, _: &ListPrevious, _, cx| {
+            this.evidence_step(false, cx);
+            cx.stop_propagation();
+        }))
+        .on_action(cx.listener(|this, _: &ListOpen, window, cx| {
+            this.inspect_focused_evidence(window, cx);
+            cx.stop_propagation();
+        }))
+        .child(table);
+    screen.child(
+        div()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .gap(Spacing::S8.px())
+            .child(list)
+            .when_some(session.inspected_row(), |this, row| {
+                this.child(
+                    div()
+                        .w(px(geometry::INSPECTOR_WIDTH))
+                        .flex_shrink_0()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .child(inspector(desktop, session, row, generation, palette, cx)),
+                )
+            }),
+    )
+}
+
+fn scope_summary(session: &EvidenceSession, palette: Palette) -> Div {
+    let mut content=panel(palette).child(TextStyle::SectionTitle.apply(div().child("Область чтения и сохранение")))
+        .child(TextStyle::Body.apply(div().whitespace_normal().child("Будут проверены метаданные точной регистрации выбранного приложения и заявленного каталога установки. Для проверки области повторно читается только значение пути InstallLocation; оно не является доказательством принадлежности. Содержимое файлов, команды и данные остальных значений реестра не читаются. Другие профили, произвольные корни и диски, сетевые/съёмные тома не обходятся.")))
+        .child(TextStyle::Body.apply(div().whitespace_normal().child("После допустимой проверки её метаданные, в том числе частичные сведения, расположения, идентификаторы, размеры и признаки связи, сохраняются в локальной базе RustyClear. Не создаётся операция, изменение Windows, резервная копия или разрешение на очистку. Переданная на сохранение запись может завершиться после выхода.")));
+    if session.scope.competing_conflict {
+        content=content.child(banner("Файловый источник отключён","Известен заявленный корень другой регистрации, чья идентичность не подтверждена сохранённым каталогом. Совместное использование исключить нельзя. Будет проверена только точная регистрация, если она доступна.",IconName::Warning,ColorRole::Warning,ColorRole::WarningSoft,palette));
+    } else if session.scope.competing_overflow {
+        content=content.child(banner("Файловый источник отключён","Не удалось учесть все известные конкурирующие корни в допустимых пределах. Будет проверена только точная регистрация, если она доступна.",IconName::Warning,ColorRole::Warning,ColorRole::WarningSoft,palette));
+    } else if session.scope.declared_unrenderable {
+        content=content.child(banner("Файловый источник отключён","Заявленный путь не удаётся полностью и безопасно отобразить для согласия. Скрытая часть пути не будет прочитана. Будет проверена только точная регистрация, если она доступна.",IconName::Warning,ColorRole::Warning,ColorRole::WarningSoft,palette));
+    } else if let Some(path) = &session.scope.declared_path {
+        content=content.child(TextStyle::BodyEmphasis.apply(div().child("Заявленный каталог установки (ещё не проверен):")))
+            .child(TextStyle::Body.apply(div().whitespace_normal().child(safe_display(&path.display_lossy()))))
+            .child(TextStyle::Caption.apply(div().text_color(palette.color(ColorRole::TextSecondary)).child(format!("Известных заявленных конкурирующих корней: {}. Их отсутствие не доказывает исключительную принадлежность.",session.scope.competing_count))));
+    } else {
+        content=content.child(banner("Нет заявленного каталога установки","Файловый источник может быть недоступен. Будут проверены только точные доступные регистрационные сведения.",IconName::Info,ColorRole::Info,ColorRole::InfoSoft,palette));
+    }
+    content.child(TextStyle::Caption.apply(div().text_color(palette.color(ColorRole::TextSecondary)).child("Нажмите «Начать чтение объектов» для согласия с этой ограниченной областью. До этого системные объекты не читаются.")))
+}
+
+fn inspector(
+    desktop: &Desktop,
+    session: &EvidenceSession,
+    row: &EvidenceGraphRow,
+    generation: u64,
+    palette: Palette,
+    cx: &Context<Desktop>,
+) -> Div {
+    let data = details_data(desktop, session, row);
+    div()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(Spacing::S4.px())
+        .child(control(
+            button(
+                "evidence-close-details",
+                "К списку объектов",
+                ButtonVariant::Secondary,
+                ButtonState::Enabled,
+                palette,
+            ),
+            &desktop.evidence_details_focus,
+            Command::CloseEvidenceInspector(generation),
+            cx,
+        ))
+        .child(
+            div()
+                .id("evidence-inspector-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(evidence_details(&data, palette)),
+        )
+}
+
+fn coverage_row(row: &EvidenceCoverage) -> EvidenceCoverageRow {
+    EvidenceCoverageRow {
+        source: source_label(row.source).into(),
+        status: match row.status {
+            EvidenceCoverageStatus::Complete => UiCoverage::Complete,
+            EvidenceCoverageStatus::Partial => UiCoverage::Partial,
+            EvidenceCoverageStatus::Unavailable => UiCoverage::Unavailable,
+            EvidenceCoverageStatus::Cancelled => UiCoverage::Cancelled,
+            EvidenceCoverageStatus::Truncated => UiCoverage::Truncated,
+            EvidenceCoverageStatus::NotRun => UiCoverage::NotRun,
+        },
+        observed: row.observed,
+        emitted: row.emitted,
+        skipped: row.skipped,
+        issues: row.issues,
+    }
+}
+fn source_label(source: EvidenceSourceKind) -> &'static str {
+    match source {
+        EvidenceSourceKind::InstallTree => "Заявленный каталог установки",
+        EvidenceSourceKind::Registration => "Точная регистрация приложения",
+    }
+}
+fn scope_label(scope: &ApplicationScope) -> &'static str {
+    match scope {
+        ApplicationScope::Machine => "Компьютер",
+        ApplicationScope::User(_) => "Выбранная область пользователя (SID скрыт)",
+        ApplicationScope::Provisioned => "Будущие профили",
+        ApplicationScope::Unknown => "Область неизвестна",
+    }
+}
+fn category_label(category: DataCategory) -> &'static str {
+    match category {
+        DataCategory::ProgramFile => "Файл программы",
+        DataCategory::Cache => "Кэш",
+        DataCategory::Log => "Журнал",
+        DataCategory::Configuration => "Настройки",
+        DataCategory::UserDocument => "Пользовательские документы",
+        DataCategory::UserProfile => "Профиль пользователя",
+        DataCategory::System => "Системные данные",
+        DataCategory::Unknown => "Не установлена",
+    }
+}
+fn format_bytes(bytes: u128) -> String {
+    let (unit, name) = if bytes >= 1_073_741_824 {
+        (1_073_741_824, "ГиБ")
+    } else if bytes >= 1_048_576 {
+        (1_048_576, "МиБ")
+    } else if bytes >= 1024 {
+        (1024, "КиБ")
+    } else {
+        return format!("{bytes} байт");
+    };
+    format!("≈ {}.{} {name}", bytes / unit, (bytes % unit) * 10 / unit)
+}
+fn size_value(value: Option<u64>) -> String {
+    value.map_or_else(
+        || "Неизвестно".into(),
+        |bytes| format_bytes(u128::from(bytes)),
+    )
+}
+fn registry_view(view: RegistryView) -> &'static str {
+    match view {
+        RegistryView::View32 => "32-bit",
+        RegistryView::View64 => "64-bit",
+        RegistryView::Shared => "общая проекция",
+    }
+}
+fn registry_root(hive: &RegistryHive) -> &'static str {
+    match hive {
+        RegistryHive::Machine => "HKLM",
+        RegistryHive::User(_) => "HKU · текущий пользователь",
+    }
+}
+fn registry_type(kind: u32) -> String {
+    match kind {
+        0 => "REG_NONE".into(),
+        1 => "REG_SZ".into(),
+        2 => "REG_EXPAND_SZ".into(),
+        3 => "REG_BINARY".into(),
+        4 => "REG_DWORD".into(),
+        7 => "REG_MULTI_SZ".into(),
+        11 => "REG_QWORD".into(),
+        _ => format!("Тип {kind}"),
+    }
+}
+fn row_data(row: &EvidenceGraphRow) -> EvidenceRowData {
+    let object = &row.candidate.object;
+    let (title, location) = match &object.location {
+        ObjectLocation::File { path, .. } => {
+            let path = path.display_lossy();
+            let name = path.rsplit('\\').next().unwrap_or(&path);
+            (
+                format!(
+                    "{}: {}",
+                    if row.kind == EvidenceObjectKind::Directory {
+                        "Каталог (контекст)"
+                    } else {
+                        "Файл"
+                    },
+                    safe_display(name)
+                ),
+                safe_display(&path),
+            )
+        }
+        ObjectLocation::RegistryKey { hive, view, key } => (
+            "Ключ реестра".to_owned(),
+            format!(
+                "{} [{}]\\{}",
+                registry_root(hive),
+                registry_view(*view),
+                safe_display(&key.display_lossy())
+            ),
+        ),
+        ObjectLocation::RegistryValue {
+            hive,
+            view,
+            key,
+            value,
+            value_type,
+        } => {
+            let name = match value {
+                RegistryValueName::Default => "(по умолчанию)".to_owned(),
+                RegistryValueName::Named(name) => safe_display(&name.display_lossy()),
+            };
+            (
+                format!("Значение: {name} · {}", registry_type(*value_type)),
+                format!(
+                    "{} [{}]\\{}",
+                    registry_root(hive),
+                    registry_view(*view),
+                    safe_display(&key.display_lossy())
+                ),
+            )
+        }
+        ObjectLocation::Native { .. } => (
+            "Нативный объект".to_owned(),
+            "Не поддерживается в этой области".to_owned(),
+        ),
+    };
+    let (logical_size, allocated_size) = match row.kind {
+        EvidenceObjectKind::File => (
+            size_value(object.snapshot.logical_bytes),
+            size_value(object.snapshot.allocated_bytes),
+        ),
+        EvidenceObjectKind::Directory => {
+            ("Не итог каталога".to_owned(), "Не итог каталога".to_owned())
+        }
+        EvidenceObjectKind::RegistryValue => (
+            size_value(object.snapshot.logical_bytes),
+            "Не применимо".to_owned(),
+        ),
+        EvidenceObjectKind::RegistryKey => ("Не применимо".to_owned(), "Не применимо".to_owned()),
+    };
+    EvidenceRowData {
+        key: ElementId::Uuid(row.candidate.id.as_uuid()),
+        title: title.into(),
+        location: location.into(),
+        category: category_label(row.candidate.category).into(),
+        ownership: match row.candidate.ownership {
+            Ownership::ExclusiveVerified => EvidenceOwnership::ExclusiveVerified,
+            Ownership::Shared => EvidenceOwnership::Shared,
+            Ownership::Unknown => EvidenceOwnership::Unknown,
+        },
+        protection: match row.candidate.protection {
+            Protection::Protected => EvidenceProtection::Protected,
+            Protection::NotProtected => EvidenceProtection::NotProtected,
+            Protection::Unknown => EvidenceProtection::Unknown,
+        },
+        confidence: row.candidate.confidence.get(),
+        logical_size: logical_size.into(),
+        allocated_size: allocated_size.into(),
+        status: match row.candidate.review_suggestion() {
+            ReviewSuggestion::DoNotSelect => "Не выбирать · только сведения",
+            ReviewSuggestion::ManualReview | ReviewSuggestion::StrongEvidence => "Только сведения",
+        }
+        .into(),
+    }
+}
+fn evidence_source(source: EvidenceSource) -> &'static str {
+    match source {
+        EvidenceSource::Registry => "Реестр",
+        EvidenceSource::Msi => "MSI",
+        EvidenceSource::Msix => "MSIX",
+        EvidenceSource::Filesystem => "Файловая система",
+        EvidenceSource::PackageManager => "Менеджер пакетов",
+        EvidenceSource::ServiceManager => "Службы",
+        EvidenceSource::TaskScheduler => "Планировщик",
+        EvidenceSource::Signature => "Подпись",
+        EvidenceSource::Snapshot => "Снимок",
+        EvidenceSource::Rule => "Правило",
+    }
+}
+fn evidence_kind(kind: EvidenceKind) -> &'static str {
+    match kind {
+        EvidenceKind::ExactIdentity => "Точная идентичность",
+        EvidenceKind::DeclaredOwnership => "Заявленная принадлежность",
+        EvidenceKind::VerifiedExclusiveOwnership => "Проверенная исключительность",
+        EvidenceKind::InstallationLocation => "Каталог установки",
+        EvidenceKind::NameMatch => "Совпадение имени",
+        EvidenceKind::PublisherMatch => "Совпадение издателя",
+        EvidenceKind::Dependency => "Зависимость",
+        EvidenceKind::SharedResource => "Общий ресурс",
+        EvidenceKind::ProtectedResource => "Защищённый ресурс",
+        EvidenceKind::UserData => "Пользовательские данные",
+        EvidenceKind::UnknownOwnership => "Принадлежность неизвестна",
+    }
+}
+fn details_data(
+    desktop: &Desktop,
+    session: &EvidenceSession,
+    row: &EvidenceGraphRow,
+) -> EvidenceDetailsData {
+    let object = &row.candidate.object;
+    EvidenceDetailsData {
+        row: row_data(row),
+        application: safe_display(&session.binding.target.name).into(),
+        scope: scope_label(&session.binding.target.scope).into(),
+        identity: match &object.location {
+            ObjectLocation::File {
+                identity: Some(_), ..
+            } => "Физический идентификатор получен",
+            ObjectLocation::File { identity: None, .. } => "Не подтверждена",
+            ObjectLocation::RegistryKey { .. } | ObjectLocation::RegistryValue { .. } => {
+                "Точная регистрационная идентичность"
+            }
+            ObjectLocation::Native { .. } => "Не подтверждена",
+        }
+        .into(),
+        source: source_label(row.source).into(),
+        observed_at: format!("{} UTC", utc_label(object.snapshot.observed_at.get())).into(),
+        link_count: row.link_count,
+        restore: match row.candidate.restore {
+            RestoreCapability::BackupPossible => "Возможность резервирования (не копия)",
+            RestoreCapability::NotRestorable => "Не восстанавливается",
+            RestoreCapability::Unknown => "Не проверено; резервная копия не создавалась",
+        }
+        .into(),
+        owners: row
+            .owners
+            .iter()
+            .map(|edge| {
+                let owner = if edge.application_id == session.binding.target.application_id {
+                    safe_display(&session.binding.target.name)
+                } else {
+                    desktop
+                        .inventory
+                        .catalog
+                        .iter()
+                        .find(|app| app.application.id == edge.application_id)
+                        .map_or_else(
+                            || format!("ID приложения: {}", edge.application_id),
+                            |app| safe_display(&app.application.name),
+                        )
+                };
+                EvidenceOwnerEdge {
+                    owner: owner.into(),
+                    relationship: match edge.relationship {
+                        EvidenceRelationship::Declared => UiRelationship::Declared,
+                        EvidenceRelationship::Inferred => UiRelationship::Inferred,
+                    },
+                }
+            })
+            .collect(),
+        facts: row
+            .candidate
+            .evidence
+            .iter()
+            .map(|fact| EvidenceFact {
+                source: evidence_source(fact.source).into(),
+                kind: evidence_kind(fact.kind).into(),
+                polarity: match fact.polarity {
+                    EvidencePolarity::Positive => UiPolarity::Positive,
+                    EvidencePolarity::Negative => UiPolarity::Negative,
+                },
+                observed_at: format!("{} UTC", utc_label(fact.observed_at.get())).into(),
+                reason: safe_display(&fact.explanation).into(),
+            })
+            .collect(),
+    }
+}

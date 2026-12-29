@@ -10,6 +10,7 @@ pub use history::{
     bind_history_keys, history_panel, history_panel_selectable,
 };
 
+pub mod evidence;
 pub mod helper_diagnostics;
 pub mod loaded_scope;
 pub mod navigation;

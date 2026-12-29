@@ -72,7 +72,7 @@ pub(crate) mod native {
     // GetDriveTypeW's documented value for a fixed disk, not a removable/remote drive.
     const DRIVE_FIXED: u32 = 3;
 
-    fn proper_component(component: &[u16]) -> bool {
+    pub(crate) fn proper_component(component: &[u16]) -> bool {
         if component.is_empty()
             || matches!(component.last(), Some(32 | 46))
             || component
@@ -138,35 +138,51 @@ pub(crate) mod native {
         Ok((wide[offset], paths))
     }
 
-    fn validate_drive(letter: u16) -> Result<(), DataPathError> {
-        let root = [letter, 58, 92, 0];
-        let name = [letter, 58, 0];
-        // SAFETY: NUL terminated drive root and name; fixed-size writable output buffer.
-        if unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } != DRIVE_FIXED {
+    pub(crate) fn validate_drive(letter: u16) -> Result<(), DataPathError> {
+        direct_volume_mapping(letter).map(|_| ())
+    }
+
+    /// Local drive-letter device metadata only. Never opens a path/volume or
+    /// enumerates drives. Reject per-logon SUBST/network/device aliases before
+    /// asking for the fixed drive type. Mapping is an observation, not stable authority.
+    pub(crate) fn direct_volume_mapping(letter: u16) -> Result<String, DataPathError> {
+        if !matches!(letter,65..=90|97..=122) {
             return Err(DataPathError::UnsafePath);
         }
+        let root = [letter, 58, 92, 0];
+        let name = [letter, 58, 0];
         let mut target = [0u16; 1024];
+        // SAFETY: literal bounded drive label and initialized output buffer.
         let count = unsafe { QueryDosDeviceW(PCWSTR(name.as_ptr()), Some(&mut target)) };
         if count == 0 {
             return Err(DataPathError::Io {
                 win32: std::io::Error::last_os_error().raw_os_error(),
             });
         }
-        // Reject SUBST and non-volume DOS device aliases before opening the root.
-        let end = target
+        if count as usize > target.len() {
+            return Err(DataPathError::UnsafePath);
+        }
+        let end = target[..count as usize]
             .iter()
             .position(|unit| *unit == 0)
             .ok_or(DataPathError::UnsafePath)?;
-        let name = String::from_utf16_lossy(&target[..end]).to_ascii_lowercase();
-        let direct_volume = name
+        let name = String::from_utf16(&target[..end])
+            .map_err(|_| DataPathError::UnsafePath)?
+            .to_ascii_lowercase();
+        let direct = name
             .strip_prefix(r"\device\harddiskvolume")
             .is_some_and(|suffix| {
                 !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
             });
-        if !direct_volume {
+        if !direct {
             return Err(DataPathError::UnsafePath);
         }
-        Ok(())
+        // SAFETY: exact NUL-terminated drive root, already known direct local
+        // device mapping (never a network/substituted path).
+        if unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } != DRIVE_FIXED {
+            return Err(DataPathError::UnsafePath);
+        }
+        Ok(name)
     }
 
     fn native_error(operation: &'static str, error: windows::core::Error) -> DataPathError {
@@ -179,6 +195,24 @@ pub(crate) mod native {
     pub(crate) fn inspect_details(
         file: &File,
         directory: bool,
+    ) -> Result<(FILE_ID_INFO, FILE_STANDARD_INFO), DataPathError> {
+        inspect_metadata_details(file, directory, false)
+    }
+
+    /// Candidate metadata only. The caller must never treat an observed hard
+    /// link as an exclusive deletion target. Existing storage/physical guards
+    /// use inspect_details and continue to reject every multi-link file.
+    pub(crate) fn inspect_candidate_details(
+        file: &File,
+        directory: bool,
+    ) -> Result<(FILE_ID_INFO, FILE_STANDARD_INFO), DataPathError> {
+        inspect_metadata_details(file, directory, true)
+    }
+
+    fn inspect_metadata_details(
+        file: &File,
+        directory: bool,
+        allow_links: bool,
     ) -> Result<(FILE_ID_INFO, FILE_STANDARD_INFO), DataPathError> {
         let handle = HANDLE(file.as_raw_handle());
         let mut attributes = BY_HANDLE_FILE_INFORMATION::default();
@@ -216,7 +250,10 @@ pub(crate) mod native {
             || directory != standard.Directory
             || standard.DeletePending
             || identity.FileId.Identifier == [0; 16]
-            || (!directory && (attributes.nNumberOfLinks != 1 || standard.NumberOfLinks != 1))
+            || (!directory
+                && (attributes.nNumberOfLinks != standard.NumberOfLinks
+                    || standard.NumberOfLinks == 0
+                    || (!allow_links && standard.NumberOfLinks != 1)))
         {
             return Err(DataPathError::UnsafePath);
         }
