@@ -13,7 +13,8 @@ use rustyclear_domain::{
     ObjectLocation, QuarantineArtifactObservation as Artifact, QuarantineEventKind as Event,
     QuarantineMetadataStatus as Metadata, QuarantinePayloadKind as Payload,
     QuarantineQuota as Quota, QuarantineRecoveryAssessment as Assessment,
-    QuarantineRestoreCopyDisposition as CopyDisposition, QuarantineRetention as Retention,
+    QuarantineRestoreCopyDisposition as CopyDisposition,
+    QuarantineRestoreRegistryDisposition as RegistryDisposition, QuarantineRetention as Retention,
     QuarantineSourceDisposition as Source, QuarantineStatus as Status, RegistryHive,
     RegistryValueName, RegistryView, RestoreResult as Restore, TimestampMs, WindowsText,
 };
@@ -29,8 +30,10 @@ use rustyclear_ui::{
             QuarantineCheckState, QuarantineDetailData, QuarantineEventData, QuarantineEventKind,
             QuarantineExpiryStatus, QuarantineFileLifecycleData, QuarantineManifestStatus,
             QuarantineMetadataStatus, QuarantinePayloadKind, QuarantinePolicyData, QuarantineQuota,
-            QuarantineReceiptData, QuarantineRecoveryAssessment, QuarantineRestoreCopyDisposition,
-            QuarantineRestoreCopyIntentData, QuarantineRestoreCopyOutcomeData,
+            QuarantineReceiptData, QuarantineRecoveryAssessment, QuarantineRegistryLifecycleData,
+            QuarantineRestoreCopyDisposition, QuarantineRestoreCopyIntentData,
+            QuarantineRestoreCopyOutcomeData, QuarantineRestoreRegistryDisposition,
+            QuarantineRestoreRegistryIntentData, QuarantineRestoreRegistryOutcomeData,
             QuarantineRestoreResult, QuarantineRetention, QuarantineRowData,
             QuarantineSourceDisposition, quarantine_detail_panel, quarantine_policy_panel,
             quarantine_row, quarantine_table, quarantine_verify_consent_panel,
@@ -179,7 +182,14 @@ fn detail_data(detail: &QuarantineDetail) -> QuarantineDetailData {
         )
         .into(),
         application_provenance: application_name(&detail.entry.application_name).1,
-        original_location: original_label(&record.manifest.original.location),
+        // A C private registry fixture has no user-facing original locator.
+        // Legacy manifest metadata and file lifecycle records retain the
+        // previously approved historical, sanitized selected location.
+        original_location: if detail.registry_lifecycle.is_some() {
+            None
+        } else {
+            original_label(&record.manifest.original.location)
+        },
         receipt: record
             .receipt
             .as_ref()
@@ -232,6 +242,42 @@ fn detail_data(detail: &QuarantineDetail) -> QuarantineDetailData {
                             }
                             CopyDisposition::Uncertain => {
                                 QuarantineRestoreCopyDisposition::Uncertain
+                            }
+                        },
+                    }
+                }),
+            }
+        }),
+        registry_lifecycle: detail.registry_lifecycle.as_ref().map(|lifecycle| {
+            QuarantineRegistryLifecycleData {
+                source_value_type: lifecycle.source.value_type,
+                source_bytes: lifecycle.source.bytes,
+                source_observed_at: utc(lifecycle.source.observed_at),
+                source_recorded_at: utc(lifecycle.source_recorded_at),
+                restore_intent: lifecycle.restore_intent.as_ref().map(|intent| {
+                    QuarantineRestoreRegistryIntentData {
+                        recorded_at: utc(intent.recorded_at),
+                    }
+                }),
+                restore_outcome: lifecycle.restore_outcome.as_ref().map(|outcome| {
+                    QuarantineRestoreRegistryOutcomeData {
+                        recorded_at: utc(outcome.recorded_at),
+                        disposition: match &outcome.disposition {
+                            RegistryDisposition::VerifiedNewValue {
+                                value_type,
+                                bytes,
+                                verified_at,
+                                ..
+                            } => QuarantineRestoreRegistryDisposition::VerifiedNewValue {
+                                value_type: *value_type,
+                                bytes: *bytes,
+                                verified_at: utc(*verified_at),
+                            },
+                            RegistryDisposition::SkippedConflict => {
+                                QuarantineRestoreRegistryDisposition::SkippedConflict
+                            }
+                            RegistryDisposition::Uncertain => {
+                                QuarantineRestoreRegistryDisposition::Uncertain
                             }
                         },
                     }

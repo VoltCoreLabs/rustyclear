@@ -139,14 +139,27 @@ fn check_with_policy(
     writer: impl Fn(&UserSid) -> bool,
     ignore_inherit_only: bool,
 ) -> Result<UserSid, FileSecurityError> {
-    check_with_descriptor_policy(handle, owner_allowed, writer, ignore_inherit_only, false)
+    check_with_descriptor_policy(
+        handle,
+        owner_allowed,
+        writer,
+        ignore_inherit_only,
+        DaclPolicy::WritersOnly,
+    )
+}
+#[derive(Clone, Copy)]
+enum DaclPolicy {
+    WritersOnly,
+    ProtectedConfidential,
+    #[cfg(all(windows, test))]
+    InheritedConfidentialFixture,
 }
 fn check_with_descriptor_policy(
     handle: HANDLE,
     owner_allowed: impl Fn(&UserSid) -> bool,
     allowed: impl Fn(&UserSid) -> bool,
     ignore_inherit_only: bool,
-    confidential: bool,
+    policy: DaclPolicy,
 ) -> Result<UserSid, FileSecurityError> {
     let mut descriptor = Descriptor(PSECURITY_DESCRIPTOR::default());
     let mut owner = PSID::default();
@@ -199,15 +212,21 @@ fn check_with_descriptor_policy(
         return Err(FileSecurityError::UnsafeAcl);
     }
     let ace_bytes = &bytes[offset..offset + size];
-    if confidential {
+    if !matches!(policy, DaclPolicy::WritersOnly) {
         let mut control = 0u16;
         let mut revision = 0u32;
         // SAFETY: already validated owned security descriptor, initialized
-        // scalar outputs. Protected DACL is an observed prerequisite, never
-        // modify the ACL or request WRITE_DAC/WRITE_OWNER.
+        // scalar outputs. Production confidentiality requires an observed
+        // protected DACL; only the private OS-created fixture child may inherit.
+        // Never modify the ACL or request WRITE_DAC/WRITE_OWNER.
         unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) }
             .map_err(|_| FileSecurityError::UnsafeAcl)?;
-        let required = SE_DACL_PRESENT.0 | SE_DACL_PROTECTED.0;
+        let required = SE_DACL_PRESENT.0
+            | if matches!(policy, DaclPolicy::ProtectedConfidential) {
+                SE_DACL_PROTECTED.0
+            } else {
+                0
+            };
         if revision != 1 || control & required != required {
             return Err(FileSecurityError::UnsafeAcl);
         }
@@ -233,7 +252,26 @@ pub(crate) fn check_quarantine_confidential(
         |sid| sid == expected_owner,
         |sid| trusted_writer(sid, expected_owner),
         false,
-        true,
+        DaclPolicy::ProtectedConfidential,
+    )
+    .map(|_| ())
+}
+
+/// Test-only, private application-hive fixture files created by Windows under
+/// the explicitly protected inheritable fixture directory. Observe the actual
+/// owner/DACL and reject every unrelated grant; the OS-created child need not
+/// itself have SE_DACL_PROTECTED. Never used by production vault checks.
+#[cfg(all(windows, test))]
+pub(crate) fn check_registry_fixture_inherited(
+    handle: HANDLE,
+    expected_owner: &UserSid,
+) -> Result<(), FileSecurityError> {
+    check_with_descriptor_policy(
+        handle,
+        |sid| sid == expected_owner,
+        |sid| trusted_writer(sid, expected_owner),
+        false,
+        DaclPolicy::InheritedConfidentialFixture,
     )
     .map(|_| ())
 }

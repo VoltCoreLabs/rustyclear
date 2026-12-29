@@ -14,9 +14,9 @@ use rustyclear_domain::{
     OperationHeader, OperationId, OperationPhaseTransition, OperationStatus, Plan, PlanAction,
     PlanId, PlanMode, PlanRevision, PlanTarget, QuarantineEvent, QuarantineEventKind,
     QuarantineFileLifecycle, QuarantineId, QuarantineManifest, QuarantinePayloadReceipt,
-    QuarantineQuota, QuarantineRecord, QuarantineRetention, QuarantineSettings,
-    QuarantineSourceDisposition, QuarantineStatus, RestoreResult, StepIntent, StepKey, StepOutcome,
-    TimestampMs, UserSid,
+    QuarantineQuota, QuarantineRecord, QuarantineRegistryLifecycle, QuarantineRetention,
+    QuarantineSettings, QuarantineSourceDisposition, QuarantineStatus, RestoreResult, StepIntent,
+    StepKey, StepOutcome, TimestampMs, UserSid,
 };
 use std::{
     sync::atomic::{AtomicBool, Ordering},
@@ -24,6 +24,7 @@ use std::{
 };
 
 mod file_lifecycle;
+mod registry_lifecycle;
 
 const PAGE_MAX: u32 = 100;
 const MAX_MANIFEST_RECORD: usize = 524_288;
@@ -82,6 +83,7 @@ pub struct QuarantineDetail {
     pub entry: QuarantineListEntry,
     pub events: Vec<QuarantineEvent>,
     pub file_lifecycle: Option<QuarantineFileLifecycle>,
+    pub registry_lifecycle: Option<QuarantineRegistryLifecycle>,
 }
 /// Private-construction inspection packet from the exact selected record;
 /// native code must independently compare the actual current owner before
@@ -505,11 +507,19 @@ fn list_entry(
     now: Option<TimestampMs>,
     journal_unresolved: bool,
     file_lifecycle: Option<&QuarantineFileLifecycle>,
+    registry_lifecycle: Option<&QuarantineRegistryLifecycle>,
 ) -> Result<QuarantineListEntry, StorageError> {
-    let restore_unresolved =
-        file_lifecycle.is_some_and(QuarantineFileLifecycle::restore_unresolved);
+    if file_lifecycle.is_some() && registry_lifecycle.is_some() {
+        return Err(StorageError::CorruptDatabase);
+    }
+    let restore_unresolved = file_lifecycle
+        .is_some_and(QuarantineFileLifecycle::restore_unresolved)
+        || registry_lifecycle.is_some_and(QuarantineRegistryLifecycle::restore_unresolved);
     let latest_recorded = file_lifecycle.map_or(record.updated_at, |life| {
         record.updated_at.max(life.latest_recorded_at())
+    });
+    let latest_recorded = registry_lifecycle.map_or(latest_recorded, |life| {
+        latest_recorded.max(life.latest_recorded_at())
     });
     let name: String = sql(
         "quarantine_recorded_name",
@@ -719,12 +729,14 @@ impl Store {
         for id in ids {
             let (record, _, unresolved) = read_record(&txn, id, watermark)?;
             let file_lifecycle = file_lifecycle::read(&txn, &record, watermark)?;
+            let registry_lifecycle = registry_lifecycle::read(&txn, &record, watermark)?;
             rows.push(list_entry(
                 &txn,
                 record,
                 now,
                 unresolved,
                 file_lifecycle.as_ref(),
+                registry_lifecycle.as_ref(),
             )?);
         }
         let next = if more {
@@ -753,18 +765,21 @@ impl Store {
         let (_, watermark) = read_settings(&txn)?;
         let (record, events, unresolved) = read_record(&txn, id, watermark)?;
         let file_lifecycle = file_lifecycle::read(&txn, &record, watermark)?;
+        let registry_lifecycle = registry_lifecycle::read(&txn, &record, watermark)?;
         let entry = list_entry(
             &txn,
             record,
             wall_now(),
             unresolved,
             file_lifecycle.as_ref(),
+            registry_lifecycle.as_ref(),
         )?;
         sql("quarantine_detail_end", txn.commit())?;
         Ok(QuarantineDetail {
             entry,
             events,
             file_lifecycle,
+            registry_lifecycle,
         })
     }
     /// A native read-only check can receive only the actually stored receipt

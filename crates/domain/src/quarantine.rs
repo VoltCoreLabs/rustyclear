@@ -7,6 +7,8 @@ use uuid::Uuid;
 
 mod file_lifecycle;
 pub use file_lifecycle::*;
+mod registry_lifecycle;
+pub use registry_lifecycle::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
