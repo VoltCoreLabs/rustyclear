@@ -1,0 +1,99 @@
+//! Local, typed SQLite persistence. This crate never executes an uninstall,
+//! a cleanup plan or an interrupted operation.
+mod application;
+mod codec;
+mod error;
+mod history;
+mod journal;
+mod profile;
+mod schema;
+
+#[cfg(test)]
+mod tests;
+
+use rusqlite::{Connection, OpenFlags, params};
+use rustyclear_domain::ThemePreference;
+
+pub use error::StorageError;
+pub use history::{HistoryEntry, StorageSnapshot, UnresolvedStep};
+
+pub struct Store {
+    // Drop the database connection before the profile's held handles.
+    connection: Connection,
+    _profile: profile::Profile,
+}
+
+impl Store {
+    pub fn open_current_user() -> Result<Self, StorageError> {
+        Self::open_profile(profile::Profile::current_user()?)
+    }
+
+    fn open_profile(mut profile: profile::Profile) -> Result<Self, StorageError> {
+        use error::sql;
+        // The profile creates a dedicated staging file or validates an existing
+        // branded canonical file. No URI interpretation or automatic creation.
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let mut prepared = profile.prepare()?;
+        let mut connection = sql("open", Connection::open_with_flags(prepared.path(), flags))?;
+        schema::configure(&connection)?;
+        schema::initialize(&mut connection, prepared.staging())?;
+        if prepared.staging() {
+            sql(
+                "close staging",
+                connection.close().map_err(|(_, error)| error),
+            )?;
+            prepared = profile.publish(prepared)?;
+            connection = sql(
+                "open published",
+                Connection::open_with_flags(prepared.path(), flags),
+            )?;
+            schema::configure(&connection)?;
+            schema::initialize(&mut connection, false)?;
+        }
+        profile.hold_existing(prepared)?;
+        Ok(Self {
+            connection,
+            _profile: profile,
+        })
+    }
+    pub const fn schema_version(&self) -> u32 {
+        schema::SCHEMA_VERSION
+    }
+
+    pub fn load_theme(&self) -> Result<ThemePreference, StorageError> {
+        let mode: i64 = error::sql(
+            "load_theme",
+            self.connection
+                .query_row("SELECT theme FROM settings WHERE singleton=1", [], |row| {
+                    row.get(0)
+                }),
+        )?;
+        match mode {
+            0 => Ok(ThemePreference::System),
+            1 => Ok(ThemePreference::Light),
+            2 => Ok(ThemePreference::Dark),
+            _ => Err(StorageError::CorruptDatabase),
+        }
+    }
+
+    pub fn save_theme(&mut self, theme: ThemePreference) -> Result<(), StorageError> {
+        let mode = match theme {
+            ThemePreference::System => 0,
+            ThemePreference::Light => 1,
+            ThemePreference::Dark => 2,
+        };
+        let count = error::sql(
+            "save_theme",
+            self.connection.execute(
+                "UPDATE settings SET theme=?1 WHERE singleton=1",
+                params![mode],
+            ),
+        )?;
+        if count != 1 {
+            return Err(StorageError::CorruptDatabase);
+        }
+        Ok(())
+    }
+}

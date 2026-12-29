@@ -1,0 +1,45 @@
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum StorageError {
+    #[error("Локальное хранилище недоступно ({stage}, код {code:?})")]
+    Path {
+        stage: &'static str,
+        code: Option<i32>,
+    },
+    #[error("Небезопасный путь локального хранилища ({0})")]
+    UnsafePath(&'static str),
+    #[error("Файл не является поддерживаемой базой RustyClear")]
+    ForeignDatabase,
+    #[error("Версия локальной базы не поддерживается ({0})")]
+    UnsupportedVersion(u32),
+    #[error("Не удалось проверить структуру или содержимое локальной базы")]
+    CorruptDatabase,
+    #[error("Ошибка SQLite ({stage}, код {code:?})")]
+    Sql {
+        stage: &'static str,
+        code: Option<i32>,
+    },
+    #[error("Некорректная запись ({0})")]
+    InvalidRecord(&'static str),
+    #[error("Запись не найдена ({0})")]
+    NotFound(&'static str),
+    #[error("Конфликт существующих записей ({0})")]
+    Conflict(&'static str),
+    #[error("Достигнут предел локального хранилища ({0})")]
+    Limit(&'static str),
+}
+
+pub(crate) fn io<T>(stage: &'static str, result: std::io::Result<T>) -> Result<T, StorageError> {
+    result.map_err(|error| StorageError::Path {
+        stage,
+        code: error.raw_os_error(),
+    })
+}
+
+pub(crate) fn sql<T>(stage: &'static str, result: rusqlite::Result<T>) -> Result<T, StorageError> {
+    result.map_err(|error| {
+        let code = error.sqlite_error().map(|error| error.extended_code.get());
+        StorageError::Sql { stage, code }
+    })
+}

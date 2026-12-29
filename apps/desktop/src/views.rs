@@ -4,6 +4,7 @@ use rustyclear_ui::theme::{ColorRole, Palette, Spacing, TextStyle, geometry};
 use crate::{
     app::{Activate, Command, Desktop, FocusNext, FocusPrevious, Page, Refresh},
     navigation, screens,
+    storage_worker::{ReadState, ThemeState},
 };
 
 pub(super) fn render(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) -> Div {
@@ -11,6 +12,7 @@ pub(super) fn render(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
     let compact = window.viewport_size().width < px(geometry::COMPACT_SIDEBAR_THRESHOLD);
     let content = match desktop.page {
         Page::Overview => screens::overview(desktop, window, palette, cx),
+        Page::History => screens::history(desktop, palette, cx),
         Page::Settings => screens::settings(desktop, palette, cx),
     };
     TextStyle::Body.apply(
@@ -29,8 +31,8 @@ pub(super) fn render(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                 window.focus_prev();
                 cx.stop_propagation();
             }))
-            .on_action(cx.listener(|this, _: &Refresh, _, cx| {
-                this.dispatch(Command::Refresh, cx);
+            .on_action(cx.listener(|this, _: &Refresh, window, cx| {
+                this.dispatch(Command::Refresh, window, cx);
                 cx.stop_propagation();
             }))
             .child(
@@ -67,23 +69,33 @@ pub(super) fn control(
         .tab_stop(true)
         .on_click(cx.listener(move |this, _, window, cx| {
             window.focus(&click_focus);
-            this.dispatch(command, cx);
+            this.dispatch(command, window, cx);
         }))
         .on_action(cx.listener(move |this, _: &Activate, window, cx| {
             if key_focus.is_focused(window) {
-                this.dispatch(command, cx);
+                this.dispatch(command, window, cx);
                 cx.stop_propagation();
             }
         }))
 }
 
 fn status_bar(desktop: &Desktop, palette: Palette) -> Div {
-    let phase = if desktop.probing {
+    let phase = if desktop.closing_since.is_some() {
+        "Сохранение перед выходом · повторное закрытие через 5 с — без гарантии"
+    } else if matches!(desktop.storage.theme, ThemeState::Pending) {
+        "Сохраняем тему"
+    } else if matches!(desktop.storage.theme, ThemeState::Error(_)) {
+        "Тема не подтверждена хранилищем"
+    } else if matches!(desktop.storage.read, ReadState::Loading) {
+        "Читаем локальный журнал"
+    } else if matches!(desktop.storage.read, ReadState::Error(_)) {
+        "Хранилище недоступно"
+    } else if desktop.probing {
         "Проверяем среду выполнения"
     } else if desktop.probe_error.is_some() {
         "Диагностика недоступна"
     } else {
-        "Диагностика выполнена"
+        "Локальное хранилище готово"
     };
     TextStyle::Caption.apply(
         div()
@@ -98,7 +110,7 @@ fn status_bar(desktop: &Desktop, palette: Palette) -> Div {
             .border_color(palette.color(ColorRole::Border))
             .bg(palette.color(ColorRole::SurfaceSubtle))
             .text_color(palette.color(ColorRole::TextSecondary))
-            .child("Локальный режим · Только диагностика")
+            .child("Локальный режим · Без системных изменений")
             .child(phase),
     )
 }

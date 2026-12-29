@@ -10,7 +10,7 @@ use crate::{
     views::control,
 };
 
-use super::{banner, fact, page_layout, page_title, panel};
+use super::{banner, fact, page_layout, page_title, panel, storage_panel};
 pub(crate) fn overview(
     desktop: &Desktop,
     window: &Window,
@@ -44,7 +44,7 @@ pub(crate) fn overview(
                 .gap(Spacing::S16.px())
                 .child(page_title(
                     "Обзор",
-                    "Диагностика локального окна и процесса RustyClear.",
+                    "Диагностика процесса RustyClear и локального журнала.",
                     palette,
                 ))
                 .child(refresh.flex_shrink_0()),
@@ -116,6 +116,7 @@ pub(crate) fn overview(
                     palette,
                 )),
         )
+        .child(storage_panel(&desktop.storage, palette))
         .child(banner(
             "Список программ пока недоступен",
             "Диагностика не читает список установленного ПО и не изменяет Windows. Сканирование и удаление ещё не подключены.",

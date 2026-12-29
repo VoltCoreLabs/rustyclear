@@ -39,6 +39,7 @@ const OVERVIEW: Item = Item::new(
     IconName::Overview,
     Some(Page::Overview),
 );
+const HISTORY: Item = Item::new("history", "История", IconName::History, Some(Page::History));
 const SETTINGS: Item = Item::new(
     "settings",
     "Настройки",
@@ -84,7 +85,7 @@ const GROUPS: &[(&str, &[Item])] = &[
             Item::new("monitoring", "Мониторинг", IconName::Monitoring, None),
             Item::new("snapshots", "Снимки", IconName::Snapshots, None),
             Item::new("quarantine", "Карантин", IconName::Quarantine, None),
-            Item::new("history", "История", IconName::History, None),
+            HISTORY,
         ],
     ),
 ];
@@ -107,6 +108,7 @@ pub(super) fn render(
         .overflow_y_scroll();
     let list = if compact {
         list.child(active_row(OVERVIEW, desktop, palette, true, cx))
+            .child(active_row(HISTORY, desktop, palette, true, cx))
     } else {
         list.children(GROUPS.iter().map(|(label, items)| {
             div()
@@ -163,10 +165,10 @@ fn active_row(
     compact: bool,
     cx: &Context<Desktop>,
 ) -> gpui::Stateful<Div> {
-    let (page, focus) = if item.page == Some(Page::Settings) {
-        (Page::Settings, &desktop.settings_focus)
-    } else {
-        (Page::Overview, &desktop.overview_focus)
+    let (page, focus) = match item.page {
+        Some(Page::History) => (Page::History, &desktop.history_focus),
+        Some(Page::Settings) => (Page::Settings, &desktop.settings_focus),
+        _ => (Page::Overview, &desktop.overview_focus),
     };
     let selected = desktop.page == page;
     let color = palette.color(if selected {
