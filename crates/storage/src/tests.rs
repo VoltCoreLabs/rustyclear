@@ -1959,7 +1959,7 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
         schema::configure(&connection).expect("fixture config");
         connection
             .execute_batch(
-                "DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes;
+                "DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes;
              DROP TABLE evidence_object_origins;
              DROP TABLE evidence_origin_coverage; DROP TABLE evidence_scan_modes;
              DROP INDEX evidence_scan_history;
@@ -1986,6 +1986,8 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
     let mut scan_request = request.clone();
     scan_request.previous = Some(current);
     let prepare = crate::EvidencePrepareRequest {
+        msi_scope: rustyclear_domain::EvidenceMsiScope::NotRequested,
+        msi_selected: None,
         review: scan_request,
         version: current,
         mode: EvidenceScanMode::Quick,
@@ -2065,6 +2067,8 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
         link_bytes_read: 0,
     };
     let mut evidence = EvidenceScanResult {
+        msi_scope: rustyclear_domain::EvidenceMsiScope::NotRequested,
+        msi: None,
         id: anchor.id(),
         application_id: app.id,
         mode: EvidenceScanMode::Quick,
@@ -2181,7 +2185,7 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
     {
         let connection = Connection::open(&path).expect("isolated v8 fixture");
         schema::configure(&connection).expect("fixture config");
-        connection.execute_batch("DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes; DROP TABLE evidence_object_origins; DROP TABLE evidence_origin_coverage; DROP TABLE evidence_scan_modes; PRAGMA user_version=8;").expect("construct v8 fixture");
+        connection.execute_batch("DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes; DROP TABLE evidence_object_origins; DROP TABLE evidence_origin_coverage; DROP TABLE evidence_scan_modes; PRAGMA user_version=8;").expect("construct v8 fixture");
     }
     let mut db = store(&dir).expect("migrate v8 with real graph");
     let legacy_graph = db
@@ -2260,6 +2264,8 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
         )
         .expect("synthetic current metadata");
     let expanded = crate::EvidencePrepareRequest {
+        msi_scope: rustyclear_domain::EvidenceMsiScope::NotRequested,
+        msi_selected: None,
         review: request.clone(),
         version: current,
         mode: EvidenceScanMode::ExpandedRegistry,
@@ -2314,6 +2320,8 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
         Some(64),
     );
     let mut linked = EvidenceScanResult {
+        msi_scope: rustyclear_domain::EvidenceMsiScope::NotRequested,
+        msi: None,
         id: linked_anchor.id(),
         application_id: app.id,
         mode: EvidenceScanMode::ExpandedRegistry,
@@ -2462,6 +2470,8 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
     // metadata, then remove only v10 sidecars in the disposable fixture to
     // exercise actual v9→v10 broad-only legacy preservation.
     let standard_prepare = crate::EvidencePrepareRequest {
+        msi_scope: rustyclear_domain::EvidenceMsiScope::NotRequested,
+        msi_selected: None,
         review: expanded.review.clone(),
         version: current,
         mode: EvidenceScanMode::Quick,
@@ -2557,6 +2567,8 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
                        sources: Vec<EvidenceFileOriginCoverage>| {
         let count = rows.len() as u32;
         EvidenceScanResult {
+            msi_scope: rustyclear_domain::EvidenceMsiScope::NotRequested,
+            msi: None,
             id: anchor.id(),
             application_id: app.id,
             mode: EvidenceScanMode::Quick,
@@ -2639,7 +2651,7 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
     {
         let connection = Connection::open(&path).expect("isolated v9 fixture");
         schema::configure(&connection).expect("fixture config");
-        connection.execute_batch("DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes; PRAGMA user_version=9;").expect("construct v9 file fixture");
+        connection.execute_batch("DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes; PRAGMA user_version=9;").expect("construct v9 file fixture");
     }
     let mut db = store(&dir).expect("migrate v9 graph to v10");
     let legacy_file = db
@@ -2653,6 +2665,8 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
     );
 
     let direct_prepare = crate::EvidencePrepareRequest {
+        msi_scope: rustyclear_domain::EvidenceMsiScope::NotRequested,
+        msi_selected: None,
         review: expanded.review.clone(),
         version: current,
         mode: EvidenceScanMode::Quick,
@@ -2792,6 +2806,25 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
     );
     assert_eq!(current_file.rows[1].shortcut_proof, Some(proof));
     assert_eq!(current_file.rows[1].candidate.ownership, Ownership::Unknown);
+    assert_eq!(
+        current_file.header.msi_scope,
+        Some(rustyclear_domain::EvidenceMsiScope::NotRequested)
+    );
+    // A real v10 graph predates the MSI sidecars. Keep its file/registry
+    // history, never invent a component mode or membership on migration.
+    drop(db);
+    {
+        let connection = Connection::open(&path).expect("isolated v10 fixture");
+        schema::configure(&connection).expect("fixture config");
+        connection.execute_batch("DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; PRAGMA user_version=10;").expect("construct v10 fixture");
+    }
+    let mut db = store(&dir).expect("migrate v10 graph to v11");
+    let old = db
+        .evidence_scan_page(direct_id, 0, 2)
+        .expect("actual old graph");
+    assert_eq!(old.header.msi_scope, None);
+    assert!(old.header.msi.is_none());
+    assert_eq!(old.rows[1].shortcut_proof, Some(proof));
     let stale_anchor = db
         .prepare_evidence_scan_at(&prepare, time(1304))
         .expect("prepare before refresh");
@@ -2869,4 +2902,380 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
         )
         .expect("disposable fixture missing unreferenced new sidecar");
     assert!(db.load_plan(version.id, version.revision).is_err());
+}
+
+#[test]
+fn v11_msi_components_bind_current_primary_and_distinct_registered_clients() {
+    use crate::{
+        DryRunRequest, InventoryCoverage, InventoryCoverageStatus, InventoryObservationToken,
+        InventorySource, PlanVersion, codec::encode,
+    };
+    use rusqlite::params;
+    use rustyclear_domain::*;
+    let dir = fixture();
+    let mut db = store(&dir).expect("isolated v11");
+    let mut selected = application();
+    selected.identity = IdentityKey::Msi {
+        product_code: uuid::Uuid::new_v4(),
+        context: MsiContext::Machine,
+    };
+    selected.installation_source = InstallationSource::WindowsInstaller;
+    selected.installation_type = InstallationType::Msi;
+    selected.observed_at = time(1000);
+    let mut peer = selected.clone();
+    peer.id = ApplicationId::new();
+    peer.identity = IdentityKey::Msi {
+        product_code: uuid::Uuid::new_v4(),
+        context: MsiContext::Machine,
+    };
+    let scan = uuid::Uuid::new_v4();
+    let coverage: Vec<_> = [
+        (InventorySource::MsiMachine, 2),
+        (InventorySource::MsiUserManaged, 0),
+        (InventorySource::MsiUserUnmanaged, 0),
+    ]
+    .into_iter()
+    .map(|(source, count)| InventoryCoverage {
+        source,
+        status: InventoryCoverageStatus::Complete,
+        observed: count,
+        emitted: count,
+        skipped: 0,
+        issue_count: 0,
+    })
+    .collect();
+    db.connection
+        .execute(
+            "INSERT INTO scans(id,observed_at,coverage,conflicts) VALUES(?1,1005,?2,0)",
+            params![scan.to_string(), encode(&coverage).expect("coverage")],
+        )
+        .expect("fixture scan");
+    for app in [&selected, &peer] {
+        let raw = encode(&app.identity).expect("identity");
+        db.connection
+            .execute(
+                "INSERT INTO applications(id,record) VALUES(?1,?2)",
+                params![app.id.to_string(), encode(app).expect("metadata")],
+            )
+            .expect("fixture app");
+        db.connection
+            .execute(
+                "INSERT INTO identities(identity,application_id) VALUES(?1,?2)",
+                params![&raw, app.id.to_string()],
+            )
+            .expect("fixture identity");
+        db.connection.execute("INSERT INTO sources(identity,source,application_id,last_scan,observed_at,msi_registration) VALUES(?1,5,?2,?3,1000,0)",params![&raw,app.id.to_string(),scan.to_string()]).expect("actual typed MSI source");
+    }
+    let mut review = DryRunRequest {
+        observation: InventoryObservationToken(scan),
+        application_id: selected.id,
+        expected_identity: selected.identity.clone(),
+        expected_scope: selected.scope.clone(),
+        expected_observed_at: selected.observed_at,
+        previous: None,
+    };
+    let stored = db
+        .create_dry_run_plan_at(&review, time(1100))
+        .expect("sealed review");
+    let version = PlanVersion {
+        id: stored.plan.id(),
+        revision: stored.plan.revision(),
+    };
+    review.previous = Some(version);
+    let root = WindowsText::new(r"C:\Program Files\SyntheticMSI".encode_utf16().collect())
+        .expect("fixture root");
+    let mut request = crate::EvidencePrepareRequest {
+        review,
+        version,
+        mode: EvidenceScanMode::Quick,
+        file_scope: EvidenceFileScope::InstallTreeOnly,
+        msi_scope: EvidenceMsiScope::SelectedProductComponents,
+        msi_selected: Some(peer.identity.clone()),
+        executable_hint: None,
+        shortcut_hints: vec![],
+        shortcut_hints_limited: false,
+        declared_install_location: Some(root.clone()),
+        competing_roots: vec![],
+    };
+    assert!(
+        db.prepare_evidence_scan_at(&request, time(1101)).is_err(),
+        "selected peer cannot substitute for consented primary"
+    );
+    request.msi_selected = Some(selected.identity.clone());
+    let anchor = db
+        .prepare_evidence_scan_at(&request, time(1101))
+        .expect("actual current MSI primary");
+    let binding = anchor.scope().msi_binding.as_ref().expect("MSI binding");
+    assert_eq!(binding.known_clients.len(), 1);
+    assert_eq!(binding.known_clients[0].application_id, peer.id);
+    assert!(!binding.known_clients_limited);
+    let at = time(1102);
+    let object = ObjectId::new();
+    let file = EvidenceGraphRow {
+        candidate: Candidate {
+            id: CandidateId::new(),
+            object: ObjectRef {
+                id: object,
+                location: ObjectLocation::File {
+                    path: WindowsText::new(
+                        r"C:\Program Files\SyntheticMSI\fixture.exe"
+                            .encode_utf16()
+                            .collect(),
+                    )
+                    .expect("file"),
+                    identity: Some(FileIdentity {
+                        volume_serial: 1,
+                        file_id: [5; 16],
+                    }),
+                    owner_sid: None,
+                },
+                snapshot: ObjectSnapshot {
+                    observed_at: at,
+                    logical_bytes: Some(128),
+                    allocated_bytes: Some(4096),
+                    content_sha256: None,
+                },
+            },
+            evidence: vec![
+                EvidenceFactReason::DeclaredInstallRoot.fact(at),
+                EvidenceFactReason::PhysicalFileId.fact(at),
+                EvidenceFactReason::UnverifiedProtection.fact(at),
+                EvidenceFactReason::UnverifiedOwnership.fact(at),
+            ],
+            confidence: Confidence::new(72).expect("score"),
+            ownership: Ownership::Unknown,
+            protection: Protection::Unknown,
+            category: DataCategory::Unknown,
+            size_bytes: Some(128),
+            restore: RestoreCapability::Unknown,
+        },
+        source: EvidenceSourceKind::InstallTree,
+        kind: EvidenceObjectKind::File,
+        link_count: Some(1),
+        owners: vec![EvidenceOwnerEdge {
+            application_id: selected.id,
+            relationship: EvidenceRelationship::Inferred,
+        }],
+        origins: vec![EvidenceOrigin::InstallTree],
+        registry_proof: None,
+        value_read: None,
+        file_origin: Some(EvidenceFileOrigin::StandardInstallRoot),
+        shortcut_proof: None,
+    };
+    let mut root_row = file.clone();
+    root_row.kind = EvidenceObjectKind::Directory;
+    root_row.candidate.id = CandidateId::new();
+    root_row.candidate.object.id = ObjectId::new();
+    root_row.candidate.object.location = ObjectLocation::File {
+        path: root,
+        identity: Some(FileIdentity {
+            volume_serial: 1,
+            file_id: [4; 16],
+        }),
+        owner_sid: None,
+    };
+    root_row.candidate.object.snapshot.logical_bytes = None;
+    root_row.candidate.object.snapshot.allocated_bytes = None;
+    root_row.candidate.size_bytes = None;
+    root_row.candidate.confidence = Confidence::new(59).expect("context score");
+    root_row
+        .candidate
+        .evidence
+        .push(EvidenceFactReason::DirectoryContext.fact(at));
+    let component = EvidenceMsiComponent {
+        component_code: uuid::Uuid::new_v4(),
+        observed_at: at,
+        clients: vec![EvidenceMsiClientEdge {
+            context: EvidenceMsiContext::Machine,
+            application_id: peer.id,
+        }],
+        client_coverage: vec![
+            EvidenceMsiClientCoverage {
+                context: EvidenceMsiContext::Machine,
+                status: EvidenceCoverageStatus::Complete,
+                observed: 2,
+                selected: 1,
+                known: 1,
+                unknown: 0,
+                issues: 0,
+            },
+            EvidenceMsiClientCoverage {
+                context: EvidenceMsiContext::CurrentUserManaged,
+                status: EvidenceCoverageStatus::Complete,
+                observed: 0,
+                selected: 0,
+                known: 0,
+                unknown: 0,
+                issues: 0,
+            },
+            EvidenceMsiClientCoverage {
+                context: EvidenceMsiContext::CurrentUserUnmanaged,
+                status: EvidenceCoverageStatus::Complete,
+                observed: 1,
+                selected: 0,
+                known: 0,
+                unknown: 1,
+                issues: 0,
+            },
+        ],
+        key_path_status: EvidenceMsiKeyPathStatus::MatchedObservedFile,
+        file_object: Some(object),
+        file_identity: Some(FileIdentity {
+            volume_serial: 1,
+            file_id: [5; 16],
+        }),
+    };
+    let report = EvidenceMsiReport {
+        coverage: EvidenceMsiCoverage {
+            context: Some(EvidenceMsiContext::Machine),
+            status: EvidenceCoverageStatus::Complete,
+            reason: EvidenceOriginReason::Completed,
+            indexed: 2,
+            matched: 1,
+            emitted: 1,
+            api_attempts: 20,
+            issues: 0,
+            known_clients_limited: false,
+        },
+        components: vec![component.clone()],
+    };
+    let mut result = EvidenceScanResult {
+        id: anchor.id(),
+        application_id: selected.id,
+        mode: EvidenceScanMode::Quick,
+        file_scope: EvidenceFileScope::InstallTreeOnly,
+        msi_scope: EvidenceMsiScope::SelectedProductComponents,
+        msi: Some(report),
+        started_at: time(1101),
+        finished_at: time(1103),
+        coverage: vec![
+            EvidenceCoverage {
+                source: EvidenceSourceKind::InstallTree,
+                status: EvidenceCoverageStatus::Complete,
+                observed: 2,
+                emitted: 2,
+                skipped: 0,
+                issues: 0,
+            },
+            EvidenceCoverage {
+                source: EvidenceSourceKind::Registration,
+                status: EvidenceCoverageStatus::Complete,
+                observed: 0,
+                emitted: 0,
+                skipped: 0,
+                issues: 0,
+            },
+        ],
+        origin_coverage: vec![
+            EvidenceOriginCoverage {
+                origin: EvidenceOrigin::InstallTree,
+                status: EvidenceCoverageStatus::Complete,
+                reason: EvidenceOriginReason::Completed,
+                observed: 2,
+                emitted: 2,
+                skipped: 0,
+                issues: 0,
+                raw_value_reads: 0,
+                raw_bytes_read: 0,
+            },
+            EvidenceOriginCoverage {
+                origin: EvidenceOrigin::ExactRegistration,
+                status: EvidenceCoverageStatus::Complete,
+                reason: EvidenceOriginReason::Completed,
+                observed: 0,
+                emitted: 0,
+                skipped: 0,
+                issues: 0,
+                raw_value_reads: 0,
+                raw_bytes_read: 0,
+            },
+        ],
+        file_origin_coverage: vec![EvidenceFileOriginCoverage {
+            origin: EvidenceFileOrigin::StandardInstallRoot,
+            status: EvidenceCoverageStatus::Complete,
+            reason: EvidenceOriginReason::Completed,
+            observed: 2,
+            emitted: 2,
+            skipped: 0,
+            issues: 0,
+            link_reads: 0,
+            link_bytes_read: 0,
+        }],
+        rows: vec![root_row, file],
+    };
+    let root_row = result.rows.remove(0);
+    result.coverage[0].observed = 1;
+    result.coverage[0].emitted = 1;
+    result.origin_coverage[0].observed = 1;
+    result.origin_coverage[0].emitted = 1;
+    result.file_origin_coverage[0].observed = 1;
+    result.file_origin_coverage[0].emitted = 1;
+    assert!(
+        db.commit_evidence_scan_at(&anchor, &result, time(1104))
+            .is_err(),
+        "no physical link without accepted selected root"
+    );
+    result.rows.insert(0, root_row);
+    result.coverage[0].observed = 2;
+    result.coverage[0].emitted = 2;
+    result.origin_coverage[0].observed = 2;
+    result.origin_coverage[0].emitted = 2;
+    result.file_origin_coverage[0].observed = 2;
+    result.file_origin_coverage[0].emitted = 2;
+    let valid = result.msi.clone().expect("MSI report");
+    result.msi.as_mut().expect("report").components[0].clients[0].application_id =
+        ApplicationId::new();
+    assert!(
+        db.commit_evidence_scan_at(&anchor, &result, time(1104))
+            .is_err(),
+        "unknown peer cannot become mapped app"
+    );
+    result.msi = Some(valid.clone());
+    result.msi.as_mut().expect("report").components[0].file_object = Some(ObjectId::new());
+    assert!(
+        db.commit_evidence_scan_at(&anchor, &result, time(1104))
+            .is_err(),
+        "no unrelated physical object"
+    );
+    result.msi = Some(valid.clone());
+    result.msi.as_mut().expect("report").components[0].file_identity = Some(FileIdentity {
+        volume_serial: 1,
+        file_id: [6; 16],
+    });
+    assert!(
+        db.commit_evidence_scan_at(&anchor, &result, time(1104))
+            .is_err(),
+        "different physical identity"
+    );
+    result.msi = Some(valid.clone());
+    result.msi.as_mut().expect("report").components[0].client_coverage[0].selected = 0;
+    assert!(
+        db.commit_evidence_scan_at(&anchor, &result, time(1104))
+            .is_err(),
+        "actual selected MSI membership required"
+    );
+    result.msi = Some(valid.clone());
+    result.msi.as_mut().expect("report").coverage.api_attempts = 2;
+    assert!(
+        db.commit_evidence_scan_at(&anchor, &result, time(1104))
+            .is_err(),
+        "insufficient actual index and two-pass client attempts"
+    );
+    result.msi = Some(valid);
+    let id = db
+        .commit_evidence_scan_at(&anchor, &result, time(1104))
+        .expect("immutable MSI graph");
+    drop(db);
+    let db = store(&dir).expect("reopen");
+    let page = db
+        .evidence_scan_page(id, 0, 2)
+        .expect("read exact component graph");
+    assert_eq!(
+        page.header.msi_scope,
+        Some(EvidenceMsiScope::SelectedProductComponents)
+    );
+    let report = page.header.msi.expect("report");
+    assert!(report.components[0] == component);
+    assert_eq!(page.rows[1].candidate.ownership, Ownership::Unknown);
+    assert!(db.snapshot().expect("metadata only").history.is_empty());
 }

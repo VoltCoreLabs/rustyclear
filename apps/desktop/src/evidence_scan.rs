@@ -5,8 +5,9 @@ use crate::review::ReviewTarget;
 use gpui::{ScrollHandle, UniformListScrollHandle};
 use rustyclear_domain::{
     ApplicationId, CandidateId, EvidenceCoverage, EvidenceFileOriginCoverage, EvidenceFileScope,
-    EvidenceObjectKind, EvidenceOriginCoverage, EvidenceProgress, EvidenceScanId, EvidenceScanMode,
-    EvidenceScanResult, EvidenceShortcutHint, FileIdentity, MAX_EVIDENCE_OBJECTS, ObjectLocation,
+    EvidenceMsiComponent, EvidenceMsiCoverage, EvidenceMsiScope, EvidenceObjectKind,
+    EvidenceOriginCoverage, EvidenceProgress, EvidenceScanId, EvidenceScanMode, EvidenceScanResult,
+    EvidenceShortcutHint, FileIdentity, IdentityKey, MAX_EVIDENCE_OBJECTS, ObjectLocation,
     WindowsText,
 };
 use rustyclear_storage::{EvidencePrepareRequest, EvidenceScanAnchor, PlanVersion};
@@ -33,6 +34,9 @@ pub(crate) struct EvidenceBinding {
 pub(crate) struct EvidenceScopeHint {
     pub mode: EvidenceScanMode,
     pub file_scope: EvidenceFileScope,
+    pub msi_scope: EvidenceMsiScope,
+    pub msi_eligible: Option<IdentityKey>,
+    pub msi_selected: Option<IdentityKey>,
     pub shortcut_hints: Vec<EvidenceShortcutHint>,
     pub shortcut_hints_limited: bool,
     pub executable_hint: Option<(WindowsText, FileIdentity)>,
@@ -47,8 +51,8 @@ pub(crate) struct EvidenceScopeHint {
 
 /// A delayed UI callback cannot confirm a different displayed mode.
 pub(crate) fn mode_stamp_matches(
-    current: (u64, EvidenceScanMode, EvidenceFileScope),
-    rendered: (u64, EvidenceScanMode, EvidenceFileScope),
+    current: (u64, EvidenceScanMode, EvidenceFileScope, EvidenceMsiScope),
+    rendered: (u64, EvidenceScanMode, EvidenceFileScope, EvidenceMsiScope),
 ) -> bool {
     current == rendered
 }
@@ -297,6 +301,7 @@ pub(crate) struct EvidenceSession {
     pub coverage: Vec<EvidenceCoverage>,
     pub origin_coverage: Vec<EvidenceOriginCoverage>,
     pub file_origin_coverage: Vec<EvidenceFileOriginCoverage>,
+    pub msi_progress: Option<EvidenceMsiCoverage>,
     pub result: Option<EvidenceScanResult>,
     pub totals: EvidenceFileTotals,
     pub message: Option<String>,
@@ -305,6 +310,12 @@ pub(crate) struct EvidenceSession {
     pub focused: Option<CandidateId>,
     pub inspected: Option<CandidateId>,
     pub show_coverage: bool,
+    pub show_msi: bool,
+    pub show_msi_coverage: bool,
+    pub msi_focused: Option<usize>,
+    pub msi_inspected: Option<usize>,
+    pub msi_scroll: UniformListScrollHandle,
+    pub msi_horizontal: ScrollHandle,
     pub scroll: UniformListScrollHandle,
     pub horizontal: ScrollHandle,
 }
@@ -317,6 +328,7 @@ impl EvidenceSession {
             coverage: Vec::new(),
             origin_coverage: Vec::new(),
             file_origin_coverage: Vec::new(),
+            msi_progress: None,
             result: None,
             totals: EvidenceFileTotals::default(),
             message: None,
@@ -325,6 +337,12 @@ impl EvidenceSession {
             focused: None,
             inspected: None,
             show_coverage: false,
+            show_msi: false,
+            show_msi_coverage: false,
+            msi_focused: None,
+            msi_inspected: None,
+            msi_scroll: UniformListScrollHandle::default(),
+            msi_horizontal: ScrollHandle::new(),
             scroll: UniformListScrollHandle::default(),
             horizontal: ScrollHandle::new(),
         }
@@ -333,12 +351,19 @@ impl EvidenceSession {
         self.coverage.clear();
         self.origin_coverage.clear();
         self.file_origin_coverage.clear();
+        self.msi_progress = None;
         self.result = None;
         self.totals = EvidenceFileTotals::default();
         self.visible.clear();
         self.focused = None;
         self.inspected = None;
         self.show_coverage = false;
+        self.show_msi = false;
+        self.show_msi_coverage = false;
+        self.msi_focused = None;
+        self.msi_inspected = None;
+        self.msi_scroll = UniformListScrollHandle::default();
+        self.msi_horizontal = ScrollHandle::new();
         self.scroll = UniformListScrollHandle::default();
         self.horizontal = ScrollHandle::new();
     }
@@ -400,6 +425,12 @@ impl EvidenceSession {
         self.filter = filter;
         self.apply_filter();
     }
+    pub fn msi_component(&self, index: usize) -> Option<&EvidenceMsiComponent> {
+        self.result.as_ref()?.msi.as_ref()?.components.get(index)
+    }
+    pub fn inspected_msi(&self) -> Option<&EvidenceMsiComponent> {
+        self.msi_component(self.msi_inspected?)
+    }
     fn set_progress(&mut self, event: EvidenceProgress) {
         match event {
             EvidenceProgress::Group(event) => {
@@ -411,6 +442,11 @@ impl EvidenceSession {
                     *previous = event;
                 } else {
                     self.coverage.push(event);
+                }
+            }
+            EvidenceProgress::Msi(event) => {
+                if self.scope.msi_scope == EvidenceMsiScope::SelectedProductComponents {
+                    self.msi_progress = Some(event);
                 }
             }
             EvidenceProgress::FileOrigin(event) => {
@@ -562,8 +598,14 @@ impl EvidenceState {
                     self.generation,
                     session.scope.mode,
                     session.scope.file_scope,
+                    session.scope.msi_scope,
                 ),
-                (generation, request.mode, request.file_scope),
+                (
+                    generation,
+                    request.mode,
+                    request.file_scope,
+                    request.msi_scope,
+                ),
             )
         {
             return None;
@@ -614,6 +656,13 @@ impl EvidenceState {
                     && anchor.scope().application.scope == session.binding.target.scope
                     && anchor.scope().mode == session.scope.mode
                     && anchor.scope().file_scope == session.scope.file_scope
+                    && anchor.scope().msi_scope == session.scope.msi_scope
+                    && anchor
+                        .scope()
+                        .msi_binding
+                        .as_ref()
+                        .map(|binding| &binding.selected)
+                        == session.scope.msi_selected.as_ref()
                     && shortcuts_within_consent(
                         &session.scope.shortcut_hints,
                         session.scope.shortcut_hints_limited,
@@ -718,6 +767,7 @@ impl EvidenceState {
                 if result.id == completion.anchor.id()
                     && result.mode == session.scope.mode
                     && result.file_scope == session.scope.file_scope
+                    && result.msi_scope == session.scope.msi_scope
                     && result.application_id == session.binding.target.application_id
                     && result.rows.len() <= MAX_EVIDENCE_OBJECTS
                     && !result.coverage.iter().any(|row| {
@@ -752,6 +802,7 @@ impl EvidenceState {
         session.coverage = result.coverage.clone();
         session.origin_coverage = result.origin_coverage.clone();
         session.file_origin_coverage = result.file_origin_coverage.clone();
+        session.msi_progress = result.msi.as_ref().map(|report| report.coverage);
         session.phase = EvidencePhase::Saving;
         Some(EvidenceCommitJob {
             generation: completion.generation,
@@ -777,11 +828,13 @@ impl EvidenceState {
                 if id == result.id
                     && result.mode == session.scope.mode
                     && result.file_scope == session.scope.file_scope
+                    && result.msi_scope == session.scope.msi_scope
                     && result.application_id == session.binding.target.application_id =>
             {
                 session.coverage = result.coverage.clone();
                 session.origin_coverage = result.origin_coverage.clone();
                 session.file_origin_coverage = result.file_origin_coverage.clone();
+                session.msi_progress = result.msi.as_ref().map(|report| report.coverage);
                 session.phase = EvidencePhase::Ready;
                 session.totals = EvidenceFileTotals::from_result(&result);
                 session.result = Some(result);
@@ -802,6 +855,113 @@ impl EvidenceState {
         }
         true
     }
+    pub fn toggle_msi(&mut self, generation: u64) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        let Some(session) = self.active.as_mut() else {
+            return false;
+        };
+        if session.phase != EvidencePhase::Ready
+            || session
+                .result
+                .as_ref()
+                .and_then(|result| result.msi.as_ref())
+                .is_none()
+        {
+            return false;
+        }
+        session.show_msi = !session.show_msi;
+        session.show_msi_coverage = false;
+        session.show_coverage = false;
+        session.msi_inspected = None;
+        true
+    }
+    pub fn toggle_msi_coverage(&mut self, generation: u64) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        let Some(session) = self.active.as_mut() else {
+            return false;
+        };
+        if !session.show_msi
+            || session.phase != EvidencePhase::Ready
+            || session
+                .result
+                .as_ref()
+                .and_then(|result| result.msi.as_ref())
+                .is_none()
+        {
+            return false;
+        }
+        session.show_msi_coverage = !session.show_msi_coverage;
+        session.msi_inspected = None;
+        true
+    }
+    pub fn close_msi_inspector(&mut self, generation: u64) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        let Some(session) = self.active.as_mut() else {
+            return false;
+        };
+        session.show_msi && !session.show_msi_coverage && session.msi_inspected.take().is_some()
+    }
+    pub fn inspect_msi(&mut self, generation: u64, index: usize, component_code: &str) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        let Some(session) = self.active.as_mut() else {
+            return false;
+        };
+        if !session.show_msi
+            || session.show_msi_coverage
+            || session.phase != EvidencePhase::Ready
+            || session
+                .msi_component(index)
+                .is_none_or(|component| component.component_code.to_string() != component_code)
+        {
+            return false;
+        }
+        session.msi_focused = Some(index);
+        session.msi_inspected = Some(index);
+        true
+    }
+    pub fn step_msi(&mut self, down: bool) -> Option<usize> {
+        let session = self.active.as_mut()?;
+        if !session.show_msi || session.show_msi_coverage || session.phase != EvidencePhase::Ready {
+            return None;
+        }
+        let count = session.result.as_ref()?.msi.as_ref()?.components.len();
+        if count == 0 {
+            return None;
+        }
+        let index = match session.msi_focused {
+            Some(index) if down => (index + 1).min(count - 1),
+            Some(index) => index.saturating_sub(1),
+            None if down => 0,
+            None => count - 1,
+        };
+        session.msi_focused = Some(index);
+        Some(index)
+    }
+    pub fn inspect_focused_msi(&mut self) -> bool {
+        let Some(session) = self.active.as_mut() else {
+            return false;
+        };
+        let Some(index) = session.msi_focused else {
+            return false;
+        };
+        if !session.show_msi
+            || session.show_msi_coverage
+            || session.phase != EvidencePhase::Ready
+            || session.msi_component(index).is_none()
+        {
+            return false;
+        }
+        session.msi_inspected = Some(index);
+        true
+    }
     pub fn filter(&mut self, generation: u64, filter: EvidenceFilter) -> bool {
         if self.generation != generation {
             return false;
@@ -809,7 +969,7 @@ impl EvidenceState {
         let Some(session) = &mut self.active else {
             return false;
         };
-        if session.phase != EvidencePhase::Ready || session.show_coverage {
+        if session.phase != EvidencePhase::Ready || session.show_coverage || session.show_msi {
             return false;
         }
         session.set_filter(filter);
@@ -824,6 +984,7 @@ impl EvidenceState {
         };
         if session.phase != EvidencePhase::Ready
             || session.show_coverage
+            || session.show_msi
             || session.row(index).is_none_or(|row| row.candidate.id != id)
         {
             return false;
@@ -836,6 +997,7 @@ impl EvidenceState {
         let session = self.active.as_mut()?;
         if session.phase != EvidencePhase::Ready
             || session.show_coverage
+            || session.show_msi
             || session.visible.is_empty()
         {
             return None;
@@ -858,6 +1020,7 @@ impl EvidenceState {
         };
         if session.phase != EvidencePhase::Ready
             || session.show_coverage
+            || session.show_msi
             || session.visible_position(id).is_none()
         {
             return false;
@@ -866,9 +1029,9 @@ impl EvidenceState {
         true
     }
     pub fn close_inspector(&mut self) -> bool {
-        self.active
-            .as_mut()
-            .is_some_and(|session| session.inspected.take().is_some())
+        self.active.as_mut().is_some_and(|session| {
+            !session.show_msi && !session.show_coverage && session.inspected.take().is_some()
+        })
     }
 }
 impl Drop for EvidenceState {
@@ -894,26 +1057,25 @@ mod tests {
     #[test]
     fn changed_mode_or_generation_does_not_confirm_a_new_scope() {
         use EvidenceFileScope::{ExpandedVerifiedFiles, InstallTreeOnly};
+        use EvidenceMsiScope::{NotRequested, SelectedProductComponents};
         use EvidenceScanMode::{ExpandedRegistry, Quick};
-        assert!(mode_stamp_matches(
-            (4, Quick, InstallTreeOnly),
-            (4, Quick, InstallTreeOnly)
+        let stamp = (4, Quick, InstallTreeOnly, NotRequested);
+        assert!(mode_stamp_matches(stamp, stamp));
+        assert!(!mode_stamp_matches(
+            stamp,
+            (5, Quick, InstallTreeOnly, NotRequested)
         ));
         assert!(!mode_stamp_matches(
-            (5, ExpandedRegistry, InstallTreeOnly),
-            (4, Quick, InstallTreeOnly)
+            stamp,
+            (4, ExpandedRegistry, InstallTreeOnly, NotRequested)
         ));
         assert!(!mode_stamp_matches(
-            (5, ExpandedRegistry, InstallTreeOnly),
-            (5, Quick, InstallTreeOnly)
+            stamp,
+            (4, Quick, ExpandedVerifiedFiles, NotRequested)
         ));
         assert!(!mode_stamp_matches(
-            (5, ExpandedRegistry, InstallTreeOnly),
-            (4, ExpandedRegistry, InstallTreeOnly)
-        ));
-        assert!(!mode_stamp_matches(
-            (5, Quick, ExpandedVerifiedFiles),
-            (5, Quick, InstallTreeOnly)
+            stamp,
+            (4, Quick, InstallTreeOnly, SelectedProductComponents)
         ));
     }
 

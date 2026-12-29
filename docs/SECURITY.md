@@ -117,6 +117,11 @@ F01 — проверка нативного окна, возможностей G
 5. Не очищать общесистемные журналы, Prefetch, Amcache и Shimcache ради сокрытия
    истории. Не заявлять, что все следы удалены, если проверка неполна.
 
+### F05 D1: independent explicit MSI registered-client observation
+
+- No MSI index by default. Only actual exact current primary MSI consent and sealed current scope; historical aliases/ARP GUID/name not authority. Disclosed ID-only selected-context index with transient same-context client-ID membership checks for each index entry; unrelated GUID/client links discarded, no other contexts/paths/properties for unrelated. After actual selected membership only scoped related clients machine and exact current owner managed/unmanaged; no foreign or Everyone, unknown peers aggregate, no other product properties/paths/commands. Bound attempts/time/rows, actual before/final proof; exact missing/changed/cancel/expiry fail closed. No LocalPackage database opening, source repair/install or UAC.
+- Component registration edges are associations, never proof same physical file, exclusive ownership, backup or permission. Optional LOCAL key-path only already observed ordinary File row under accepted selected root Directory with retained physical identity recheck; no new candidate, registry/nonnative/source/outside/unmatched paths never followed. Local v11 exact selected known identity/component GUID/known AppId context and typed counts, exact existing object ID + actual physical FileID only; no raw unknown peer identifiers or new raw locator, no user file contents. Separate legacy marker, current consent/sealed time/cancel rechecked before persistence; read-only history is not authority. Native/VM/GUI qualification pending.
+
 ## Обязательные негативные проверки (план)
 
 - Чужие SID/сеанс, повтор запроса, неизвестная операция, истёкший или изменённый

@@ -9,6 +9,10 @@ use rustyclear_domain::{
     ObjectId, ObjectLocation, ObjectRef, Ownership, Protection, RegistryHive, RegistryLinkProof,
     RegistryView, RestoreCapability, TimestampMs,
 };
+use rustyclear_domain::{
+    EvidenceMsiComponent, EvidenceMsiKeyPathStatus, EvidenceMsiNativeSummary, EvidenceMsiReport,
+    EvidenceMsiScope,
+};
 use rustyclear_storage::{
     EvidenceScanAnchor, evidence_app_paths_key, evidence_path_contains, evidence_same_declared_path,
 };
@@ -152,6 +156,30 @@ pub fn scan_selected(
                             return Err(EvidenceScanError::Cancelled);
                         }
                     }
+                    EvidenceNativeEvent::MsiProgress(coverage) => {
+                        coverage
+                            .validate()
+                            .map_err(|_| EvidenceScanError::InvalidNativeEvidence)?;
+                        if anchor.scope().msi_scope != EvidenceMsiScope::SelectedProductComponents
+                            || coverage.context
+                                != anchor
+                                    .scope()
+                                    .msi_binding
+                                    .as_ref()
+                                    .and_then(|binding| binding.context().ok())
+                            || coverage.known_clients_limited
+                                != anchor
+                                    .scope()
+                                    .msi_binding
+                                    .as_ref()
+                                    .is_some_and(|binding| binding.known_clients_limited)
+                        {
+                            return Err(EvidenceScanError::InvalidNativeEvidence);
+                        }
+                        if emit(EvidenceProgress::Msi(coverage)).is_break() {
+                            return Err(EvidenceScanError::Cancelled);
+                        }
+                    }
                     EvidenceNativeEvent::Batch(batch) => {
                         if batch.is_empty()
                             || batch.len() > 64
@@ -193,7 +221,10 @@ pub fn scan_selected(
         return Err(EvidenceScanError::Invalidated);
     }
     let finished_at = time.check(cancel)?;
+    let msi = project_msi(anchor.scope(), summary.msi, &rows)?;
     let result = EvidenceScanResult {
+        msi_scope: anchor.scope().msi_scope,
+        msi,
         id: anchor.id(),
         application_id: anchor.scope().application.id,
         mode: anchor.scope().mode,
@@ -216,11 +247,7 @@ pub fn scan_selected(
         &result.file_origin_coverage,
     )
     .map_err(|_| EvidenceScanError::InvalidNativeEvidence)?;
-    if result
-        .rows
-        .iter()
-        .any(|row| row.file_origin == Some(EvidenceFileOrigin::DirectShortcut))
-    {
+    if result.requires_emitted_root() {
         let root = anchor
             .scope()
             .application
@@ -243,6 +270,71 @@ pub fn scan_selected(
     }
     Ok(result)
 }
+/// Translate a native qualified exact path/FileID observation into an existing
+/// object id only. An MSI registration never creates a new physical candidate,
+/// changes its Ownership or proves that another client shares this file.
+fn project_msi(
+    scope: &EvidenceScanScope,
+    native: Option<EvidenceMsiNativeSummary>,
+    rows: &[EvidenceGraphRow],
+) -> Result<Option<EvidenceMsiReport>, EvidenceScanError> {
+    let Some(native) = native else {
+        return if scope.msi_scope == EvidenceMsiScope::NotRequested {
+            Ok(None)
+        } else {
+            Err(EvidenceScanError::InvalidNativeEvidence)
+        };
+    };
+    if native.coverage.status == rustyclear_domain::EvidenceCoverageStatus::Cancelled {
+        return Err(EvidenceScanError::Cancelled);
+    }
+    if native.coverage.reason == rustyclear_domain::EvidenceOriginReason::Invalidated {
+        return Err(EvidenceScanError::Invalidated);
+    }
+    if native.components.len() > rustyclear_domain::MAX_EVIDENCE_MSI_COMPONENTS {
+        return Err(EvidenceScanError::Limit);
+    }
+    let mut components = Vec::new();
+    for native_component in native.components {
+        let (file_object, file_identity) = if let Some(link) = native_component.file {
+            if native_component.key_path_status != EvidenceMsiKeyPathStatus::MatchedObservedFile {
+                return Err(EvidenceScanError::InvalidNativeEvidence);
+            }
+            let mut matching = rows.iter().filter(|row| row.source == EvidenceSourceKind::InstallTree
+                && row.kind == EvidenceObjectKind::File
+                && row.file_origin.is_some_and(|origin| origin != EvidenceFileOrigin::DirectShortcut)
+                && row.link_count == Some(1)
+                && matches!(&row.candidate.object.location,ObjectLocation::File{path,identity:Some(id),..} if *id==link.identity && evidence_same_declared_path(path,&link.path)));
+            let row = matching
+                .next()
+                .ok_or(EvidenceScanError::InvalidNativeEvidence)?;
+            if matching.next().is_some() {
+                return Err(EvidenceScanError::InvalidNativeEvidence);
+            }
+            (Some(row.candidate.object.id), Some(link.identity))
+        } else {
+            (None, None)
+        };
+        components.push(EvidenceMsiComponent {
+            component_code: native_component.component_code,
+            observed_at: native_component.observed_at,
+            clients: native_component.clients,
+            client_coverage: native_component.client_coverage,
+            key_path_status: native_component.key_path_status,
+            file_object,
+            file_identity,
+        });
+    }
+    let report = EvidenceMsiReport {
+        coverage: native.coverage,
+        components,
+    };
+    report
+        .validate_binding(scope)
+        .map_err(|_| EvidenceScanError::InvalidNativeEvidence)?;
+    Ok(Some(report))
+}
+
 fn graph_row(
     scope: &EvidenceScanScope,
     competing_roots: &[EvidenceDeclaredRoot],
@@ -519,6 +611,8 @@ mod tests {
         let root = text(r"C:\Program Files\Fixture");
         let competing = text(r"C:\Program Files\Fixture\Other");
         let scope = EvidenceScanScope {
+            msi_scope: EvidenceMsiScope::NotRequested,
+            msi_binding: None,
             mode: EvidenceScanMode::Quick,
             file_scope: EvidenceFileScope::InstallTreeOnly,
             application: Application {

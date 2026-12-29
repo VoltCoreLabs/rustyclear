@@ -6,11 +6,14 @@ use gpui::{
 };
 use rustyclear_domain::{
     ApplicationId, CandidateId, EvidenceDeclaredRoot, EvidenceExecutableHint, EvidenceFileScope,
-    EvidenceScanMode, MAX_EVIDENCE_COMPETING_ROOTS, MAX_EVIDENCE_PATH_UNITS, OperationId,
-    validate_shortcut_hints,
+    EvidenceMsiScope, EvidenceScanMode, IdentityKey, MAX_EVIDENCE_COMPETING_ROOTS,
+    MAX_EVIDENCE_PATH_UNITS, MsiContext, OperationId, validate_shortcut_hints,
 };
-use rustyclear_engine::review::ReviewComparison;
-use rustyclear_storage::{DryRunRequest, EvidencePrepareRequest, PlanVersion};
+use rustyclear_engine::{
+    inventory::{DiscoverySource, SourceStatus},
+    review::ReviewComparison,
+};
+use rustyclear_storage::{DryRunRequest, EvidencePrepareRequest, InventorySource, PlanVersion};
 use rustyclear_ui::{
     components::{
         HistoryErrorLocation,
@@ -117,14 +120,18 @@ pub(super) enum Command {
     CheckProtectedHelper(u64),
     CancelProtectedHelper(u64),
     OpenEvidence(u64),
-    StartEvidence(u64, EvidenceScanMode, EvidenceFileScope),
+    StartEvidence(u64, EvidenceScanMode, EvidenceFileScope, EvidenceMsiScope),
     SelectEvidenceMode(u64, EvidenceScanMode),
     SelectEvidenceFileScope(u64, EvidenceFileScope),
+    SelectEvidenceMsiScope(u64, EvidenceMsiScope),
     CancelEvidence(u64),
     ResetEvidence(u64),
     BackEvidence(u64),
     CloseEvidenceInspector(u64),
     ToggleEvidenceCoverage(u64),
+    ToggleEvidenceMsi(u64),
+    ToggleEvidenceMsiCoverage(u64),
+    CloseEvidenceMsiInspector(u64),
     FilterEvidence(u64, EvidenceFilter),
 }
 
@@ -169,6 +176,11 @@ pub(super) struct Desktop {
     pub evidence_start_focus: FocusHandle,
     pub evidence_mode_focus: [FocusHandle; 2],
     pub evidence_file_scope_focus: [FocusHandle; 2],
+    pub evidence_msi_scope_focus: [FocusHandle; 2],
+    pub evidence_msi_focus: FocusHandle,
+    pub evidence_msi_coverage_focus: FocusHandle,
+    pub evidence_msi_list_focus: FocusHandle,
+    pub evidence_msi_detail_focus: FocusHandle,
     pub evidence_cancel_focus: FocusHandle,
     pub evidence_reset_focus: FocusHandle,
     pub evidence_filter_focus: [FocusHandle; 3],
@@ -341,13 +353,20 @@ impl Desktop {
             evidence: EvidenceState::default(),
             evidence_open_focus: cx.focus_handle().tab_index(7).tab_stop(true),
             evidence_back_focus: cx.focus_handle().tab_index(5).tab_stop(true),
-            evidence_start_focus: cx.focus_handle().tab_index(10).tab_stop(true),
+            evidence_start_focus: cx.focus_handle().tab_index(12).tab_stop(true),
             evidence_mode_focus: std::array::from_fn(|i| {
                 cx.focus_handle().tab_index(6 + i as isize).tab_stop(true)
             }),
             evidence_file_scope_focus: std::array::from_fn(|i| {
                 cx.focus_handle().tab_index(8 + i as isize).tab_stop(true)
             }),
+            evidence_msi_scope_focus: std::array::from_fn(|i| {
+                cx.focus_handle().tab_index(10 + i as isize).tab_stop(true)
+            }),
+            evidence_msi_focus: cx.focus_handle().tab_index(7).tab_stop(true),
+            evidence_msi_coverage_focus: cx.focus_handle().tab_index(8).tab_stop(true),
+            evidence_msi_list_focus: cx.focus_handle().tab_index(10).tab_stop(true),
+            evidence_msi_detail_focus: cx.focus_handle().tab_index(11).tab_stop(true),
             evidence_cancel_focus: cx.focus_handle().tab_index(6).tab_stop(true),
             evidence_reset_focus: cx.focus_handle().tab_index(6).tab_stop(true),
             evidence_filter_focus: std::array::from_fn(|i| {
@@ -522,14 +541,18 @@ impl Desktop {
                     | Command::ToggleSidebarGroup(_)
                     | Command::RetryShellSave
                     | Command::Refresh
-                    | Command::StartEvidence(_, _, _)
+                    | Command::StartEvidence(_, _, _, _)
                     | Command::SelectEvidenceMode(_, _)
                     | Command::SelectEvidenceFileScope(_, _)
+                    | Command::SelectEvidenceMsiScope(_, _)
                     | Command::CancelEvidence(_)
                     | Command::ResetEvidence(_)
                     | Command::BackEvidence(_)
                     | Command::CloseEvidenceInspector(_)
                     | Command::ToggleEvidenceCoverage(_)
+                    | Command::ToggleEvidenceMsi(_)
+                    | Command::ToggleEvidenceMsiCoverage(_)
+                    | Command::CloseEvidenceMsiInspector(_)
                     | Command::FilterEvidence(_, _)
             )
         {
@@ -702,14 +725,17 @@ impl Desktop {
                 }
             }
             Command::OpenEvidence(sequence) => self.open_evidence(sequence, window, cx),
-            Command::StartEvidence(generation, mode, file_scope) => {
-                self.start_evidence(generation, mode, file_scope, window, cx)
+            Command::StartEvidence(generation, mode, file_scope, msi_scope) => {
+                self.start_evidence(generation, mode, file_scope, msi_scope, window, cx)
             }
             Command::SelectEvidenceMode(generation, mode) => {
                 self.select_evidence_mode(generation, mode, window, cx)
             }
             Command::SelectEvidenceFileScope(generation, file_scope) => {
                 self.select_evidence_file_scope(generation, file_scope, window, cx)
+            }
+            Command::SelectEvidenceMsiScope(generation, msi_scope) => {
+                self.select_evidence_msi_scope(generation, msi_scope, window, cx)
             }
             Command::CancelEvidence(generation) => {
                 if self.evidence.cancel(generation) {
@@ -736,9 +762,25 @@ impl Desktop {
                 if self.evidence.generation() == generation
                     && let Some(session) = self.evidence.active.as_mut()
                     && session.phase == EvidencePhase::Ready
+                    && !session.show_msi
                 {
                     session.show_coverage = !session.show_coverage;
                     window.focus(&self.evidence_coverage_focus);
+                }
+            }
+            Command::ToggleEvidenceMsi(generation) => {
+                if self.evidence.toggle_msi(generation) {
+                    window.focus(&self.evidence_msi_focus);
+                }
+            }
+            Command::ToggleEvidenceMsiCoverage(generation) => {
+                if self.evidence.toggle_msi_coverage(generation) {
+                    window.focus(&self.evidence_msi_coverage_focus);
+                }
+            }
+            Command::CloseEvidenceMsiInspector(generation) => {
+                if self.evidence.close_msi_inspector(generation) {
+                    window.focus(&self.evidence_msi_list_focus);
                 }
             }
             Command::FilterEvidence(generation, filter) => {
@@ -1213,13 +1255,68 @@ impl Desktop {
         })
     }
 
+    /// Only actual complete native MSI source observations for the same
+    /// selected current application, never ARP flags or a GUID-shaped key.
+    fn evidence_msi_identity(&self, binding: &EvidenceBinding) -> Option<IdentityKey> {
+        let row = self.inventory.current_row(binding.target.application_id)?;
+        // This is the actual current observed primary identity, not a
+        // historical canonical ID or ARP alias that resembles a product code.
+        if !matches!(&binding.target.identity, IdentityKey::Msi { .. })
+            || row.application.identity != binding.target.identity
+            || row.application.installation_source
+                != rustyclear_domain::InstallationSource::WindowsInstaller
+        {
+            return None;
+        }
+        let mut selected = None;
+        for registration in &row.details.registrations {
+            let IdentityKey::Msi { context, .. } = &registration.identity else {
+                continue;
+            };
+            let (source, native) = match context {
+                MsiContext::Machine => (InventorySource::MsiMachine, DiscoverySource::MsiMachine),
+                MsiContext::UserManaged(_) => (
+                    InventorySource::MsiUserManaged,
+                    DiscoverySource::MsiUserManaged,
+                ),
+                MsiContext::UserUnmanaged(_) => (
+                    InventorySource::MsiUserUnmanaged,
+                    DiscoverySource::MsiUserUnmanaged,
+                ),
+            };
+            if registration.source != source
+                || !row.sources.contains(&source)
+                || !registration.identity.matches_scope(&binding.target.scope)
+                || registration.identity.validate().is_err()
+                || !self.inventory.coverage.iter().any(|coverage| {
+                    coverage.source == native && coverage.status == SourceStatus::Complete
+                })
+            {
+                return None;
+            }
+            if selected
+                .as_ref()
+                .is_some_and(|identity| identity != &registration.identity)
+            {
+                return None;
+            }
+            selected = Some(registration.identity.clone());
+        }
+        selected.filter(|identity| identity == &binding.target.identity)
+    }
     fn evidence_inputs(
         &self,
         binding: &EvidenceBinding,
         mode: EvidenceScanMode,
         file_scope: EvidenceFileScope,
+        msi_scope: EvidenceMsiScope,
     ) -> Option<(EvidencePrepareRequest, EvidenceScopeHint)> {
         let row = self.inventory.current_row(binding.target.application_id)?;
+        let msi_eligible = self.evidence_msi_identity(binding);
+        let msi_selected = match msi_scope {
+            EvidenceMsiScope::NotRequested => None,
+            EvidenceMsiScope::SelectedProductComponents => Some(msi_eligible.clone()?),
+        };
         let mut competing = Vec::new();
         let mut path_units = 0usize;
         let mut overflow = false;
@@ -1313,6 +1410,9 @@ impl Desktop {
         let scope = EvidenceScopeHint {
             mode,
             file_scope,
+            msi_scope,
+            msi_eligible,
+            msi_selected: msi_selected.clone(),
             shortcut_hints: shortcut_hints.clone(),
             shortcut_hints_limited,
             executable_hint: executable_hint
@@ -1342,6 +1442,8 @@ impl Desktop {
                 version: binding.version,
                 mode,
                 file_scope,
+                msi_scope,
+                msi_selected,
                 shortcut_hints,
                 shortcut_hints_limited,
                 executable_hint,
@@ -1366,6 +1468,7 @@ impl Desktop {
             &binding,
             EvidenceScanMode::Quick,
             EvidenceFileScope::InstallTreeOnly,
+            EvidenceMsiScope::NotRequested,
         ) else {
             return;
         };
@@ -1401,18 +1504,18 @@ impl Desktop {
         let Some(binding) = self.evidence_binding() else {
             return;
         };
-        let Some(file_scope) = self
+        let Some((file_scope, msi_scope)) = self
             .evidence
             .active
             .as_ref()
             .filter(|session| {
                 self.evidence.generation() == generation && session.phase == EvidencePhase::Consent
             })
-            .map(|session| session.scope.file_scope)
+            .map(|session| (session.scope.file_scope, session.scope.msi_scope))
         else {
             return;
         };
-        let Some((_, scope)) = self.evidence_inputs(&binding, mode, file_scope) else {
+        let Some((_, scope)) = self.evidence_inputs(&binding, mode, file_scope, msi_scope) else {
             return;
         };
         if self.evidence.select_mode(generation, scope) {
@@ -1433,24 +1536,57 @@ impl Desktop {
         let Some(binding) = self.evidence_binding() else {
             return;
         };
-        let Some(mode) = self
+        let Some((mode, msi_scope)) = self
             .evidence
             .active
             .as_ref()
             .filter(|session| {
                 self.evidence.generation() == generation && session.phase == EvidencePhase::Consent
             })
-            .map(|session| session.scope.mode)
+            .map(|session| (session.scope.mode, session.scope.msi_scope))
         else {
             return;
         };
-        let Some((_, scope)) = self.evidence_inputs(&binding, mode, file_scope) else {
+        let Some((_, scope)) = self.evidence_inputs(&binding, mode, file_scope, msi_scope) else {
             return;
         };
         if self.evidence.select_mode(generation, scope) {
             window.focus(
                 &self.evidence_file_scope_focus
                     [usize::from(file_scope == EvidenceFileScope::ExpandedVerifiedFiles)],
+            );
+            cx.notify();
+        }
+    }
+    fn select_evidence_msi_scope(
+        &mut self,
+        generation: u64,
+        msi_scope: EvidenceMsiScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.validate_evidence_target();
+        let Some(binding) = self.evidence_binding() else {
+            return;
+        };
+        let Some((mode, file_scope)) = self
+            .evidence
+            .active
+            .as_ref()
+            .filter(|session| {
+                self.evidence.generation() == generation && session.phase == EvidencePhase::Consent
+            })
+            .map(|session| (session.scope.mode, session.scope.file_scope))
+        else {
+            return;
+        };
+        let Some((_, scope)) = self.evidence_inputs(&binding, mode, file_scope, msi_scope) else {
+            return;
+        };
+        if self.evidence.select_mode(generation, scope) {
+            window.focus(
+                &self.evidence_msi_scope_focus
+                    [usize::from(msi_scope == EvidenceMsiScope::SelectedProductComponents)],
             );
             cx.notify();
         }
@@ -1464,6 +1600,7 @@ impl Desktop {
             &binding,
             EvidenceScanMode::Quick,
             EvidenceFileScope::InstallTreeOnly,
+            EvidenceMsiScope::NotRequested,
         ) else {
             return;
         };
@@ -1477,6 +1614,7 @@ impl Desktop {
         generation: u64,
         mode: EvidenceScanMode,
         file_scope: EvidenceFileScope,
+        msi_scope: EvidenceMsiScope,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1493,13 +1631,15 @@ impl Desktop {
                     self.evidence.generation(),
                     session.scope.mode,
                     session.scope.file_scope,
+                    session.scope.msi_scope,
                 ),
-                (generation, mode, file_scope),
+                (generation, mode, file_scope, msi_scope),
             ) || session.phase != EvidencePhase::Consent
         }) {
             return;
         }
-        let Some((request, scope)) = self.evidence_inputs(&binding, mode, file_scope) else {
+        let Some((request, scope)) = self.evidence_inputs(&binding, mode, file_scope, msi_scope)
+        else {
             return;
         };
         if self
@@ -1606,6 +1746,42 @@ impl Desktop {
         }
     }
 
+    pub(crate) fn inspect_evidence_msi(
+        &mut self,
+        generation: u64,
+        index: usize,
+        component_code: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.validate_evidence_target();
+        if self.evidence.inspect_msi(generation, index, component_code) {
+            window.focus(&self.evidence_msi_detail_focus);
+            cx.notify();
+        }
+    }
+    pub(crate) fn step_evidence_msi(&mut self, down: bool, cx: &mut Context<Self>) {
+        self.validate_evidence_target();
+        if let Some(index) = self.evidence.step_msi(down)
+            && let Some(session) = &self.evidence.active
+        {
+            session
+                .msi_scroll
+                .scroll_to_item(index, ScrollStrategy::Top);
+            cx.notify();
+        }
+    }
+    pub(crate) fn inspect_focused_evidence_msi(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.validate_evidence_target();
+        if self.evidence.inspect_focused_msi() {
+            window.focus(&self.evidence_msi_detail_focus);
+            cx.notify();
+        }
+    }
     fn poll_storage(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.storage.polling || !self.storage.busy() {
             return;

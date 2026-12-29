@@ -2,12 +2,14 @@
 use crate::discovery::ProofReadTally;
 use rustyclear_domain::{
     EvidenceCoverage, EvidenceCoverageStatus as Status, EvidenceFileOrigin as FileOrigin,
-    EvidenceFileOriginCoverage, EvidenceFileScope, EvidenceNativeEvent, EvidenceNativeObject,
-    EvidenceNativeSummary, EvidenceOrigin as Origin, EvidenceOriginCoverage,
-    EvidenceOriginReason as Reason, EvidenceScanMode as Mode, EvidenceSourceKind as Source,
-    MAX_EVIDENCE_OBJECTS, MAX_EVIDENCE_PATH_UNITS, ObjectLocation, RegistryValueName, TimestampMs,
+    EvidenceFileOriginCoverage, EvidenceFileScope, EvidenceMsiCoverage, EvidenceMsiNativeSummary,
+    EvidenceNativeEvent, EvidenceNativeObject, EvidenceNativeSummary, EvidenceObjectKind,
+    EvidenceOrigin as Origin, EvidenceOriginCoverage, EvidenceOriginReason as Reason,
+    EvidenceScanMode as Mode, EvidenceSourceKind as Source, FileIdentity, MAX_EVIDENCE_OBJECTS,
+    MAX_EVIDENCE_PATH_UNITS, ObjectLocation, RegistryValueName, TimestampMs, WindowsText,
 };
 use std::{
+    collections::{HashMap, hash_map::Entry},
     ops::ControlFlow,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -86,8 +88,13 @@ fn files_for(
         })
         .collect()
 }
-pub(super) fn unavailable(mode: Mode, file_scope: EvidenceFileScope) -> EvidenceNativeSummary {
+pub(super) fn unavailable(
+    mode: Mode,
+    file_scope: EvidenceFileScope,
+    msi: Option<EvidenceMsiNativeSummary>,
+) -> EvidenceNativeSummary {
     EvidenceNativeSummary {
+        msi,
         binding_invalidated: false,
         coverage: SOURCES
             .map(|source| EvidenceCoverage {
@@ -115,8 +122,13 @@ pub(super) fn unavailable(mode: Mode, file_scope: EvidenceFileScope) -> Evidence
         }),
     }
 }
-pub(super) fn expired_binding(mode: Mode, file_scope: EvidenceFileScope) -> EvidenceNativeSummary {
+pub(super) fn expired_binding(
+    mode: Mode,
+    file_scope: EvidenceFileScope,
+    msi: Option<EvidenceMsiNativeSummary>,
+) -> EvidenceNativeSummary {
     EvidenceNativeSummary {
+        msi,
         binding_invalidated: true,
         coverage: vec![
             EvidenceCoverage {
@@ -136,8 +148,13 @@ pub(super) fn expired_binding(mode: Mode, file_scope: EvidenceFileScope) -> Evid
         }),
     }
 }
-pub(super) fn cancelled(mode: Mode, file_scope: EvidenceFileScope) -> EvidenceNativeSummary {
+pub(super) fn cancelled(
+    mode: Mode,
+    file_scope: EvidenceFileScope,
+    msi: Option<EvidenceMsiNativeSummary>,
+) -> EvidenceNativeSummary {
     EvidenceNativeSummary {
+        msi,
         binding_invalidated: false,
         coverage: vec![
             EvidenceCoverage {
@@ -193,11 +210,27 @@ fn path_units(object: &EvidenceNativeObject) -> usize {
     }
 }
 
+/// Only actually emitted ordinary files; private D1 exact key-path index.
+/// No additional filesystem read or raw MSI path is retained here.
+#[derive(Clone)]
+pub(super) struct ObservedFile {
+    pub path: WindowsText,
+    pub identity: FileIdentity,
+    pub logical: u64,
+    pub allocated: u64,
+}
+pub(super) type ObservedFiles = HashMap<Vec<u16>, Option<ObservedFile>>;
+pub(super) fn exact_dos_key(path: &WindowsText) -> &[u16] {
+    let raw = path.as_wide();
+    raw.strip_prefix(&[92, 92, 63, 92]).unwrap_or(raw)
+}
 pub(super) struct Scan<'a, F> {
     cancel: &'a AtomicBool,
     emit: F,
     started: Instant,
     binding_deadline: Instant,
+    msi_deadline: Option<Instant>,
+    msi_files: Option<ObservedFiles>,
     coverage: [EvidenceCoverage; 2],
     origins: [EvidenceOriginCoverage; 13],
     file_origins: [EvidenceFileOriginCoverage; 4],
@@ -220,6 +253,7 @@ impl<'a, F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>> Scan<'a, F> {
         binding_deadline: Instant,
         mode: Mode,
         file_scope: EvidenceFileScope,
+        collect_msi_files: bool,
         emit: F,
     ) -> Self {
         Self {
@@ -227,6 +261,8 @@ impl<'a, F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>> Scan<'a, F> {
             emit,
             started: Instant::now(),
             binding_deadline,
+            msi_deadline: None,
+            msi_files: collect_msi_files.then(HashMap::new),
             coverage: SOURCES.map(fresh),
             origins: Origin::ALL.map(|origin| fresh_origin(origin, mode)),
             file_origins: FileOrigin::ALL.map(fresh_file),
@@ -367,18 +403,64 @@ impl<'a, F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>> Scan<'a, F> {
         self.cancel
     }
     pub(super) fn native_deadline(&self) -> Instant {
-        self.started
-            .checked_add(BUDGET)
+        self.msi_deadline
+            .or_else(|| self.started.checked_add(BUDGET))
             .map_or(self.binding_deadline, |budget| {
                 budget.min(self.binding_deadline)
             })
     }
+    /// A one-shot, independently consented D1 phase after ordinary sources
+    /// have ended. Base F05 retains its original 20s budget and halt state.
+    /// No new base traversal follows this switch. All checks still obey the
+    /// effective monotonic Store binding deadline and unimpersonated owner.
+    pub(super) fn begin_msi_phase(&mut self) -> bool {
+        if self.active.is_some()
+            || self.msi_deadline.is_some()
+            || self.msi_files.is_none()
+            || self.cancel.load(Ordering::Acquire)
+            || !self.binding_deadline_ok()
+            || self.callback_stopped
+            || self.binding_invalidated
+            || !matches!(self.halt, None | Some(Status::Truncated))
+            || !crate::discovery::evidence_scope_still_unimpersonated()
+        {
+            return false;
+        }
+        self.msi_deadline = Some(
+            Instant::now()
+                .checked_add(Duration::from_secs(30))
+                .map_or(self.binding_deadline, |deadline| {
+                    deadline.min(self.binding_deadline)
+                }),
+        );
+        true
+    }
+    pub(super) fn take_msi_files(&mut self) -> ObservedFiles {
+        self.msi_files.take().unwrap_or_default()
+    }
+    pub(super) fn msi_progress(&mut self, coverage: EvidenceMsiCoverage) {
+        if coverage.validate().is_ok() {
+            self.send(EvidenceNativeEvent::MsiProgress(coverage));
+        }
+    }
+    pub(super) fn msi_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire) || self.halt == Some(Status::Cancelled)
+    }
+    pub(super) fn invalidate_msi_binding(&mut self) {
+        if self.msi_cancelled() {
+            self.halt = Some(Status::Cancelled);
+        } else {
+            self.binding_invalidated = true;
+            self.halt = Some(Status::Partial);
+        }
+        self.pending.clear();
+    }
     fn binding_deadline_ok(&mut self) -> bool {
         if Instant::now() >= self.binding_deadline {
-            if !self.binding_invalidated {
-                if let Some(source) = self.active {
-                    self.issue(source);
-                }
+            if !self.binding_invalidated
+                && let Some(source) = self.active
+            {
+                self.issue(source);
             }
             self.binding_invalidated = true;
             self.halt = Some(Status::Partial);
@@ -432,7 +514,10 @@ impl<'a, F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>> Scan<'a, F> {
             && !self.callback_stopped
             && !self.binding_invalidated
             && matches!(self.halt, None | Some(Status::Truncated))
-            && self.started.elapsed() < BUDGET
+            && self.msi_deadline.map_or_else(
+                || self.started.elapsed() < BUDGET,
+                |deadline| Instant::now() < deadline,
+            )
             && crate::discovery::evidence_scope_still_unimpersonated()
     }
     /// Previously emitted observations must be discarded by the engine: final
@@ -645,6 +730,35 @@ impl<'a, F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>> Scan<'a, F> {
             }
             if let Some(origin) = object.file_origin {
                 self.file_slot(origin).emitted += 1;
+                if origin != FileOrigin::DirectShortcut
+                    && object.kind == EvidenceObjectKind::File
+                    && object.link_count == Some(1)
+                    && let Some(index) = self.msi_files.as_mut()
+                    && let ObjectLocation::File {
+                        path,
+                        identity: Some(identity),
+                        ..
+                    } = &object.location
+                    && let (Some(logical), Some(allocated)) = (
+                        object.snapshot.logical_bytes,
+                        object.snapshot.allocated_bytes,
+                    )
+                {
+                    // Ambiguous repeated path is never substituted for a file proof.
+                    match index.entry(exact_dos_key(path).to_vec()) {
+                        Entry::Vacant(slot) => {
+                            slot.insert(Some(ObservedFile {
+                                path: path.clone(),
+                                identity: *identity,
+                                logical,
+                                allocated,
+                            }));
+                        }
+                        Entry::Occupied(mut slot) => {
+                            slot.insert(None);
+                        }
+                    }
+                }
             }
         }
         self.send(EvidenceNativeEvent::Batch(batch));
@@ -676,7 +790,10 @@ impl<'a, F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>> Scan<'a, F> {
             self.slot(source).status = halt;
         }
     }
-    pub(super) fn summary(mut self) -> EvidenceNativeSummary {
+    pub(super) fn summary(
+        mut self,
+        msi: Option<EvidenceMsiNativeSummary>,
+    ) -> EvidenceNativeSummary {
         if let Some(active) = self.active {
             self.end(active, Status::Partial);
         }
@@ -687,6 +804,7 @@ impl<'a, F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>> Scan<'a, F> {
             .map(|origin| self.origin_copy(*origin))
             .collect();
         EvidenceNativeSummary {
+            msi,
             coverage: self.coverage.to_vec(),
             origin_coverage,
             file_origin_coverage: self

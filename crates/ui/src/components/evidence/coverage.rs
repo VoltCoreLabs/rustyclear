@@ -13,7 +13,7 @@ pub enum EvidenceCoverageStatus {
 }
 
 impl EvidenceCoverageStatus {
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::Complete => "Обход завершён",
             Self::Partial => "Частично",
@@ -24,7 +24,7 @@ impl EvidenceCoverageStatus {
         }
     }
 
-    fn color(self) -> C {
+    pub(super) fn color(self) -> C {
         match self {
             Self::Complete => C::Info,
             Self::NotRun => C::TextSecondary,
