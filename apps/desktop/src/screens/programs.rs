@@ -65,9 +65,32 @@ pub(crate) fn programs(
     };
     let actions = div()
         .flex()
+        .flex_wrap()
         .items_center()
         .gap(Spacing::S8.px())
         .child(refresh)
+        .child(if busy {
+            button(
+                "loaded-profile-mode",
+                "Другой профиль",
+                ButtonVariant::Secondary,
+                ButtonState::Disabled,
+                palette,
+            )
+        } else {
+            control(
+                button(
+                    "loaded-profile-mode",
+                    "Другой профиль",
+                    ButtonVariant::Secondary,
+                    ButtonState::Enabled,
+                    palette,
+                ),
+                &desktop.loaded_scope_open_focus,
+                Command::EnterLoadedScope,
+                cx,
+            )
+        })
         .when(inventory.scanning(), |this| {
             let state = if inventory.phase == ScanPhase::Cancelling {
                 ButtonState::Loading
@@ -694,6 +717,7 @@ fn source_label(source: &DiscoverySource) -> &'static str {
         DiscoverySource::ArpMachine64 => "HKLM · 64-bit",
         DiscoverySource::ArpCurrentUser => "HKCU",
         DiscoverySource::ArpLoadedCurrentUser => "HKEY_USERS · текущий пользователь",
+        DiscoverySource::ArpExplicitLoadedUser => "HKEY_USERS · выбранный другой профиль",
         DiscoverySource::MsiMachine => "MSI · компьютер",
         DiscoverySource::MsiUserManaged => "MSI · управляемый пользователь",
         DiscoverySource::MsiUserUnmanaged => "MSI · пользователь",

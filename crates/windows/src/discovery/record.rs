@@ -5,6 +5,7 @@ pub const MAX_VALUE_BYTES: usize = 64 * 1024;
 
 /// Only these fixed registration sources are queried. LoadedCurrentUser is the
 /// current user's already loaded SID hive, an alias of logical HKCU (not scanned twice).
+/// ExplicitLoadedUser is opt-in only, never part of default discovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum DiscoverySource {
@@ -15,9 +16,11 @@ pub enum DiscoverySource {
     MsiMachine,
     MsiUserManaged,
     MsiUserUnmanaged,
+    ArpExplicitLoadedUser,
 }
 
 impl DiscoverySource {
+    /// Default machine/current-user sources. The explicit foreign source is never automatic.
     pub const ALL: [Self; 7] = [
         Self::ArpMachine32,
         Self::ArpMachine64,
@@ -26,6 +29,17 @@ impl DiscoverySource {
         Self::MsiMachine,
         Self::MsiUserManaged,
         Self::MsiUserUnmanaged,
+    ];
+    #[cfg(windows)]
+    pub(super) const COVERAGE_SLOTS: [Self; 8] = [
+        Self::ArpMachine32,
+        Self::ArpMachine64,
+        Self::ArpCurrentUser,
+        Self::ArpLoadedCurrentUser,
+        Self::MsiMachine,
+        Self::MsiUserManaged,
+        Self::MsiUserUnmanaged,
+        Self::ArpExplicitLoadedUser,
     ];
 }
 

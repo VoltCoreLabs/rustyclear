@@ -1,4 +1,5 @@
 mod history;
+mod loaded_scope;
 mod overview;
 mod programs;
 mod review;
@@ -11,6 +12,7 @@ use rustyclear_ui::{
 };
 
 pub(super) use history::history;
+pub(super) use loaded_scope::loaded_scope;
 pub(super) use overview::overview;
 pub(super) use programs::programs;
 pub(super) use settings::settings;

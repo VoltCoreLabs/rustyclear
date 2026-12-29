@@ -2,6 +2,7 @@ mod app;
 #[cfg(test)]
 mod fixture;
 mod inventory;
+mod loaded_scope;
 mod navigation;
 mod program_menu;
 mod review;
@@ -22,7 +23,9 @@ use gpui::{
 };
 use rustyclear_ui::{
     assets::{BundledAssets, register_fonts},
-    components::{programs::bind_program_keys, search::bind_search_keys},
+    components::{
+        loaded_scope::bind_loaded_scope_keys, programs::bind_program_keys, search::bind_search_keys,
+    },
     theme::geometry,
 };
 
@@ -38,6 +41,7 @@ fn run_desktop(#[cfg(test)] fixture: inventory::Catalog) -> ExitCode {
         .run(move |cx: &mut App| {
             bind_search_keys(cx);
             bind_program_keys(cx);
+            bind_loaded_scope_keys(cx);
             cx.bind_keys([
                 KeyBinding::new("tab", FocusNext, None),
                 KeyBinding::new("shift-tab", FocusPrevious, None),
@@ -62,6 +66,7 @@ fn run_desktop(#[cfg(test)] fixture: inventory::Catalog) -> ExitCode {
                 KeyBinding::new("up", MenuPrevious, Some("RustyClearProgramMenu")),
                 KeyBinding::new("ctrl-f", FocusSearch, Some("RustyClearPrograms")),
                 KeyBinding::new("escape", CloseDetails, Some("RustyClearPrograms")),
+                KeyBinding::new("escape", CloseDetails, Some("RustyClearLoadedScope")),
                 KeyBinding::new("enter", CloseDetails, Some("RustyClearDetails")),
                 KeyBinding::new("space", CloseDetails, Some("RustyClearDetails")),
             ]);
