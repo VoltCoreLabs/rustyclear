@@ -4,9 +4,10 @@
 use crate::review::ReviewTarget;
 use gpui::{ScrollHandle, UniformListScrollHandle};
 use rustyclear_domain::{
-    ApplicationId, CandidateId, EvidenceCoverage, EvidenceObjectKind, EvidenceOriginCoverage,
-    EvidenceProgress, EvidenceScanId, EvidenceScanMode, EvidenceScanResult, FileIdentity,
-    MAX_EVIDENCE_OBJECTS, ObjectLocation, WindowsText,
+    ApplicationId, CandidateId, EvidenceCoverage, EvidenceFileOriginCoverage, EvidenceFileScope,
+    EvidenceObjectKind, EvidenceOriginCoverage, EvidenceProgress, EvidenceScanId, EvidenceScanMode,
+    EvidenceScanResult, EvidenceShortcutHint, FileIdentity, MAX_EVIDENCE_OBJECTS, ObjectLocation,
+    WindowsText,
 };
 use rustyclear_storage::{EvidencePrepareRequest, EvidenceScanAnchor, PlanVersion};
 use std::{
@@ -31,6 +32,9 @@ pub(crate) struct EvidenceBinding {
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct EvidenceScopeHint {
     pub mode: EvidenceScanMode,
+    pub file_scope: EvidenceFileScope,
+    pub shortcut_hints: Vec<EvidenceShortcutHint>,
+    pub shortcut_hints_limited: bool,
     pub executable_hint: Option<(WindowsText, FileIdentity)>,
     pub executable_unrenderable: bool,
     pub declared_path: Option<WindowsText>,
@@ -43,8 +47,8 @@ pub(crate) struct EvidenceScopeHint {
 
 /// A delayed UI callback cannot confirm a different displayed mode.
 pub(crate) fn mode_stamp_matches(
-    current: (u64, EvidenceScanMode),
-    rendered: (u64, EvidenceScanMode),
+    current: (u64, EvidenceScanMode, EvidenceFileScope),
+    rendered: (u64, EvidenceScanMode, EvidenceFileScope),
 ) -> bool {
     current == rendered
 }
@@ -56,6 +60,17 @@ fn executable_within_consent(
     actual: Option<(&WindowsText, FileIdentity)>,
 ) -> bool {
     actual.is_none() || actual == consent
+}
+/// C2 may only keep the entire displayed shortcut hint set or remove
+/// all of it with an explicit limit marker. No unseen path or stamp.
+fn shortcuts_within_consent(
+    consent: &[EvidenceShortcutHint],
+    consent_limited: bool,
+    actual: &[EvidenceShortcutHint],
+    actual_limited: bool,
+) -> bool {
+    (actual == consent && actual_limited == consent_limited)
+        || (!consent.is_empty() && actual.is_empty() && actual_limited)
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EvidencePhase {
@@ -281,6 +296,7 @@ pub(crate) struct EvidenceSession {
     pub phase: EvidencePhase,
     pub coverage: Vec<EvidenceCoverage>,
     pub origin_coverage: Vec<EvidenceOriginCoverage>,
+    pub file_origin_coverage: Vec<EvidenceFileOriginCoverage>,
     pub result: Option<EvidenceScanResult>,
     pub totals: EvidenceFileTotals,
     pub message: Option<String>,
@@ -300,6 +316,7 @@ impl EvidenceSession {
             phase: EvidencePhase::Consent,
             coverage: Vec::new(),
             origin_coverage: Vec::new(),
+            file_origin_coverage: Vec::new(),
             result: None,
             totals: EvidenceFileTotals::default(),
             message: None,
@@ -315,6 +332,7 @@ impl EvidenceSession {
     fn clear_result(&mut self) {
         self.coverage.clear();
         self.origin_coverage.clear();
+        self.file_origin_coverage.clear();
         self.result = None;
         self.totals = EvidenceFileTotals::default();
         self.visible.clear();
@@ -393,6 +411,20 @@ impl EvidenceSession {
                     *previous = event;
                 } else {
                     self.coverage.push(event);
+                }
+            }
+            EvidenceProgress::FileOrigin(event) => {
+                if !self.scope.file_scope.origins().contains(&event.origin) {
+                    return;
+                }
+                if let Some(previous) = self
+                    .file_origin_coverage
+                    .iter_mut()
+                    .find(|row| row.origin == event.origin)
+                {
+                    *previous = event;
+                } else {
+                    self.file_origin_coverage.push(event);
                 }
             }
             EvidenceProgress::Origin(event) => {
@@ -526,8 +558,12 @@ impl EvidenceState {
         let session = self.active.as_mut()?;
         if session.phase != EvidencePhase::Consent
             || !mode_stamp_matches(
-                (self.generation, session.scope.mode),
-                (generation, request.mode),
+                (
+                    self.generation,
+                    session.scope.mode,
+                    session.scope.file_scope,
+                ),
+                (generation, request.mode, request.file_scope),
             )
         {
             return None;
@@ -577,6 +613,13 @@ impl EvidenceState {
                 if anchor.scope().application.id == session.binding.target.application_id
                     && anchor.scope().application.scope == session.binding.target.scope
                     && anchor.scope().mode == session.scope.mode
+                    && anchor.scope().file_scope == session.scope.file_scope
+                    && shortcuts_within_consent(
+                        &session.scope.shortcut_hints,
+                        session.scope.shortcut_hints_limited,
+                        &anchor.scope().shortcut_hints,
+                        anchor.scope().shortcut_hints_limited,
+                    )
                     && executable_within_consent(
                         session
                             .scope
@@ -625,6 +668,9 @@ impl EvidenceState {
         if session.scope.executable_hint.is_some() && anchor.scope().executable_hint.is_none() {
             session.message=Some("Заявленный EXE не прошёл проверку допустимости якоря. App Paths не будет читаться; остаётся ограниченная базовая проверка.".to_owned());
         }
+        if !session.scope.shortcut_hints.is_empty() && anchor.scope().shortcut_hints.is_empty() {
+            session.message=Some("Полный показанный набор якорей ярлыков не подтверждён. Ни один ярлык не будет прочитан; остальные согласованные источники проверяются отдельно.".to_owned());
+        }
         let pending = self.pending.as_mut()?;
         pending.stage = PendingStage::Scan;
         session.phase = EvidencePhase::Scanning;
@@ -671,6 +717,7 @@ impl EvidenceState {
             Ok(result)
                 if result.id == completion.anchor.id()
                     && result.mode == session.scope.mode
+                    && result.file_scope == session.scope.file_scope
                     && result.application_id == session.binding.target.application_id
                     && result.rows.len() <= MAX_EVIDENCE_OBJECTS
                     && !result.coverage.iter().any(|row| {
@@ -704,6 +751,7 @@ impl EvidenceState {
         pending.stage = PendingStage::Commit;
         session.coverage = result.coverage.clone();
         session.origin_coverage = result.origin_coverage.clone();
+        session.file_origin_coverage = result.file_origin_coverage.clone();
         session.phase = EvidencePhase::Saving;
         Some(EvidenceCommitJob {
             generation: completion.generation,
@@ -728,10 +776,12 @@ impl EvidenceState {
             Ok((id, result))
                 if id == result.id
                     && result.mode == session.scope.mode
+                    && result.file_scope == session.scope.file_scope
                     && result.application_id == session.binding.target.application_id =>
             {
                 session.coverage = result.coverage.clone();
                 session.origin_coverage = result.origin_coverage.clone();
+                session.file_origin_coverage = result.file_origin_coverage.clone();
                 session.phase = EvidencePhase::Ready;
                 session.totals = EvidenceFileTotals::from_result(&result);
                 session.result = Some(result);
@@ -843,13 +893,27 @@ mod tests {
 
     #[test]
     fn changed_mode_or_generation_does_not_confirm_a_new_scope() {
+        use EvidenceFileScope::{ExpandedVerifiedFiles, InstallTreeOnly};
         use EvidenceScanMode::{ExpandedRegistry, Quick};
-        assert!(mode_stamp_matches((4, Quick), (4, Quick)));
-        assert!(!mode_stamp_matches((5, ExpandedRegistry), (4, Quick)));
-        assert!(!mode_stamp_matches((5, ExpandedRegistry), (5, Quick)));
+        assert!(mode_stamp_matches(
+            (4, Quick, InstallTreeOnly),
+            (4, Quick, InstallTreeOnly)
+        ));
         assert!(!mode_stamp_matches(
-            (5, ExpandedRegistry),
-            (4, ExpandedRegistry)
+            (5, ExpandedRegistry, InstallTreeOnly),
+            (4, Quick, InstallTreeOnly)
+        ));
+        assert!(!mode_stamp_matches(
+            (5, ExpandedRegistry, InstallTreeOnly),
+            (5, Quick, InstallTreeOnly)
+        ));
+        assert!(!mode_stamp_matches(
+            (5, ExpandedRegistry, InstallTreeOnly),
+            (4, ExpandedRegistry, InstallTreeOnly)
+        ));
+        assert!(!mode_stamp_matches(
+            (5, Quick, ExpandedVerifiedFiles),
+            (5, Quick, InstallTreeOnly)
         ));
     }
 
@@ -878,6 +942,52 @@ mod tests {
         assert!(!executable_within_consent(
             Some((&path, id)),
             Some((&path, changed))
+        ));
+    }
+
+    #[test]
+    fn shortcut_consent_is_exact_or_explicitly_narrowed_as_a_whole() {
+        let hint = EvidenceShortcutHint {
+            source: rustyclear_domain::EvidenceShortcutSource::DesktopCommon,
+            path: WindowsText::new(r"C:\Synthetic\Example.lnk".encode_utf16().collect()).unwrap(),
+            identity: FileIdentity {
+                volume_serial: 8,
+                file_id: [3; 16],
+            },
+            logical_bytes: 100,
+            last_write: 116_444_736_000_000_000,
+        };
+        let mut changed = hint.clone();
+        changed.last_write += 1;
+        assert!(shortcuts_within_consent(
+            std::slice::from_ref(&hint),
+            false,
+            std::slice::from_ref(&hint),
+            false
+        ));
+        assert!(shortcuts_within_consent(
+            std::slice::from_ref(&hint),
+            false,
+            &[],
+            true
+        ));
+        assert!(!shortcuts_within_consent(
+            std::slice::from_ref(&hint),
+            false,
+            &[],
+            false
+        ));
+        assert!(!shortcuts_within_consent(
+            std::slice::from_ref(&hint),
+            false,
+            std::slice::from_ref(&changed),
+            false
+        ));
+        assert!(!shortcuts_within_consent(
+            &[],
+            false,
+            std::slice::from_ref(&hint),
+            false
         ));
     }
 

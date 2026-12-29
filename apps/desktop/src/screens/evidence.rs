@@ -8,11 +8,13 @@ use crate::{
 };
 use gpui::{Div, ElementId, Window, div, prelude::*, px};
 use rustyclear_domain::{
-    ApplicationScope, DataCategory, EvidenceCoverage, EvidenceCoverageStatus, EvidenceGraphRow,
-    EvidenceKind, EvidenceObjectKind, EvidenceOrigin, EvidenceOriginCoverage, EvidenceOriginReason,
-    EvidencePolarity, EvidenceRelationship, EvidenceScanMode, EvidenceSource, EvidenceSourceKind,
-    EvidenceValueRead, ObjectLocation, Ownership, Protection, RegistryHive, RegistryLinkProof,
-    RegistryValueName, RegistryView, RestoreCapability, ReviewSuggestion,
+    ApplicationScope, DataCategory, EvidenceCoverage, EvidenceCoverageStatus, EvidenceFileOrigin,
+    EvidenceFileOriginCoverage, EvidenceFileScope, EvidenceGraphRow, EvidenceKind,
+    EvidenceObjectKind, EvidenceOrigin, EvidenceOriginCoverage, EvidenceOriginReason,
+    EvidencePolarity, EvidenceRelationship, EvidenceScanMode, EvidenceShortcutSource,
+    EvidenceSource, EvidenceSourceKind, EvidenceValueRead, ObjectLocation, Ownership, Protection,
+    RegistryHive, RegistryLinkProof, RegistryValueName, RegistryView, RestoreCapability,
+    ReviewSuggestion,
 };
 use rustyclear_ui::{
     assets::IconName,
@@ -63,7 +65,7 @@ pub(super) fn evidence_screen(
         let enabled = !desktop.evidence.busy() && desktop.evidence_binding().is_some();
         let start = button(
             "evidence-start",
-            start_label(session.scope.mode),
+            "Начать чтение выбранной области",
             ButtonVariant::Primary,
             if enabled {
                 ButtonState::Enabled
@@ -76,7 +78,7 @@ pub(super) fn evidence_screen(
             control(
                 start,
                 &desktop.evidence_start_focus,
-                Command::StartEvidence(generation, session.scope.mode),
+                Command::StartEvidence(generation, session.scope.mode, session.scope.file_scope),
                 cx,
             )
         } else {
@@ -165,12 +167,23 @@ pub(super) fn evidence_screen(
         )
         .child(
             TextStyle::BodyEmphasis.apply(div().whitespace_normal().child(format!(
-                "{} · {} · {}",
+                "{} · {} · {} · {}",
                 safe_display(&session.binding.target.name),
                 scope_label(&session.binding.target.scope),
-                mode_label(session.scope.mode)
+                mode_label(session.scope.mode),
+                file_scope_label(session.scope.file_scope)
             ))),
-        );
+        )
+        .when(session.phase==EvidencePhase::Consent && session.scope.file_scope==EvidenceFileScope::ExpandedVerifiedFiles,|this|{
+            let notice=if session.scope.shortcut_hints_limited {
+                "Ярлыки отключены: полный допустимый набор не подтверждён. Ни один ярлык не читается.".to_owned()
+            } else if session.scope.shortcut_hints.is_empty() {
+                "Нет допустимых точных ярлыков. Ни один ярлык не читается.".to_owned()
+            } else {
+                format!("Согласие на {} точных ярлыков: все пути перечислены ниже. Ни один другой ярлык не читается.",session.scope.shortcut_hints.len())
+            };
+            this.child(TextStyle::Caption.apply(div().whitespace_normal().text_color(palette.color(ColorRole::TextSecondary)).child(notice)))
+        });
     if session.show_coverage && session.phase == EvidencePhase::Ready {
         return screen
             .child(control(
@@ -202,23 +215,7 @@ pub(super) fn evidence_screen(
         EvidencePhase::Consent => EvidenceScanState::Idle,
         EvidencePhase::Preparing => EvidenceScanState::Preparing,
         EvidencePhase::Scanning => EvidenceScanState::Scanning {
-            observed: if !session.origin_coverage.is_empty() {
-                Some(
-                    session
-                        .origin_coverage
-                        .iter()
-                        .map(|row| row.observed)
-                        .fold(0u32, u32::saturating_add),
-                )
-            } else {
-                (!session.coverage.is_empty()).then(|| {
-                    session
-                        .coverage
-                        .iter()
-                        .map(|row| row.observed)
-                        .fold(0u32, u32::saturating_add)
-                })
-            },
+            observed: observed_count(session),
         },
         EvidencePhase::Saving => EvidenceScanState::Saving,
         EvidencePhase::Ready => EvidenceScanState::Ready {
@@ -226,21 +223,7 @@ pub(super) fn evidence_screen(
                 .result
                 .as_ref()
                 .map_or(0, |result| result.rows.len()),
-            partial: session.scope.mode.origins().iter().any(|origin| {
-                session
-                    .origin_coverage
-                    .iter()
-                    .find(|row| row.origin == *origin)
-                    .is_none_or(|row| {
-                        let intentionally_excluded = row.origin == EvidenceOrigin::Environment
-                            && row.status == EvidenceCoverageStatus::NotRun
-                            && row.reason == EvidenceOriginReason::NotRequested;
-                        !intentionally_excluded
-                            && (row.status != EvidenceCoverageStatus::Complete
-                                || row.skipped != 0
-                                || row.issues != 0)
-                    })
-            }),
+            partial: is_partial(session),
         },
         EvidencePhase::Cancelled if desktop.evidence.busy() => EvidenceScanState::Cancelling,
         EvidencePhase::Cancelled => EvidenceScanState::Cancelled,
@@ -442,14 +425,14 @@ pub(super) fn evidence_screen(
 
 fn mode_label(mode: EvidenceScanMode) -> &'static str {
     match mode {
-        EvidenceScanMode::Quick => "Быстрая",
+        EvidenceScanMode::Quick => "Быстрая регистрация",
         EvidenceScanMode::ExpandedRegistry => "Связи реестра (ограниченно)",
     }
 }
-fn start_label(mode: EvidenceScanMode) -> &'static str {
-    match mode {
-        EvidenceScanMode::Quick => "Начать быструю проверку",
-        EvidenceScanMode::ExpandedRegistry => "Начать проверку связей",
+fn file_scope_label(scope: EvidenceFileScope) -> &'static str {
+    match scope {
+        EvidenceFileScope::InstallTreeOnly => "Стандартный каталог",
+        EvidenceFileScope::ExpandedVerifiedFiles => "Дополнительные файлы (по точным якорям)",
     }
 }
 fn scope_summary(
@@ -469,8 +452,18 @@ fn scope_summary(
                 if enabled{control(button,focus,Command::SelectEvidenceMode(generation,mode),cx)}else{button}
             })
         ))
-        .child(TextStyle::BodyEmphasis.apply(div().child(format!("Выбран режим: {}",mode_label(session.scope.mode)))))
-        .child(TextStyle::Body.apply(div().whitespace_normal().child("Быстрая проверка: метаданные точной регистрации выбранного приложения и заявленного каталога установки. Для подтверждения области при необходимости повторно читается только точное значение пути InstallLocation. Это не доказательство принадлежности. Содержимое файлов не читается; для прочих значений реестра берутся только имя, тип и длина. Другие профили, произвольные корни и диски, сетевые/съёмные тома не обходятся.")))
+        .child(TextStyle::BodyEmphasis.apply(div().child(format!("Реестр: {}",mode_label(session.scope.mode)))))
+        .child(div().flex().flex_wrap().gap(Spacing::S8.px()).children(
+            [EvidenceFileScope::InstallTreeOnly,EvidenceFileScope::ExpandedVerifiedFiles].into_iter().zip(&desktop.evidence_file_scope_focus).enumerate().map(|(index,(scope,focus))| {
+                let enabled=!desktop.evidence.busy()&&desktop.evidence_binding().is_some();
+                let button=button(["evidence-files-standard","evidence-files-verified"][index],file_scope_label(scope),
+                    if session.scope.file_scope==scope{ButtonVariant::Primary}else{ButtonVariant::Secondary},
+                    if enabled{ButtonState::Enabled}else{ButtonState::Disabled},palette);
+                if enabled{control(button,focus,Command::SelectEvidenceFileScope(generation,scope),cx)}else{button}
+            })
+        ))
+        .child(TextStyle::BodyEmphasis.apply(div().child(format!("Файлы: {}",file_scope_label(session.scope.file_scope)))))
+        .child(TextStyle::Body.apply(div().whitespace_normal().child("Базовая проверка: метаданные точной регистрации выбранного приложения и заявленного каталога установки. Для подтверждения области при необходимости повторно читается только точное значение пути InstallLocation. Это не доказательство принадлежности. Содержимое EXE и обычных файлов не читается; для прочих значений реестра берутся только имя, тип и длина. Другие профили, произвольные корни и диски, сетевые/съёмные тома не обходятся.")))
         .child(TextStyle::Body.apply(div().whitespace_normal().child("После допустимой проверки её метаданные, в том числе частичные сведения, расположения, идентификаторы, размеры и признаки связи, сохраняются в локальной базе RustyClear. Не создаётся операция, изменение Windows, резервная копия или разрешение на очистку. Переданная на сохранение запись может завершиться после выхода.")));
     if session.scope.mode == EvidenceScanMode::ExpandedRegistry {
         content=content.child(TextStyle::Body.apply(div().whitespace_normal().child("Дополнительно: только точная запись App Paths по имени ранее физически наблюдавшегося EXE. Для подтверждения ссылки временно читается и буквально сравнивается только её значение по умолчанию REG_SZ; никаких команд не исполняется, переменные не раскрываются, исходные значения не показываются и не сохраняются.")))
@@ -490,18 +483,54 @@ fn scope_summary(
                 IconName::Info,ColorRole::Info,ColorRole::InfoSoft,palette));
         }
     }
+    if session.scope.file_scope == EvidenceFileScope::ExpandedVerifiedFiles {
+        content=content.child(TextStyle::Body.apply(div().whitespace_normal().child("Дополнительная файловая область разрешает только тот же точный InstallLocation, если он физически подтверждён строго внутри стандартной, неперенаправленной папки LocalLow текущего пользователя или ProgramData машинной записи. Сами LocalLow/ProgramData, соседние продукты, общие, системные и конкурирующие каталоги не обходятся; неподтверждённая область остаётся недоступной.")))
+            .child(TextStyle::Body.apply(div().whitespace_normal().child("Ярлыки: только полный перечисленный ниже набор ранее наблюдавшихся F03 файлов .lnk из меню «Пуск» или рабочего стола выбранной области. Для доказательства прямой ссылки временно читаются только перечисленные файлы .lnk целиком (до 64 КиБ на чтение): проверяется их структура и сравнивается наблюдавшийся физический ID EXE. Сырые данные ярлыков и аргументы не сохраняются и не показываются; ярлыки и цели не запускаются, не разрешаются через оболочку. Соседние и другие профили не читаются.")));
+        if session.scope.mode == EvidenceScanMode::Quick {
+            if let Some((path, _)) = &session.scope.executable_hint {
+                content = content
+                    .child(TextStyle::BodyEmphasis.apply(div().child(
+                        "Наблюдавшийся EXE только для проверки прямых ярлыков (не App Paths):",
+                    )))
+                    .child(
+                        TextStyle::Body.apply(
+                            div()
+                                .whitespace_normal()
+                                .child(safe_display(&path.display_lossy())),
+                        ),
+                    );
+            } else {
+                content=content.child(banner("Ярлыки: нет допустимого EXE-якоря","Путь/физический ID EXE или точный корень не подтверждены либо путь нельзя полностью показать. Ярлыки не читаются; проверяется только допустимый заявленный каталог и регистрация.",IconName::Info,ColorRole::Info,ColorRole::InfoSoft,palette));
+            }
+        }
+        if session.scope.shortcut_hints_limited {
+            content=content.child(banner("Ярлыки отключены","Полный набор наблюдавшихся ссылок нельзя безопасно показать или подтвердить в допустимом пределе. Никакая скрытая часть и никакой усечённый набор не читаются.",IconName::Warning,ColorRole::Warning,ColorRole::WarningSoft,palette));
+        } else if session.scope.shortcut_hints.is_empty() {
+            content=content.child(banner("Нет допустимых точных ярлыков","Связанные ярлыки не будут искать по имени или обходом папок; отсутствие подтверждённых ссылок не доказывает, что ярлыков нет.",IconName::Info,ColorRole::Info,ColorRole::InfoSoft,palette));
+        } else {
+            content = content.child(TextStyle::BodyEmphasis.apply(div().child(format!(
+                "Полный набор путей для повторной проверки: {}",
+                session.scope.shortcut_hints.len()
+            ))));
+            for hint in &session.scope.shortcut_hints {
+                content=content.child(div().flex().flex_col().gap(Spacing::S4.px())
+                    .child(TextStyle::BodyEmphasis.apply(div().whitespace_normal().child(safe_display(&hint.path.display_lossy()))))
+                    .child(TextStyle::Caption.apply(div().whitespace_normal().text_color(palette.color(ColorRole::TextSecondary)).child(format!("{} · {} · физический ID зафиксирован · метка изменения: {}",shortcut_source_label(hint.source),format_bytes(u128::from(hint.logical_bytes)),filetime_label(hint.last_write))))));
+            }
+        }
+    }
     if session.scope.competing_conflict {
-        content=content.child(banner("Файловый источник отключён","Известен заявленный корень другой регистрации, чья идентичность не подтверждена сохранённым каталогом. Совместное использование исключить нельзя. Будет проверена только точная регистрация, если она доступна.",IconName::Warning,ColorRole::Warning,ColorRole::WarningSoft,palette));
+        content=content.child(banner("Файловые источники отключены","Известен заявленный корень другой регистрации, чья идентичность не подтверждена сохранённым каталогом. Совместное использование исключить нельзя. Будет проверена только точная регистрация, если она доступна.",IconName::Warning,ColorRole::Warning,ColorRole::WarningSoft,palette));
     } else if session.scope.competing_overflow {
-        content=content.child(banner("Файловый источник отключён","Не удалось учесть все известные конкурирующие корни в допустимых пределах. Будет проверена только точная регистрация, если она доступна.",IconName::Warning,ColorRole::Warning,ColorRole::WarningSoft,palette));
+        content=content.child(banner("Файловые источники отключены","Не удалось учесть все известные конкурирующие корни в допустимых пределах. Будет проверена только точная регистрация, если она доступна.",IconName::Warning,ColorRole::Warning,ColorRole::WarningSoft,palette));
     } else if session.scope.declared_unrenderable {
-        content=content.child(banner("Файловый источник отключён","Заявленный путь не удаётся полностью и безопасно отобразить для согласия. Скрытая часть пути не будет прочитана. Будет проверена только точная регистрация, если она доступна.",IconName::Warning,ColorRole::Warning,ColorRole::WarningSoft,palette));
+        content=content.child(banner("Файловые источники отключены","Заявленный путь не удаётся полностью и безопасно отобразить для согласия. Скрытая часть пути не будет прочитана. Будет проверена только точная регистрация, если она доступна.",IconName::Warning,ColorRole::Warning,ColorRole::WarningSoft,palette));
     } else if let Some(path) = &session.scope.declared_path {
         content=content.child(TextStyle::BodyEmphasis.apply(div().child("Заявленный каталог установки (ещё не проверен):")))
             .child(TextStyle::Body.apply(div().whitespace_normal().child(safe_display(&path.display_lossy()))))
             .child(TextStyle::Caption.apply(div().text_color(palette.color(ColorRole::TextSecondary)).child(format!("Известных заявленных конкурирующих корней: {}. Их отсутствие не доказывает исключительную принадлежность.",session.scope.competing_count))));
     } else {
-        content=content.child(banner("Нет заявленного каталога установки","Файловый источник может быть недоступен. Будут проверены только точные доступные регистрационные сведения.",IconName::Info,ColorRole::Info,ColorRole::InfoSoft,palette));
+        content=content.child(banner("Нет заявленного каталога установки","Без точного заявленного каталога файлы и прямые ярлыки не читаются. Остаются точные доступные регистрационные сведения.",IconName::Info,ColorRole::Info,ColorRole::InfoSoft,palette));
     }
     content.child(TextStyle::Caption.apply(div().text_color(palette.color(ColorRole::TextSecondary)).child("Выбор режима сам по себе ничего не читает. Нажмите отдельную кнопку запуска, чтобы согласиться с показанной областью. До этого системные объекты не читаются.")))
 }
@@ -544,26 +573,131 @@ fn inspector(
         )
 }
 
-fn coverage_rows(session: &EvidenceSession) -> Vec<EvidenceCoverageRow> {
-    if session.origin_coverage.is_empty() {
-        session.coverage.iter().map(coverage_row).collect()
+fn observed_count(session: &EvidenceSession) -> Option<u32> {
+    if !session.file_origin_coverage.is_empty() {
+        Some(
+            session
+                .file_origin_coverage
+                .iter()
+                .map(|row| row.observed)
+                .chain(
+                    session
+                        .origin_coverage
+                        .iter()
+                        .filter(|row| row.origin != EvidenceOrigin::InstallTree)
+                        .map(|row| row.observed),
+                )
+                .fold(0u32, u32::saturating_add),
+        )
+    } else if !session.origin_coverage.is_empty() {
+        Some(
+            session
+                .origin_coverage
+                .iter()
+                .map(|row| row.observed)
+                .fold(0u32, u32::saturating_add),
+        )
     } else {
-        // Canonical requested-source order; missing progressive rows remain
-        // missing until the actual native event, never fabricated zero counts.
-        session
-            .scope
-            .mode
-            .origins()
-            .iter()
-            .filter_map(|origin| {
-                session
-                    .origin_coverage
-                    .iter()
-                    .find(|row| row.origin == *origin)
-            })
-            .map(origin_coverage_row)
-            .collect()
+        (!session.coverage.is_empty()).then(|| {
+            session
+                .coverage
+                .iter()
+                .map(|row| row.observed)
+                .fold(0u32, u32::saturating_add)
+        })
     }
+}
+fn is_partial(session: &EvidenceSession) -> bool {
+    let registry_partial = session
+        .scope
+        .mode
+        .origins()
+        .iter()
+        .filter(|origin| **origin != EvidenceOrigin::InstallTree)
+        .any(|origin| {
+            session
+                .origin_coverage
+                .iter()
+                .find(|row| row.origin == *origin)
+                .is_none_or(|row| {
+                    let intentionally_excluded = row.origin == EvidenceOrigin::Environment
+                        && row.status == EvidenceCoverageStatus::NotRun
+                        && row.reason == EvidenceOriginReason::NotRequested;
+                    !intentionally_excluded
+                        && (row.status != EvidenceCoverageStatus::Complete
+                            || row.skipped != 0
+                            || row.issues != 0)
+                })
+        });
+    let files_partial = session.scope.file_scope.origins().iter().any(|origin| {
+        session
+            .file_origin_coverage
+            .iter()
+            .find(|row| row.origin == *origin)
+            .is_none_or(|row| {
+                let intentionally_excluded = session.scope.file_scope
+                    == EvidenceFileScope::ExpandedVerifiedFiles
+                    && row.origin != EvidenceFileOrigin::DirectShortcut
+                    && row.status == EvidenceCoverageStatus::NotRun
+                    && row.reason == EvidenceOriginReason::NotRequested;
+                !intentionally_excluded
+                    && (row.status != EvidenceCoverageStatus::Complete
+                        || row.skipped != 0
+                        || row.issues != 0)
+            })
+    });
+    registry_partial || files_partial
+}
+fn coverage_rows(session: &EvidenceSession) -> Vec<EvidenceCoverageRow> {
+    let mut rows = Vec::new();
+    if !session.file_origin_coverage.is_empty() {
+        rows.extend(
+            session
+                .scope
+                .file_scope
+                .origins()
+                .iter()
+                .filter_map(|origin| {
+                    session
+                        .file_origin_coverage
+                        .iter()
+                        .find(|row| row.origin == *origin)
+                })
+                .map(file_coverage_row),
+        );
+    }
+    if session.origin_coverage.is_empty() {
+        rows.extend(
+            session
+                .coverage
+                .iter()
+                .filter(|row| {
+                    session.file_origin_coverage.is_empty()
+                        || row.source != EvidenceSourceKind::InstallTree
+                })
+                .map(coverage_row),
+        );
+    } else {
+        rows.extend(
+            session
+                .scope
+                .mode
+                .origins()
+                .iter()
+                .filter(|origin| {
+                    session.file_origin_coverage.is_empty()
+                        || **origin != EvidenceOrigin::InstallTree
+                })
+                .filter_map(|origin| {
+                    session
+                        .origin_coverage
+                        .iter()
+                        .find(|row| row.origin == *origin)
+                })
+                .map(origin_coverage_row),
+        );
+    }
+    rows
 }
 fn ui_status(status: EvidenceCoverageStatus) -> UiCoverage {
     match status {
@@ -586,6 +720,8 @@ fn coverage_row(row: &EvidenceCoverage) -> EvidenceCoverageRow {
         reason: None,
         raw_value_reads: None,
         raw_bytes_read: None,
+        link_reads: None,
+        link_bytes_read: None,
     }
 }
 fn origin_coverage_row(row: &EvidenceOriginCoverage) -> EvidenceCoverageRow {
@@ -596,23 +732,69 @@ fn origin_coverage_row(row: &EvidenceOriginCoverage) -> EvidenceCoverageRow {
         emitted: row.emitted,
         skipped: row.skipped,
         issues: row.issues,
-        reason: Some(match row.reason {
-            EvidenceOriginReason::Completed => UiOriginReason::Completed,
-            EvidenceOriginReason::NoMatchingReference => UiOriginReason::NoMatchingReference,
-            EvidenceOriginReason::NoExactAnchor => UiOriginReason::NoExactAnchor,
-            EvidenceOriginReason::ScopeUnavailable => UiOriginReason::ScopeUnavailable,
-            EvidenceOriginReason::ReferenceMismatch => UiOriginReason::ReferenceMismatch,
-            EvidenceOriginReason::AccessDenied => UiOriginReason::AccessDenied,
-            EvidenceOriginReason::Changed => UiOriginReason::Changed,
-            EvidenceOriginReason::Limit => UiOriginReason::Limit,
-            EvidenceOriginReason::Unsupported => UiOriginReason::Unsupported,
-            EvidenceOriginReason::Invalidated => UiOriginReason::Invalidated,
-            EvidenceOriginReason::Cancelled => UiOriginReason::Cancelled,
-            EvidenceOriginReason::NotRequested => UiOriginReason::NotRequested,
-        }),
+        reason: Some(ui_reason(row.reason)),
         raw_value_reads: Some(row.raw_value_reads),
         raw_bytes_read: Some(row.raw_bytes_read),
+        link_reads: None,
+        link_bytes_read: None,
     }
+}
+fn ui_reason(reason: EvidenceOriginReason) -> UiOriginReason {
+    match reason {
+        EvidenceOriginReason::Completed => UiOriginReason::Completed,
+        EvidenceOriginReason::NoMatchingReference => UiOriginReason::NoMatchingReference,
+        EvidenceOriginReason::NoExactAnchor => UiOriginReason::NoExactAnchor,
+        EvidenceOriginReason::ScopeUnavailable => UiOriginReason::ScopeUnavailable,
+        EvidenceOriginReason::ReferenceMismatch => UiOriginReason::ReferenceMismatch,
+        EvidenceOriginReason::AccessDenied => UiOriginReason::AccessDenied,
+        EvidenceOriginReason::Changed => UiOriginReason::Changed,
+        EvidenceOriginReason::Limit => UiOriginReason::Limit,
+        EvidenceOriginReason::Unsupported => UiOriginReason::Unsupported,
+        EvidenceOriginReason::Invalidated => UiOriginReason::Invalidated,
+        EvidenceOriginReason::Cancelled => UiOriginReason::Cancelled,
+        EvidenceOriginReason::NotRequested => UiOriginReason::NotRequested,
+    }
+}
+fn file_coverage_row(row: &EvidenceFileOriginCoverage) -> EvidenceCoverageRow {
+    EvidenceCoverageRow {
+        source: file_origin_label(row.origin).into(),
+        status: ui_status(row.status),
+        observed: row.observed,
+        emitted: row.emitted,
+        skipped: row.skipped,
+        issues: row.issues,
+        reason: Some(ui_reason(row.reason)),
+        raw_value_reads: None,
+        raw_bytes_read: None,
+        link_reads: Some(row.link_reads),
+        link_bytes_read: Some(row.link_bytes_read),
+    }
+}
+fn file_origin_label(origin: EvidenceFileOrigin) -> &'static str {
+    match origin {
+        EvidenceFileOrigin::StandardInstallRoot => "Файлы · стандартный заявленный каталог",
+        EvidenceFileOrigin::SelectedLocalLowRoot => "Файлы · точный LocalLow",
+        EvidenceFileOrigin::SelectedProgramDataRoot => "Файлы · точный ProgramData",
+        EvidenceFileOrigin::DirectShortcut => "Ярлыки · точные прямые ссылки",
+    }
+}
+fn shortcut_source_label(source: EvidenceShortcutSource) -> &'static str {
+    match source {
+        EvidenceShortcutSource::StartMenuCurrentUser => "Меню Пуск текущего пользователя",
+        EvidenceShortcutSource::StartMenuCommon => "Общее меню Пуск",
+        EvidenceShortcutSource::DesktopCurrentUser => "Рабочий стол текущего пользователя",
+        EvidenceShortcutSource::DesktopCommon => "Общий рабочий стол",
+    }
+}
+fn filetime_label(value: u64) -> String {
+    value
+        .checked_sub(116_444_736_000_000_000)
+        .and_then(|ticks| i64::try_from(ticks / 10_000).ok())
+        .filter(|millis| *millis <= 253_402_300_799_999)
+        .map_or_else(
+            || "не отображается как дата; сохранена исходная метка".to_owned(),
+            |millis| format!("{} UTC", utc_label(millis)),
+        )
 }
 fn source_label(source: EvidenceSourceKind) -> &'static str {
     match source {
@@ -638,6 +820,18 @@ fn origin_label(origin: EvidenceOrigin) -> &'static str {
     }
 }
 fn graph_source_label(row: &EvidenceGraphRow) -> String {
+    if let Some(origin) = row.file_origin {
+        let label = file_origin_label(origin);
+        return if let Some(proof) = &row.shortcut_proof {
+            format!(
+                "{label} · {} · метка изменения {}",
+                shortcut_source_label(proof.source),
+                filetime_label(proof.last_write)
+            )
+        } else {
+            label.to_owned()
+        };
+    }
     let label = if row.origins.is_empty() {
         source_label(row.source).to_owned()
     } else {
@@ -729,6 +923,8 @@ fn row_data(row: &EvidenceGraphRow) -> EvidenceRowData {
                     "{}: {}",
                     if row.kind == EvidenceObjectKind::Directory {
                         "Каталог (контекст)"
+                    } else if row.file_origin == Some(EvidenceFileOrigin::DirectShortcut) {
+                        "Ярлык (.lnk)"
                     } else {
                         "Файл"
                     },
@@ -851,6 +1047,9 @@ fn details_data(
         application: safe_display(&session.binding.target.name).into(),
         scope: scope_label(&session.binding.target.scope).into(),
         identity: match &object.location {
+            ObjectLocation::File {
+                identity: Some(_), ..
+            } if row.shortcut_proof.is_some() => "Физический ID ярлыка и точная литеральная ссылка на наблюдавшийся EXE подтверждены; ярлык не запускался; принадлежность не установлена",
             ObjectLocation::File {
                 identity: Some(_), ..
             } => "Физический идентификатор получен",

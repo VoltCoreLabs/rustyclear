@@ -103,6 +103,8 @@ fn apply_associated(record: &mut InventoryRecord, observed: AssociatedExecutable
         embedded_signature,
         version: observed.version.as_deref().and_then(safe_version),
         source,
+        shortcuts: observed.shortcuts,
+        shortcut_hints_limited: observed.shortcut_hints_limited,
     });
 }
 fn safe_version(text: &str) -> Option<String> {

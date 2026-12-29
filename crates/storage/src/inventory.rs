@@ -8,6 +8,7 @@ pub use details::{
     ObservedExecutable, RegistrationField, RegistrationFieldValue, RegistrationFlag,
     RegistrationMetadata, RegistrationState,
 };
+pub(crate) use details::{ShortcutSourceCount, shortcut_source_counts};
 
 use rusqlite::{Connection, TransactionBehavior, params};
 use rustyclear_domain::{

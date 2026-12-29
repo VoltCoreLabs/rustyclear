@@ -1,5 +1,12 @@
 # Изменения
 
+## 2026-12-29 — F05 C2, независимое согласие на файловую область и v10 direct shortcut provenance (приёмка ожидается)
+
+- Ordinary default file scan сохранён, отдельный ExpandedVerifiedFiles independent from registry mode, exact selected ordinary LocalLow/ProgramData strict root only. Existing authorized F03 refresh retains only actual same selected qualified shortcut source path/FileID/size/write stamp ≤8/64Ki UTF-16 in RAM, full display/consent or all disabled/limit; persisted F03 safe counts/source only, not paths/stamps.
+- Native exact prior own/common default .lnk path, retained selected root Directory/actual FileID+stamp+same selected literal EXE target proof, outside root/competitors, private bounded parser ≤64KiB/link, 16 attempts/1MiB with ≥2 successful proof reads per emitted link, no new menu sweep/COM Resolve/target contents/args/network/exec. Final scope lost invalidates all; valid ordinary omitted links partial.
+- Separate current file scope/suborigin coverage and metadata proof, static inferred exact shortcut relation/unknown ownership. v10 additive immutable file-origin records, explicit older v8/v9 broad-only legacy, no raw payload/operation. Actual isolated v9→v10/shortcut wrong scope/root/counters/cancel/stale/reopen and strict parser fixtures written, own fmt/diff/source review, current Windows CI/native VM/UI pending.
+- D selected MSI component/clients and exact remaining registry/file anchors + inert versioned rules next; F05 not fully accepted and no backup/execution. No actual user reads/writes.
+
 ## 2026-12-29 — F05 C1, точная связь App Paths и v9 provenance (приёмка ожидается)
 
 - Ordinary Quick default и отдельный ExpandedRegistry consent/mode, exact selected F03 RAM executable path/FileID + current sealed registration/root validation, actual origin status/reason/counters and inferred graph. Только один proven App Paths shared hive basename leaf + literal exact DOS UTF-16 case REG_SZ Default match (optional verbatim prefix strip), positive even bounded pair key/default metadata with ≥2 actual successful proof reads, no siblings, no PATH, no arbitrary raw selected values. Остальные origins explicit unavailable/no exact anchor, Environment NotRun.

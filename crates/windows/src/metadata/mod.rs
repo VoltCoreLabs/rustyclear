@@ -9,7 +9,9 @@ mod qualify;
 mod supplement;
 #[cfg(windows)]
 mod trust;
-use rustyclear_domain::{Application, Architecture, FileIdentity, SignatureStatus, WindowsText};
+use rustyclear_domain::{
+    Application, Architecture, EvidenceShortcutHint, FileIdentity, SignatureStatus, WindowsText,
+};
 use std::{
     collections::VecDeque,
     fmt,
@@ -80,6 +82,10 @@ pub struct BinaryEvidence {
     pub embedded_signature: EmbeddedSignature,
     pub version: Option<String>,
     pub provenance: AssociationSource,
+    /// Existing refresh-only exact shortcut proof hints. No raw bytes or
+    /// target command is retained; not a persisted inventory field.
+    pub shortcuts: Vec<EvidenceShortcutHint>,
+    pub shortcut_hints_limited: bool,
 }
 pub type AssociatedExecutable = BinaryEvidence;
 
@@ -105,6 +111,8 @@ pub struct SupplementalCoverage {
 struct SupplementalLink {
     source: AssociationSource,
     target: WindowsText,
+    shortcut: Option<EvidenceShortcutHint>,
+    shortcut_limited: bool,
 }
 
 #[derive(Default)]
@@ -372,6 +380,13 @@ pub fn inspect_registered_icon(
 ) -> Result<Option<RegisteredIconEvidence>, MetadataError> {
     load_registered_icon(application, reference, &mut IconCache::new())
         .map(|result| result.map(|image| (*image).clone()))
+}
+
+/// Strict direct LinkInfo proof subset, never Shell Link resolution.
+/// Only used by the exact consent-bound C2 worker on its held .lnk file.
+#[cfg(windows)]
+pub(crate) fn strict_shortcut_target(bytes: &[u8]) -> Option<WindowsText> {
+    supplement::strict_shortcut_target(bytes)
 }
 
 #[cfg(windows)]

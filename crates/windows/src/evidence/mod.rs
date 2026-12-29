@@ -1,6 +1,7 @@
-//! Explicit selected-app metadata scan. No content reads except transient exact
-//! registration InstallLocation / exact App Paths default proof. No arbitrary
-//! roots, writes, execution, raw retention or backup.
+//! Explicit selected-app read-only evidence. Content exceptions are transient
+//! exact registration InstallLocation / App Paths default and separately
+//! consented, exact bounded .lnk payload proof; no unrelated file content,
+//! arbitrary roots, writes, execution, raw persistence or backup.
 use rustyclear_domain::{EvidenceNativeEvent, EvidenceNativeSummary, EvidenceScanScope};
 use std::{ops::ControlFlow, sync::atomic::AtomicBool, time::Instant};
 #[cfg(windows)]
@@ -17,6 +18,8 @@ mod registry;
 mod relative;
 #[cfg(windows)]
 mod scope;
+#[cfg(windows)]
+mod shortcuts;
 
 /// The supplied catalog scope is only a request. Native checks re-establish
 /// actual own/machine registration and exact declared root before any tree walk.
@@ -29,27 +32,29 @@ pub fn scan_selected_app(
     emit: impl FnMut(EvidenceNativeEvent) -> ControlFlow<()>,
 ) -> EvidenceNativeSummary {
     use rustyclear_domain::{
-        EvidenceCoverageStatus as Status, EvidenceOrigin as Origin, EvidenceOriginReason as Reason,
-        EvidenceScanMode as Mode, EvidenceSourceKind as Source,
+        EvidenceCoverageStatus as Status, EvidenceFileOrigin as FileOrigin, EvidenceFileScope,
+        EvidenceOrigin as Origin, EvidenceOriginReason as Reason, EvidenceScanMode as Mode,
+        EvidenceSourceKind as Source,
     };
     let mode = request.mode;
+    let file_scope = request.file_scope;
     if cancel.load(std::sync::atomic::Ordering::Acquire) {
-        return limits::cancelled(mode);
+        return limits::cancelled(mode, file_scope);
     }
     if Instant::now() >= binding_deadline {
-        return limits::expired_binding(mode);
+        return limits::expired_binding(mode, file_scope);
     }
     let owner = scope::verify_owner(request);
     if cancel.load(std::sync::atomic::Ordering::Acquire) {
-        return limits::cancelled(mode);
+        return limits::cancelled(mode, file_scope);
     }
     if Instant::now() >= binding_deadline {
-        return limits::expired_binding(mode);
+        return limits::expired_binding(mode, file_scope);
     }
     let Some(owner) = owner else {
-        return limits::unavailable(mode);
+        return limits::unavailable(mode, file_scope);
     };
-    let mut scan = limits::Scan::new(cancel, binding_deadline, mode, emit);
+    let mut scan = limits::Scan::new(cancel, binding_deadline, mode, file_scope, emit);
     if scan.begin(Source::Registration) {
         let registrations = registry::scan(request, &mut scan);
         scan.end_origin(
@@ -82,16 +87,67 @@ pub fn scan_selected_app(
         };
         scan.end(Source::Registration, group_status);
         if scan.begin(Source::InstallTree) {
-            let status = if registrations.root_confirmed {
+            let (tree_status, held_tree) = if registrations.root_confirmed {
                 files::scan(request, &owner, &mut scan)
             } else {
+                let _ = scan.begin_file_origin(FileOrigin::StandardInstallRoot);
                 scan.issue(Source::InstallTree);
-                Status::Unavailable
+                (Status::Unavailable, None)
+            };
+            scan.end_file_origin(tree_status, reason_for(tree_status));
+            let status = if file_scope == EvidenceFileScope::ExpandedVerifiedFiles {
+                let (shortcut_status, reason) =
+                    if scan.begin_file_origin(FileOrigin::DirectShortcut) {
+                        shortcuts::scan(
+                            request,
+                            &owner,
+                            registrations.root_confirmed,
+                            held_tree.as_ref(),
+                            &mut scan,
+                        )
+                    } else {
+                        (Status::Partial, Reason::ScopeUnavailable)
+                    };
+                scan.end_file_origin(shortcut_status, reason);
+                // Keep the exact tree binding alive across the additional
+                // requested origin and its progress callbacks. Never reopen
+                // a replaced selected root to validate an earlier tree batch.
+                if let Some(tree) = held_tree.as_ref()
+                    && !tree.binding_still_current(request, &mut scan)
+                {
+                    scan.invalidate_binding(Source::InstallTree);
+                }
+                if tree_status == Status::Truncated || shortcut_status == Status::Truncated {
+                    Status::Truncated
+                } else if tree_status == Status::Unavailable
+                    && shortcut_status == Status::Unavailable
+                {
+                    Status::Unavailable
+                } else if tree_status == Status::Complete && shortcut_status == Status::Complete {
+                    Status::Complete
+                } else {
+                    Status::Partial
+                }
+            } else {
+                tree_status
             };
             scan.end(Source::InstallTree, status);
         }
     }
     scan.summary()
+}
+#[cfg(windows)]
+fn reason_for(
+    status: rustyclear_domain::EvidenceCoverageStatus,
+) -> rustyclear_domain::EvidenceOriginReason {
+    use rustyclear_domain::{EvidenceCoverageStatus as S, EvidenceOriginReason as R};
+    match status {
+        S::Complete => R::Completed,
+        S::Truncated => R::Limit,
+        S::Cancelled => R::Cancelled,
+        S::NotRun => R::NotRequested,
+        _ => R::ScopeUnavailable,
+    }
 }
 #[cfg(not(windows))]
 pub fn scan_selected_app(
@@ -101,11 +157,41 @@ pub fn scan_selected_app(
     _: impl FnMut(EvidenceNativeEvent) -> ControlFlow<()>,
 ) -> EvidenceNativeSummary {
     use rustyclear_domain::{
-        EvidenceCoverage, EvidenceCoverageStatus, EvidenceOrigin, EvidenceOriginCoverage,
-        EvidenceOriginReason, EvidenceSourceKind,
+        EvidenceCoverage, EvidenceCoverageStatus, EvidenceFileOrigin, EvidenceFileOriginCoverage,
+        EvidenceOrigin, EvidenceOriginCoverage, EvidenceOriginReason, EvidenceSourceKind,
     };
     EvidenceNativeSummary {
         binding_invalidated: false,
+        file_origin_coverage: request
+            .file_scope
+            .origins()
+            .iter()
+            .map(|&origin| {
+                let requested = matches!(
+                    origin,
+                    EvidenceFileOrigin::StandardInstallRoot | EvidenceFileOrigin::DirectShortcut
+                );
+                EvidenceFileOriginCoverage {
+                    origin,
+                    status: if requested {
+                        EvidenceCoverageStatus::Unavailable
+                    } else {
+                        EvidenceCoverageStatus::NotRun
+                    },
+                    reason: if requested {
+                        EvidenceOriginReason::Unsupported
+                    } else {
+                        EvidenceOriginReason::NotRequested
+                    },
+                    observed: 0,
+                    emitted: 0,
+                    skipped: 0,
+                    issues: (origin == EvidenceFileOrigin::StandardInstallRoot) as u32,
+                    link_reads: 0,
+                    link_bytes_read: 0,
+                }
+            })
+            .collect(),
         origin_coverage: request
             .mode
             .origins()

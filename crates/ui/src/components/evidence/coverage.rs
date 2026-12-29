@@ -87,6 +87,10 @@ pub struct EvidenceCoverageRow {
     /// Only actual recorded proof-read counters; never raw values or contents.
     pub raw_value_reads: Option<u32>,
     pub raw_bytes_read: Option<u64>,
+    /// Actual bounded file-link proof reads, independent of registry value
+    /// reads and candidate counts. May include revalidation of the same link.
+    pub link_reads: Option<u32>,
+    pub link_bytes_read: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,7 +187,7 @@ pub fn evidence_coverage(rows: &[EvidenceCoverageRow], palette: Palette) -> Div 
     let limit = 32;
     let panel = section("Покрытие источников", palette)
         .child(TextStyle::Caption.apply(div().whitespace_normal().text_color(palette.color(C::TextSecondary)).child(
-            "Отражаются только выбранные источники. Завершение обхода не доказывает покрытие иных каталогов, реестра или профилей. Для проверки точной ссылки могут быть прочитаны значения; отображаются только фактические счётчики, а не содержимое.",
+            "Каждая строка описывает только выбранный источник или файловую подобласть. Завершение одной проверки не доказывает покрытие других каталогов, реестра или профилей. Чтения значений реестра и файлов ярлыков учитываются отдельно; показаны только фактические счётчики, а не содержимое.",
         )));
     if rows.is_empty() {
         return panel.child(
@@ -194,59 +198,65 @@ pub fn evidence_coverage(rows: &[EvidenceCoverageRow], palette: Palette) -> Div 
             ),
         );
     }
-    let panel = panel.children(rows.iter().take(limit).map(|row| {
-        let line = div()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(Spacing::S4.px())
-            .rounded(Radius::Small.px())
-            .bg(palette.color(C::SurfaceSubtle))
-            .p(Spacing::S8.px())
-            .child(
-                TextStyle::BodyEmphasis.apply(div().whitespace_normal().child(row.source.clone())),
-            )
-            .child(
-                TextStyle::Caption.apply(
-                    div()
-                        .text_color(palette.color(row.status.color()))
-                        .whitespace_normal()
-                        .child(row.status.label()),
-                ),
-            );
-        let mut line = line;
-        if let Some(reason) = row.reason {
-            line =
-                line.child(TextStyle::Body.apply(div().whitespace_normal().child(reason.label())));
-        }
-        if row.status != EvidenceCoverageStatus::NotRun {
-            line = line.child(
-                TextStyle::Caption.apply(div().whitespace_normal().child(format!(
-                    "Просмотрено: {} · принято: {} · пропущено: {} · проблем: {}",
-                    row.observed, row.emitted, row.skipped, row.issues,
-                ))),
-            );
-        }
-        if let Some(reads) = row.raw_value_reads {
-            line = line.child(
-                TextStyle::Caption.apply(
-                    div()
-                        .whitespace_normal()
-                        .child(format!("Прочитано значений для проверки ссылки: {reads}")),
-                ),
-            );
-        }
-        if let Some(bytes) = row.raw_bytes_read {
-            line = line.child(
-                TextStyle::Caption.apply(
-                    div()
-                        .whitespace_normal()
-                        .child(format!("Прочитано байт для проверки ссылки: {bytes}")),
-                ),
-            );
-        }
-        line
-    }));
+    let panel =
+        panel.children(rows.iter().take(limit).map(|row| {
+            let line = div()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(Spacing::S4.px())
+                .rounded(Radius::Small.px())
+                .bg(palette.color(C::SurfaceSubtle))
+                .p(Spacing::S8.px())
+                .child(
+                    TextStyle::BodyEmphasis
+                        .apply(div().whitespace_normal().child(row.source.clone())),
+                )
+                .child(
+                    TextStyle::Caption.apply(
+                        div()
+                            .text_color(palette.color(row.status.color()))
+                            .whitespace_normal()
+                            .child(row.status.label()),
+                    ),
+                );
+            let mut line = line;
+            if let Some(reason) = row.reason {
+                line = line
+                    .child(TextStyle::Body.apply(div().whitespace_normal().child(reason.label())));
+            }
+            if row.status != EvidenceCoverageStatus::NotRun {
+                line = line.child(TextStyle::Caption.apply(div().whitespace_normal().child(
+                    format!(
+                        "Просмотрено: {} · принято: {} · пропущено: {} · проблем: {}",
+                        row.observed, row.emitted, row.skipped, row.issues,
+                    ),
+                )));
+            }
+            if let Some(reads) = row.raw_value_reads {
+                line = line.child(TextStyle::Caption.apply(div().whitespace_normal().child(
+                    format!("Прочитано значений реестра для проверки ссылки: {reads}"),
+                )));
+            }
+            if let Some(bytes) = row.raw_bytes_read {
+                line = line.child(TextStyle::Caption.apply(div().whitespace_normal().child(
+                    format!("Прочитано байт значений реестра для проверки ссылки: {bytes}"),
+                )));
+            }
+            if let Some(reads) = row.link_reads {
+                line = line.child(TextStyle::Caption.apply(div().whitespace_normal().child(
+                    format!(
+                        "Проверочных чтений файлов ярлыков (включая повторную проверку): {reads}"
+                    ),
+                )));
+            }
+            if let Some(bytes) = row.link_bytes_read {
+                line = line.child(TextStyle::Caption.apply(div().whitespace_normal().child(
+                    format!("Прочитано байт файлов ярлыков при проверке: {bytes}"),
+                )));
+            }
+            line
+        }));
     if rows.len() > limit {
         panel.child(notice(
             "Покрытие показано частично",

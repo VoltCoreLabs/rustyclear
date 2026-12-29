@@ -12,6 +12,9 @@ use std::collections::HashSet;
 pub const MAX_EVIDENCE_OBJECTS: usize = 5_000;
 pub const MAX_EVIDENCE_COMPETING_ROOTS: usize = 512;
 pub const MAX_EVIDENCE_PATH_UNITS: usize = 4 * 1024 * 1024;
+pub const MAX_EVIDENCE_SHORTCUT_HINTS: usize = 8;
+pub const MAX_EVIDENCE_SHORTCUT_PATH_UNITS: usize = 64 * 1024;
+pub const MAX_EVIDENCE_SHORTCUT_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone)]
 pub struct EvidenceDeclaredRoot {
@@ -32,25 +35,168 @@ pub enum EvidenceScanMode {
     ExpandedRegistry,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceFileScope {
+    InstallTreeOnly,
+    ExpandedVerifiedFiles,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum EvidenceFileOrigin {
+    StandardInstallRoot = 1,
+    SelectedLocalLowRoot,
+    SelectedProgramDataRoot,
+    DirectShortcut,
+}
+impl EvidenceFileOrigin {
+    pub const ALL: [Self; 4] = [
+        Self::StandardInstallRoot,
+        Self::SelectedLocalLowRoot,
+        Self::SelectedProgramDataRoot,
+        Self::DirectShortcut,
+    ];
+}
+impl EvidenceFileScope {
+    pub const fn origins(self) -> &'static [EvidenceFileOrigin] {
+        match self {
+            Self::InstallTreeOnly => &[EvidenceFileOrigin::StandardInstallRoot],
+            Self::ExpandedVerifiedFiles => &EvidenceFileOrigin::ALL,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum EvidenceShortcutSource {
+    StartMenuCurrentUser = 1,
+    StartMenuCommon,
+    DesktopCurrentUser,
+    DesktopCommon,
+}
+impl EvidenceShortcutSource {
+    pub const ALL: [Self; 4] = [
+        Self::StartMenuCurrentUser,
+        Self::StartMenuCommon,
+        Self::DesktopCurrentUser,
+        Self::DesktopCommon,
+    ];
+    pub fn matches_scope(self, scope: &ApplicationScope) -> bool {
+        matches!(
+            (self, scope),
+            (
+                Self::StartMenuCurrentUser | Self::DesktopCurrentUser,
+                ApplicationScope::User(_)
+            ) | (
+                Self::StartMenuCommon | Self::DesktopCommon,
+                ApplicationScope::Machine
+            )
+        )
+    }
+}
+/// Exact prior qualified F03 shortcut source, live RAM only. Not a raw shortcut
+/// payload, guessed path, newly discovered target, or persisted authority.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EvidenceShortcutHint {
+    pub source: EvidenceShortcutSource,
+    pub path: WindowsText,
+    pub identity: FileIdentity,
+    pub logical_bytes: u64,
+    pub last_write: u64,
+}
+impl EvidenceShortcutHint {
+    pub fn validate(&self) -> Result<(), DomainError> {
+        if self.identity.file_id == [0; 16]
+            || self.last_write == 0
+            || !(1..=MAX_EVIDENCE_SHORTCUT_BYTES).contains(&self.logical_bytes)
+            || !shortcut_path_suffix(&self.path)
+        {
+            return Err(DomainError::InvalidMetadata);
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceShortcutProof {
+    pub source: EvidenceShortcutSource,
+    pub last_write: u64,
+    pub target_identity: FileIdentity,
+}
+fn shortcut_path_suffix(path: &WindowsText) -> bool {
+    let wide = path.as_wide();
+    let suffix = wide.get(wide.len().saturating_sub(4)..).unwrap_or_default();
+    suffix.len() == 4
+        && suffix
+            .iter()
+            .zip([46u16, 108, 110, 107])
+            .all(|(&actual, expected)| {
+                actual == expected || ((97..=122).contains(&expected) && actual == expected - 32)
+            })
+}
+pub fn validate_shortcut_hints(
+    hints: &[EvidenceShortcutHint],
+    limited: bool,
+    scope: &ApplicationScope,
+) -> Result<(), DomainError> {
+    if hints.len() > MAX_EVIDENCE_SHORTCUT_HINTS
+        || limited && !hints.is_empty()
+        || hints
+            .iter()
+            .map(|hint| hint.path.as_wide().len())
+            .sum::<usize>()
+            > MAX_EVIDENCE_SHORTCUT_PATH_UNITS
+    {
+        return Err(DomainError::InvalidMetadata);
+    }
+    let mut paths = HashSet::new();
+    let mut identities = HashSet::new();
+    for hint in hints {
+        hint.validate()?;
+        if !hint.source.matches_scope(scope)
+            || !paths.insert(&hint.path)
+            || !identities.insert(hint.identity)
+        {
+            return Err(DomainError::InvalidMetadata);
+        }
+    }
+    Ok(())
+}
+
 /// The native adapter must independently verify a declared root and the exact
 /// currently installed registration. Competing roots are conservative exclusions,
 /// never new roots to inspect or proof of ownership.
 #[derive(Clone)]
 pub struct EvidenceScanScope {
     pub mode: EvidenceScanMode,
+    pub file_scope: EvidenceFileScope,
     pub application: Application,
     pub registrations: Vec<IdentityKey>,
     pub competing_roots: Vec<WindowsText>,
     pub executable_hint: Option<EvidenceExecutableHint>,
+    pub shortcut_hints: Vec<EvidenceShortcutHint>,
+    pub shortcut_hints_limited: bool,
 }
 impl EvidenceScanScope {
     pub fn validate(&self) -> Result<(), DomainError> {
         self.application.validate()?;
         if self.executable_hint.as_ref().is_some_and(|hint| {
-            self.mode != EvidenceScanMode::ExpandedRegistry
+            (self.mode != EvidenceScanMode::ExpandedRegistry
+                && self.file_scope != EvidenceFileScope::ExpandedVerifiedFiles)
                 || hint.identity.file_id == [0; 16]
                 || self.application.install_location.is_none()
         }) {
+            return Err(DomainError::InvalidMetadata);
+        }
+        validate_shortcut_hints(
+            &self.shortcut_hints,
+            self.shortcut_hints_limited,
+            &self.application.scope,
+        )?;
+        if (self.file_scope == EvidenceFileScope::InstallTreeOnly
+            && (!self.shortcut_hints.is_empty() || self.shortcut_hints_limited))
+            || (!self.shortcut_hints.is_empty() && self.executable_hint.is_none())
+        {
             return Err(DomainError::InvalidMetadata);
         }
         if !matches!(
@@ -448,10 +594,215 @@ pub fn validate_app_paths_pair(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceFileOriginCoverage {
+    pub origin: EvidenceFileOrigin,
+    pub status: EvidenceCoverageStatus,
+    pub reason: EvidenceOriginReason,
+    pub observed: u32,
+    pub emitted: u32,
+    pub skipped: u32,
+    pub issues: u32,
+    /// Successful complete bounded shortcut payload reads for actual proof only.
+    pub link_reads: u32,
+    pub link_bytes_read: u64,
+}
+impl EvidenceFileOriginCoverage {
+    pub fn validate(&self) -> Result<(), DomainError> {
+        EvidenceCoverage {
+            source: EvidenceSourceKind::InstallTree,
+            status: self.status,
+            observed: self.observed,
+            emitted: self.emitted,
+            skipped: self.skipped,
+            issues: self.issues,
+        }
+        .validate()?;
+        if self.link_reads > 16
+            || self.link_bytes_read > 16 * MAX_EVIDENCE_SHORTCUT_BYTES
+            || self.link_bytes_read > u64::from(self.link_reads) * MAX_EVIDENCE_SHORTCUT_BYTES
+            || (self.origin != EvidenceFileOrigin::DirectShortcut
+                && (self.link_reads != 0 || self.link_bytes_read != 0))
+            || (self.status == EvidenceCoverageStatus::Complete
+                && self.reason != EvidenceOriginReason::Completed)
+            || (self.reason == EvidenceOriginReason::Completed
+                && self.status != EvidenceCoverageStatus::Complete)
+            || (self.reason == EvidenceOriginReason::NotRequested
+                && (self.status != EvidenceCoverageStatus::NotRun || self.issues != 0))
+            || (self.origin == EvidenceFileOrigin::DirectShortcut
+                && self.emitted > 0
+                && !matches!(
+                    (self.status, self.reason),
+                    (
+                        EvidenceCoverageStatus::Complete,
+                        EvidenceOriginReason::Completed
+                    ) | (
+                        EvidenceCoverageStatus::Partial,
+                        EvidenceOriginReason::ReferenceMismatch
+                            | EvidenceOriginReason::ScopeUnavailable
+                            | EvidenceOriginReason::AccessDenied
+                            | EvidenceOriginReason::Limit
+                            | EvidenceOriginReason::Changed
+                            | EvidenceOriginReason::Invalidated
+                    ) | (
+                        EvidenceCoverageStatus::Truncated,
+                        EvidenceOriginReason::Limit
+                    ) | (
+                        EvidenceCoverageStatus::Cancelled,
+                        EvidenceOriginReason::Cancelled
+                    )
+                ))
+            || (self.origin == EvidenceFileOrigin::DirectShortcut
+                && self.status == EvidenceCoverageStatus::Complete
+                && self.emitted == 0)
+            || (self.status == EvidenceCoverageStatus::NotRun
+                && (self.link_reads != 0 || self.link_bytes_read != 0))
+        {
+            return Err(DomainError::InvalidMetadata);
+        }
+        Ok(())
+    }
+}
+pub fn validate_file_origin_rollup(
+    scope: EvidenceFileScope,
+    origins: &[EvidenceFileOriginCoverage],
+    broad: &EvidenceOriginCoverage,
+) -> Result<(), DomainError> {
+    if broad.origin != EvidenceOrigin::InstallTree || origins.len() != scope.origins().len() {
+        return Err(DomainError::InvalidMetadata);
+    }
+    let mut seen = HashSet::new();
+    let mut counts = [0u64; 4];
+    let mut selected_roots = 0u32;
+    let mut actual_root = false;
+    let mut shortcuts_emitted = false;
+    for origin in origins {
+        origin.validate()?;
+        // This rollup is for finished records, not transient native progress.
+        if matches!(
+            origin.reason,
+            EvidenceOriginReason::Invalidated | EvidenceOriginReason::Cancelled
+        ) || origin.status == EvidenceCoverageStatus::Cancelled
+        {
+            return Err(DomainError::InvalidMetadata);
+        }
+        if !scope.origins().contains(&origin.origin) || !seen.insert(origin.origin) {
+            return Err(DomainError::InvalidMetadata);
+        }
+        if origin.origin != EvidenceFileOrigin::DirectShortcut
+            && !(origin.status == EvidenceCoverageStatus::NotRun
+                && origin.reason == EvidenceOriginReason::NotRequested)
+        {
+            selected_roots += 1;
+            actual_root = matches!(
+                origin.status,
+                EvidenceCoverageStatus::Complete
+                    | EvidenceCoverageStatus::Partial
+                    | EvidenceCoverageStatus::Truncated
+            ) && origin.observed > 0
+                && origin.emitted > 0;
+        }
+        if origin.origin == EvidenceFileOrigin::DirectShortcut && origin.emitted > 0 {
+            shortcuts_emitted = true;
+        }
+        let exempt = scope == EvidenceFileScope::ExpandedVerifiedFiles
+            && origin.origin != EvidenceFileOrigin::DirectShortcut
+            && origin.status == EvidenceCoverageStatus::NotRun
+            && origin.reason == EvidenceOriginReason::NotRequested;
+        if broad.status == EvidenceCoverageStatus::Complete
+            && origin.status != EvidenceCoverageStatus::Complete
+            && !exempt
+        {
+            return Err(DomainError::InvalidMetadata);
+        }
+        counts[0] += u64::from(origin.observed);
+        counts[1] += u64::from(origin.emitted);
+        counts[2] += u64::from(origin.skipped);
+        counts[3] += u64::from(origin.issues);
+    }
+    if selected_roots > 1
+        || (broad.status == EvidenceCoverageStatus::Complete && selected_roots != 1)
+        || (shortcuts_emitted && (selected_roots != 1 || !actual_root))
+        || counts
+            != [
+                u64::from(broad.observed),
+                u64::from(broad.emitted),
+                u64::from(broad.skipped),
+                u64::from(broad.issues),
+            ]
+    {
+        return Err(DomainError::InvalidMetadata);
+    }
+    Ok(())
+}
+pub fn validate_file_origin_scope(
+    scope: &ApplicationScope,
+    origins: &[EvidenceFileOriginCoverage],
+) -> Result<(), DomainError> {
+    for origin in origins {
+        if origin.status == EvidenceCoverageStatus::NotRun
+            && origin.reason == EvidenceOriginReason::NotRequested
+        {
+            continue;
+        }
+        if (origin.origin == EvidenceFileOrigin::SelectedLocalLowRoot
+            && !matches!(scope, ApplicationScope::User(_)))
+            || (origin.origin == EvidenceFileOrigin::SelectedProgramDataRoot
+                && *scope != ApplicationScope::Machine)
+        {
+            return Err(DomainError::ScopeMismatch);
+        }
+    }
+    Ok(())
+}
+pub fn validate_shortcut_observations(
+    rows: &[&EvidenceGraphRow],
+    coverage: &EvidenceFileOriginCoverage,
+    scope: Option<&ApplicationScope>,
+) -> Result<(), DomainError> {
+    if coverage.origin != EvidenceFileOrigin::DirectShortcut
+        || matches!(
+            coverage.reason,
+            EvidenceOriginReason::Invalidated | EvidenceOriginReason::Cancelled
+        )
+        || coverage.status == EvidenceCoverageStatus::Cancelled
+        || coverage.emitted as usize != rows.len()
+        || rows.len() > MAX_EVIDENCE_SHORTCUT_HINTS
+    {
+        return Err(DomainError::InvalidMetadata);
+    }
+    let mut bytes = 0u64;
+    let mut target = None;
+    for row in rows {
+        let proof = row.shortcut_proof.ok_or(DomainError::InvalidMetadata)?;
+        if row.file_origin != Some(EvidenceFileOrigin::DirectShortcut)
+            || scope.is_some_and(|scope| !proof.source.matches_scope(scope))
+            || target.is_some_and(|target| target != proof.target_identity)
+        {
+            return Err(DomainError::InvalidMetadata);
+        }
+        target = Some(proof.target_identity);
+        bytes = bytes
+            .checked_add(
+                row.candidate
+                    .object
+                    .snapshot
+                    .logical_bytes
+                    .ok_or(DomainError::InvalidMetadata)?,
+            )
+            .ok_or(DomainError::InvalidMetadata)?;
+    }
+    if (coverage.link_reads as usize) < rows.len() * 2 || coverage.link_bytes_read < bytes * 2 {
+        return Err(DomainError::InvalidMetadata);
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum EvidenceProgress {
     Group(EvidenceCoverage),
     Origin(EvidenceOriginCoverage),
+    FileOrigin(EvidenceFileOriginCoverage),
 }
 
 /// No path/content-bearing Debug formatting; raw registry bytes or file
@@ -465,15 +816,19 @@ pub struct EvidenceNativeObject {
     pub origins: Vec<EvidenceOrigin>,
     pub registry_proof: Option<RegistryLinkProof>,
     pub value_read: Option<EvidenceValueRead>,
+    pub file_origin: Option<EvidenceFileOrigin>,
+    pub shortcut_proof: Option<EvidenceShortcutProof>,
 }
 pub enum EvidenceNativeEvent {
     Progress(EvidenceCoverage),
     OriginProgress(EvidenceOriginCoverage),
+    FileOriginProgress(EvidenceFileOriginCoverage),
     Batch(Vec<EvidenceNativeObject>),
 }
 pub struct EvidenceNativeSummary {
     pub coverage: Vec<EvidenceCoverage>,
     pub origin_coverage: Vec<EvidenceOriginCoverage>,
+    pub file_origin_coverage: Vec<EvidenceFileOriginCoverage>,
     /// Final exact selected registration/root proof no longer holds. All
     /// observations must be discarded, not persisted as ordinary Partial.
     pub binding_invalidated: bool,
@@ -495,7 +850,60 @@ impl EvidenceNativeObject {
             self.registry_proof,
             self.value_read,
             false,
+        )?;
+        validate_file_provenance(
+            self.source,
+            self.kind,
+            &self.location,
+            &self.snapshot,
+            self.link_count,
+            (self.file_origin, self.shortcut_proof),
+            false,
         )
+    }
+}
+fn validate_file_provenance(
+    source: EvidenceSourceKind,
+    kind: EvidenceObjectKind,
+    location: &ObjectLocation,
+    snapshot: &ObjectSnapshot,
+    links: Option<u32>,
+    provenance: (Option<EvidenceFileOrigin>, Option<EvidenceShortcutProof>),
+    legacy: bool,
+) -> Result<(), DomainError> {
+    let (origin, proof) = provenance;
+    let valid = match (source, origin, proof) {
+        (EvidenceSourceKind::Registration, None, None) => true,
+        (EvidenceSourceKind::InstallTree, None, None) => legacy,
+        (
+            EvidenceSourceKind::InstallTree,
+            Some(EvidenceFileOrigin::DirectShortcut),
+            Some(proof),
+        ) => {
+            kind == EvidenceObjectKind::File
+                && links == Some(1)
+                && proof.last_write != 0
+                && proof.target_identity.file_id != [0; 16]
+                && snapshot
+                    .logical_bytes
+                    .is_some_and(|bytes| (1..=MAX_EVIDENCE_SHORTCUT_BYTES).contains(&bytes))
+                && matches!(location,ObjectLocation::File{path,..} if shortcut_path_suffix(path))
+        }
+        (
+            EvidenceSourceKind::InstallTree,
+            Some(
+                EvidenceFileOrigin::StandardInstallRoot
+                | EvidenceFileOrigin::SelectedLocalLowRoot
+                | EvidenceFileOrigin::SelectedProgramDataRoot,
+            ),
+            None,
+        ) => true,
+        _ => false,
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(DomainError::InvalidMetadata)
     }
 }
 
@@ -633,6 +1041,7 @@ pub struct EvidenceOwnerEdge {
 pub enum EvidenceFactReason {
     ExactRegistration,
     ExactExecutableRegistryReference,
+    ExactShortcutReference,
     DeclaredInstallRoot,
     PhysicalFileId,
     OtherDeclaredRoot,
@@ -644,9 +1053,10 @@ pub enum EvidenceFactReason {
     DirectoryContext,
 }
 impl EvidenceFactReason {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::ExactRegistration,
         Self::ExactExecutableRegistryReference,
+        Self::ExactShortcutReference,
         Self::DeclaredInstallRoot,
         Self::PhysicalFileId,
         Self::OtherDeclaredRoot,
@@ -663,6 +1073,12 @@ impl EvidenceFactReason {
         use EvidencePolarity as P;
         use EvidenceSource as S;
         let (source, kind, polarity, explanation) = match self {
+            ExactShortcutReference => (
+                S::Filesystem,
+                K::InstallationLocation,
+                P::Positive,
+                "Точный наблюдаемый ярлык связан с физически проверенным исполняемым файлом; принадлежность не установлена.",
+            ),
             ExactExecutableRegistryReference => (
                 S::Registry,
                 K::InstallationLocation,
@@ -755,6 +1171,8 @@ pub struct EvidenceGraphRow {
     pub origins: Vec<EvidenceOrigin>,
     pub registry_proof: Option<RegistryLinkProof>,
     pub value_read: Option<EvidenceValueRead>,
+    pub file_origin: Option<EvidenceFileOrigin>,
+    pub shortcut_proof: Option<EvidenceShortcutProof>,
 }
 impl EvidenceGraphRow {
     pub fn validate(&self, selected: ApplicationId) -> Result<(), DomainError> {
@@ -777,6 +1195,15 @@ impl EvidenceGraphRow {
             self.value_read,
             true,
         )?;
+        validate_file_provenance(
+            self.source,
+            self.kind,
+            &self.candidate.object.location,
+            &self.candidate.object.snapshot,
+            self.link_count,
+            (self.file_origin, self.shortcut_proof),
+            true,
+        )?;
         let mut owners = HashSet::new();
         let at = self.candidate.object.snapshot.observed_at;
         let has = |reason: EvidenceFactReason| self.candidate.evidence.contains(&reason.fact(at));
@@ -791,8 +1218,13 @@ impl EvidenceGraphRow {
         };
         let association = match self.source {
             EvidenceSourceKind::InstallTree => {
-                has(EvidenceFactReason::DeclaredInstallRoot)
-                    && has(EvidenceFactReason::PhysicalFileId)
+                has(EvidenceFactReason::PhysicalFileId)
+                    && if self.file_origin == Some(EvidenceFileOrigin::DirectShortcut) {
+                        has(EvidenceFactReason::ExactShortcutReference)
+                            && !has(EvidenceFactReason::DeclaredInstallRoot)
+                    } else {
+                        has(EvidenceFactReason::DeclaredInstallRoot)
+                    }
             }
             EvidenceSourceKind::Registration => {
                 if self.registry_proof == Some(RegistryLinkProof::ExactExecutableReference) {
@@ -819,6 +1251,8 @@ impl EvidenceGraphRow {
             || self.candidate.category != crate::DataCategory::Unknown
             || self.candidate.confidence.get() > confidence_limit
             || !association
+            || has(EvidenceFactReason::ExactShortcutReference)
+                != (self.file_origin == Some(EvidenceFileOrigin::DirectShortcut))
             || has(EvidenceFactReason::ExactExecutableRegistryReference)
                 != (self.registry_proof == Some(RegistryLinkProof::ExactExecutableReference))
             || (self.registry_proof == Some(RegistryLinkProof::ExactExecutableReference)
@@ -885,10 +1319,12 @@ pub struct EvidenceScanResult {
     pub id: EvidenceScanId,
     pub application_id: ApplicationId,
     pub mode: EvidenceScanMode,
+    pub file_scope: EvidenceFileScope,
     pub started_at: TimestampMs,
     pub finished_at: TimestampMs,
     pub coverage: Vec<EvidenceCoverage>,
     pub origin_coverage: Vec<EvidenceOriginCoverage>,
+    pub file_origin_coverage: Vec<EvidenceFileOriginCoverage>,
     pub rows: Vec<EvidenceGraphRow>,
 }
 impl EvidenceScanResult {
@@ -923,6 +1359,13 @@ impl EvidenceScanResult {
         let mut path_units = 0usize;
         for row in &self.rows {
             row.validate(self.application_id)?;
+            if row.source == EvidenceSourceKind::InstallTree
+                && row
+                    .file_origin
+                    .is_none_or(|origin| !self.file_scope.origins().contains(&origin))
+            {
+                return Err(DomainError::InvalidMetadata);
+            }
             if row.origins.is_empty()
                 || row
                     .origins
@@ -1015,6 +1458,11 @@ impl EvidenceScanResult {
         for entry in &self.origin_coverage {
             entry.validate()?;
             if !self.mode.origins().contains(&entry.origin)
+                || matches!(
+                    entry.reason,
+                    EvidenceOriginReason::Invalidated | EvidenceOriginReason::Cancelled
+                )
+                || entry.status == EvidenceCoverageStatus::Cancelled
                 || !origin_set.insert(entry.origin)
                 || usize::try_from(entry.emitted).ok()
                     != Some(
@@ -1033,6 +1481,49 @@ impl EvidenceScanResult {
         for group in &self.coverage {
             group.validate_origin_rollup(&self.origin_coverage)?;
         }
+        let file_group = self
+            .origin_coverage
+            .iter()
+            .find(|entry| entry.origin == EvidenceOrigin::InstallTree)
+            .ok_or(DomainError::InvalidMetadata)?;
+        validate_file_origin_rollup(self.file_scope, &self.file_origin_coverage, file_group)?;
+        if self
+            .rows
+            .iter()
+            .any(|row| row.file_origin == Some(EvidenceFileOrigin::DirectShortcut))
+        {
+            let first_root = self
+                .rows
+                .iter()
+                .find(|row| {
+                    row.source == EvidenceSourceKind::InstallTree
+                        && row.file_origin != Some(EvidenceFileOrigin::DirectShortcut)
+                })
+                .ok_or(DomainError::InvalidMetadata)?;
+            if first_root.kind != EvidenceObjectKind::Directory || first_root.file_origin.is_none()
+            {
+                return Err(DomainError::InvalidMetadata);
+            }
+        }
+        for origin in &self.file_origin_coverage {
+            if origin.emitted as usize
+                != self
+                    .rows
+                    .iter()
+                    .filter(|row| row.file_origin == Some(origin.origin))
+                    .count()
+            {
+                return Err(DomainError::InvalidMetadata);
+            }
+            if origin.origin == EvidenceFileOrigin::DirectShortcut {
+                let refs: Vec<_> = self
+                    .rows
+                    .iter()
+                    .filter(|row| row.file_origin == Some(origin.origin))
+                    .collect();
+                validate_shortcut_observations(&refs, origin, None)?;
+            }
+        }
         Ok(())
     }
     pub fn cancelled(&self) -> bool {
@@ -1041,6 +1532,10 @@ impl EvidenceScanResult {
             .any(|coverage| coverage.status == EvidenceCoverageStatus::Cancelled)
             || self
                 .origin_coverage
+                .iter()
+                .any(|coverage| coverage.status == EvidenceCoverageStatus::Cancelled)
+            || self
+                .file_origin_coverage
                 .iter()
                 .any(|coverage| coverage.status == EvidenceCoverageStatus::Cancelled)
     }
