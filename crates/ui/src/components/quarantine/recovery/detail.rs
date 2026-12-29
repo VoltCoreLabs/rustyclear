@@ -59,10 +59,10 @@ pub fn recovery_worklist_detail_panel(data: &RecoveryWorklistDetailData, palette
     } else {
         journal = journal.child(fact("Время записи результата", "Не записано", palette));
     }
-    if row.journal == RecoveryJournalOutcome::Skipped {
-        if let Some(reason) = row.skip_reason {
-            journal = journal.child(fact("Записанная причина пропуска", reason.label(), palette));
-        }
+    if row.journal == RecoveryJournalOutcome::Skipped
+        && let Some(reason) = row.skip_reason
+    {
+        journal = journal.child(fact("Записанная причина пропуска", reason.label(), palette));
     }
     if matches!(
         row.journal,
