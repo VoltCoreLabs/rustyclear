@@ -1821,7 +1821,8 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
             .expect("old immutable plan"),
         Some(legacy_plan)
     );
-    let marker:(u8,Option<Vec<u8>>,Option<Vec<u8>>,Option<Vec<u8>>)=db.connection.query_row(
+    type SealMarker = (u8, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>);
+    let marker:SealMarker=db.connection.query_row(
         "SELECT seal_version,digest,application_digest,observation_digest FROM dry_run_review_seals WHERE plan_id=?1 AND revision=1",[legacy.id.to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
     ).expect("explicit unsealed marker");
     assert_eq!(marker, (0, None, None, None));
