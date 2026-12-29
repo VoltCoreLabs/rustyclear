@@ -977,13 +977,12 @@ impl Desktop {
             }
             Command::RulesSelectRevision(generation, revision) => {
                 self.validate_rule_target();
-                if self.rules.select_revision(generation, revision) {
-                    if let Some(focus) = revision
+                if self.rules.select_revision(generation, revision)
+                    && let Some(focus) = revision
                         .checked_sub(1)
                         .and_then(|index| self.rules_revision_focus.get(index as usize))
-                    {
-                        window.focus(focus);
-                    }
+                {
+                    window.focus(focus);
                 }
             }
             Command::RulesConfigure(generation, edit) => {
