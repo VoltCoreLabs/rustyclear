@@ -11,7 +11,7 @@ mod acl;
 #[cfg(all(test, windows))]
 mod fixture;
 #[cfg(windows)]
-mod physical;
+pub(crate) mod physical;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileSecurityError {

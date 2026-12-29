@@ -14,7 +14,7 @@ use crate::{
     review::{ReviewCompletion, ReviewRequest},
 };
 use rustyclear_domain::ThemePreference;
-use rustyclear_storage::{StorageSnapshot, Store};
+use rustyclear_storage::{ProgramTablePreferences, StorageSnapshot, Store};
 use rustyclear_ui::theme::ThemeMode;
 
 const WORKER_ERROR: &str = "Поток локального хранилища недоступен.";
@@ -25,6 +25,10 @@ enum Request {
         generation: u64,
         mode: ThemePreference,
     },
+    SaveLayout {
+        generation: u64,
+        preferences: ProgramTablePreferences,
+    },
     Inventory(CommitRequest),
     Review(ReviewRequest),
 }
@@ -33,6 +37,7 @@ enum Request {
 enum InFlight {
     Snapshot,
     SaveTheme,
+    SaveLayout,
     Inventory(u64),
     Review(u64),
 }
@@ -42,6 +47,7 @@ impl Request {
         match self {
             Self::Snapshot => InFlight::Snapshot,
             Self::SaveTheme { .. } => InFlight::SaveTheme,
+            Self::SaveLayout { .. } => InFlight::SaveLayout,
             Self::Inventory(request) => InFlight::Inventory(request.generation),
             Self::Review(request) => InFlight::Review(request.sequence),
         }
@@ -51,6 +57,10 @@ impl Request {
 enum Outcome {
     Snapshot(Result<StorageSnapshot, String>),
     Saved {
+        generation: u64,
+        result: Result<(), String>,
+    },
+    LayoutSaved {
         generation: u64,
         result: Result<(), String>,
     },
@@ -81,6 +91,16 @@ impl Worker {
                             generation,
                             result: opened.and_then(|db| {
                                 db.save_theme(mode).map_err(|error| error.to_string())
+                            }),
+                        },
+                        Request::SaveLayout {
+                            generation,
+                            preferences,
+                        } => Outcome::LayoutSaved {
+                            generation,
+                            result: opened.and_then(|db| {
+                                db.save_program_table_preferences(&preferences)
+                                    .map_err(|e| e.to_string())
                             }),
                         },
                         Request::Inventory(request) => Outcome::Inventory(CommitResult {
@@ -145,10 +165,19 @@ pub(super) enum ThemeState {
     Error(String),
 }
 
+#[derive(Debug)]
+pub(super) enum LayoutState {
+    Loading,
+    Pending,
+    Saved,
+    Error(String),
+}
 pub(super) struct StorageState {
     pub snapshot: Option<StorageSnapshot>,
     pub read: ReadState,
     pub theme: ThemeState,
+    pub layout: LayoutState,
+    pub loaded_layout: Option<ProgramTablePreferences>,
     pub polling: bool,
     worker: Option<Worker>,
     in_flight: Option<InFlight>,
@@ -159,6 +188,8 @@ pub(super) struct StorageState {
     refresh_queued: bool,
     desired_theme: Option<Request>,
     theme_generation: u64,
+    desired_layout: Option<Request>,
+    layout_generation: u64,
 }
 
 impl StorageState {
@@ -167,6 +198,8 @@ impl StorageState {
             snapshot: None,
             read: ReadState::Loading,
             theme: ThemeState::Loading,
+            layout: LayoutState::Loading,
+            loaded_layout: None,
             polling: false,
             worker: None,
             in_flight: None,
@@ -177,6 +210,8 @@ impl StorageState {
             refresh_queued: false,
             desired_theme: None,
             theme_generation: 0,
+            desired_layout: None,
+            layout_generation: 0,
         }
     }
 
@@ -202,6 +237,24 @@ impl StorageState {
         self.pump();
     }
 
+    pub fn save_layout(&mut self, p: ProgramTablePreferences) {
+        self.layout_generation = self.layout_generation.wrapping_add(1);
+        self.loaded_layout = None;
+        if let Err(e) = p.validate() {
+            self.desired_layout = None;
+            self.layout = LayoutState::Error(e.to_string());
+            return;
+        }
+        self.layout = LayoutState::Pending;
+        self.desired_layout = Some(Request::SaveLayout {
+            generation: self.layout_generation,
+            preferences: p,
+        });
+        self.pump()
+    }
+    pub fn layout_saving(&self) -> bool {
+        matches!(self.layout, LayoutState::Pending)
+    }
     pub fn queue_inventory(&mut self, request: CommitRequest) {
         if self.inventory_queued.is_some() || matches!(self.in_flight, Some(InFlight::Inventory(_)))
         {
@@ -264,6 +317,10 @@ impl StorageState {
                     *selected = ui_theme(snapshot.theme);
                     self.theme = ThemeState::Saved;
                 }
+                if self.layout_generation == 0 {
+                    self.loaded_layout = Some(snapshot.program_table_preferences);
+                    self.layout = LayoutState::Saved;
+                }
                 self.snapshot = Some(snapshot);
                 self.read = ReadState::Ready;
             }
@@ -271,7 +328,18 @@ impl StorageState {
                 if self.theme_generation == 0 {
                     self.theme = ThemeState::Error(error.clone());
                 }
+                if self.layout_generation == 0 {
+                    self.layout = LayoutState::Error(error.clone());
+                }
                 self.read = ReadState::Error(error);
+            }
+            Outcome::LayoutSaved { generation, result } => {
+                if generation == self.layout_generation {
+                    self.layout = match result {
+                        Ok(()) => LayoutState::Saved,
+                        Err(e) => LayoutState::Error(e),
+                    }
+                }
             }
             Outcome::Inventory(result) => self.inventory_result = Some(result),
             Outcome::Review(result) => self.review_result = Some(*result),
@@ -298,6 +366,8 @@ impl StorageState {
             return;
         }
         let next = if let Some(request) = self.desired_theme.take() {
+            request
+        } else if let Some(request) = self.desired_layout.take() {
             request
         } else if let Some(request) = self.inventory_queued.take() {
             Request::Inventory(request)
@@ -360,6 +430,10 @@ impl StorageState {
         }
         self.refresh_queued = false;
         self.desired_theme = None;
+        self.desired_layout = None;
+        if self.layout_saving() || self.layout_generation == 0 {
+            self.layout = LayoutState::Error(WORKER_ERROR.to_owned());
+        }
         self.read = ReadState::Error(WORKER_ERROR.to_owned());
         if self.saving() || self.theme_generation == 0 {
             self.theme = ThemeState::Error(WORKER_ERROR.to_owned());
@@ -380,5 +454,33 @@ fn ui_theme(mode: ThemePreference) -> ThemeMode {
         ThemePreference::System => ThemeMode::System,
         ThemePreference::Light => ThemeMode::Light,
         ThemePreference::Dark => ThemeMode::Dark,
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    #[test]
+    fn older_layout_ack_cannot_mark_newer_selection_saved() {
+        let mut state = StorageState::new();
+        let mut theme = ThemeMode::System;
+        state.layout_generation = 2;
+        state.layout = LayoutState::Pending;
+        state.apply(
+            Outcome::LayoutSaved {
+                generation: 1,
+                result: Ok(()),
+            },
+            &mut theme,
+        );
+        assert!(matches!(state.layout, LayoutState::Pending));
+        state.apply(
+            Outcome::LayoutSaved {
+                generation: 2,
+                result: Ok(()),
+            },
+            &mut theme,
+        );
+        assert!(matches!(state.layout, LayoutState::Saved));
     }
 }

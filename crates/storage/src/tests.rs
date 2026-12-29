@@ -414,6 +414,7 @@ fn inventory_keeps_stable_ids_and_never_rewires_conflicting_owners() {
     let first = db
         .reconcile_inventory(
             vec![InventoryRecord {
+                details: Default::default(),
                 application: a.clone(),
                 observations: vec![observe(&a, S::ArpMachine64, false)],
             }],
@@ -433,6 +434,7 @@ fn inventory_keeps_stable_ids_and_never_rewires_conflicting_owners() {
     let refresh = db
         .reconcile_inventory(
             vec![InventoryRecord {
+                details: Default::default(),
                 application: b.clone(),
                 observations: vec![observe(&b, S::ArpMachine64, false)],
             }],
@@ -459,6 +461,7 @@ fn inventory_keeps_stable_ids_and_never_rewires_conflicting_owners() {
     msi.installation_type = InstallationType::Msi;
     msi.installation_source = InstallationSource::WindowsInstaller;
     let verified = InventoryRecord {
+        details: Default::default(),
         application: msi.clone(),
         observations: vec![
             observe(&msi, S::MsiMachine, false),
@@ -489,10 +492,12 @@ fn inventory_keeps_stable_ids_and_never_rewires_conflicting_owners() {
         .reconcile_inventory(
             vec![
                 InventoryRecord {
+                    details: Default::default(),
                     application: arp_now.clone(),
                     observations: vec![observe(&arp_now, S::ArpMachine64, false)],
                 },
                 InventoryRecord {
+                    details: Default::default(),
                     application: msi_now.clone(),
                     observations: vec![observe(&msi_now, S::MsiMachine, false)],
                 },
@@ -529,6 +534,7 @@ fn inventory_keeps_stable_ids_and_never_rewires_conflicting_owners() {
     };
     db.reconcile_inventory(
         vec![InventoryRecord {
+            details: Default::default(),
             application: stale_msi.clone(),
             observations: vec![
                 observe(&stale_msi, S::MsiMachine, false),
@@ -541,6 +547,7 @@ fn inventory_keeps_stable_ids_and_never_rewires_conflicting_owners() {
     let stale = db
         .reconcile_inventory(
             vec![InventoryRecord {
+                details: Default::default(),
                 application: stale_arp.clone(),
                 observations: vec![observe(&stale_arp, S::ArpMachine64, false)],
             }],
@@ -595,6 +602,7 @@ fn inventory_keeps_stable_ids_and_never_rewires_conflicting_owners() {
         ]
     };
     let managed_group = InventoryRecord {
+        details: Default::default(),
         application: managed.clone(),
         observations: vec![
             observe(&managed, S::MsiUserManaged, false),
@@ -606,6 +614,7 @@ fn inventory_keeps_stable_ids_and_never_rewires_conflicting_owners() {
             vec![
                 managed_group.clone(),
                 InventoryRecord {
+                    details: Default::default(),
                     application: unmanaged.clone(),
                     observations: vec![observe(&unmanaged, S::MsiUserUnmanaged, false)]
                 }
@@ -621,6 +630,7 @@ fn inventory_keeps_stable_ids_and_never_rewires_conflicting_owners() {
     let next = db
         .reconcile_inventory(
             vec![InventoryRecord {
+                details: Default::default(),
                 application: unmanaged.clone(),
                 observations: vec![
                     observe(&unmanaged, S::MsiUserUnmanaged, false),
@@ -667,6 +677,7 @@ fn inventory_keeps_stable_ids_and_never_rewires_conflicting_owners() {
     db.put_application(&historical_msi)
         .expect("separate historical MSI");
     let conflicting = InventoryRecord {
+        details: Default::default(),
         application: historical_msi.clone(),
         observations: vec![
             observe(&historical_msi, S::MsiMachine, false),
@@ -783,7 +794,7 @@ fn v2_review_migration_binds_exact_observed_alias_revision_and_clock() {
         }
     }
     let mut db = store(&dir).expect("migrate v2");
-    assert_eq!(db.schema_version(), 3);
+    assert_eq!(db.schema_version(), schema::SCHEMA_VERSION);
     assert_eq!(db.load_theme().expect("theme"), ThemePreference::Dark);
     assert_eq!(
         db.load_application(app.id).expect("application"),
@@ -922,4 +933,270 @@ fn v2_review_migration_binds_exact_observed_alias_revision_and_clock() {
         Some(review.plan)
     );
     assert!(db.snapshot().expect("history").history.is_empty());
+}
+
+#[test]
+fn v3_layout_migration_preserves_existing_catalogue_review_and_journal() {
+    use crate::{
+        CatalogDensity, CatalogSortColumn, InventoryCoverage, InventoryCoverageStatus,
+        InventorySource, ProgramTablePreferences, codec::encode,
+    };
+    use rusqlite::{Connection, params};
+    let dir = fixture();
+    let path = dir.path().join("state.sqlite3");
+    let mut app = application();
+    app.identity = IdentityKey::Arp {
+        hive: RegistryHive::Machine,
+        view: RegistryView::View64,
+        key: WindowsText::new(
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Fixture"
+                .encode_utf16()
+                .collect(),
+        )
+        .expect("key"),
+    };
+    let review_plan = plan(app.id);
+    let mut operation =
+        OperationHeader::new(OperationId::new(), &review_plan, time(2)).expect("operation");
+    operation
+        .transition(OperationStatus::Preparing, time(3))
+        .expect("prepare");
+    let intent = StepIntent {
+        key: StepKey {
+            operation_id: operation.id(),
+            step_index: 0,
+            attempt: NonZeroU32::MIN,
+        },
+        recorded_at: time(4),
+    };
+    let alias = IdentityKey::Arp {
+        hive: RegistryHive::Machine,
+        view: RegistryView::View64,
+        key: WindowsText::new(
+            r"software\microsoft\windows\currentversion\uninstall\fixture"
+                .encode_utf16()
+                .collect(),
+        )
+        .expect("alias"),
+    };
+
+    let scan = uuid::Uuid::new_v4().to_string();
+    let coverage = vec![InventoryCoverage {
+        source: InventorySource::ArpMachine64,
+        status: InventoryCoverageStatus::Complete,
+        observed: 1,
+        emitted: 1,
+        skipped: 0,
+        issue_count: 0,
+    }];
+    {
+        let mut connection = Connection::open(&path).expect("fixture");
+        schema::configure(&connection).expect("configuration");
+        schema::create_v3_fixture(&mut connection).expect("v3");
+        connection
+            .execute("UPDATE settings SET theme=2 WHERE singleton=1", [])
+            .expect("theme");
+        connection
+            .execute(
+                "INSERT INTO applications(id,record) VALUES(?1,?2)",
+                params![app.id.to_string(), encode(&app).expect("application")],
+            )
+            .expect("app");
+        connection
+            .execute(
+                "INSERT INTO identities(identity,application_id) VALUES(?1,?2)",
+                params![encode(&app.identity).expect("identity"), app.id.to_string()],
+            )
+            .expect("identity");
+        connection
+            .execute(
+                "INSERT INTO scans(id,observed_at,coverage,conflicts) VALUES(?1,1,?2,0)",
+                params![scan, encode(&coverage).expect("coverage")],
+            )
+            .expect("scan");
+        connection.execute("INSERT INTO identity_aliases(identity,application_id,proof,first_scan) VALUES(?1,?2,1,?3)",params![encode(&alias).expect("alias"),app.id.to_string(),scan]).expect("alias");
+        connection.execute("INSERT INTO sources(identity,source,application_id,last_scan,observed_at,msi_registration) VALUES(?1,2,?2,?3,1,0)",params![encode(&app.identity).expect("source"),app.id.to_string(),scan]).expect("source");
+        connection
+            .execute(
+                "INSERT INTO plans(id,revision,application_id,record) VALUES(?1,1,?2,?3)",
+                params![
+                    review_plan.id().to_string(),
+                    app.id.to_string(),
+                    encode(&review_plan).expect("plan")
+                ],
+            )
+            .expect("plan");
+        // Legacy journal and a separate bound preview family survive the additive migration.
+        connection.execute("INSERT INTO operations(id,plan_id,plan_revision,application_id,created_at,updated_at,record) VALUES(?1,?2,1,?3,2,3,?4)",params![operation.id().to_string(),review_plan.id().to_string(),app.id.to_string(),encode(&operation).expect("operation")]).expect("operation");
+        connection.execute("INSERT INTO steps(operation_id,step_index,intent,outcome,reconciliation) VALUES(?1,0,?2,NULL,0)",params![operation.id().to_string(),encode(&intent).expect("intent")]).expect("step");
+        let preview = plan(app.id);
+        connection
+            .execute(
+                "INSERT INTO plans(id,revision,application_id,record) VALUES(?1,1,?2,?3)",
+                params![
+                    preview.id().to_string(),
+                    app.id.to_string(),
+                    encode(&preview).expect("plan")
+                ],
+            )
+            .expect("preview plan");
+        connection.execute("INSERT INTO dry_run_reviews(plan_id,revision,scan_id,observed_identity,observed_at) VALUES(?1,1,?2,?3,1)",params![preview.id().to_string(),scan,encode(&app.identity).expect("identity")]).expect("binding");
+    }
+    let mut db = store(&dir).expect("migration");
+    assert_eq!(db.schema_version(), 4);
+    assert_eq!(db.load_theme().expect("theme"), ThemePreference::Dark);
+    assert_eq!(
+        db.application_id_for_identity(&alias).expect("alias"),
+        Some(app.id)
+    );
+    assert_eq!(db.load_application(app.id).expect("app"), Some(app));
+    let snapshot = db.snapshot().expect("snapshot");
+    assert_eq!(snapshot.history.len(), 1);
+    assert_eq!(snapshot.unresolved_steps, 1);
+    let count: i64 = db
+        .connection
+        .query_row("SELECT COUNT(*) FROM dry_run_reviews", [], |row| row.get(0))
+        .expect("review");
+    assert_eq!(count, 1);
+    let count: i64 = db
+        .connection
+        .query_row("SELECT COUNT(*) FROM source_metadata", [], |row| row.get(0))
+        .expect("legacy unknown");
+    assert_eq!(count, 0);
+    let mut saved = ProgramTablePreferences::default();
+    assert_eq!(
+        db.load_program_table_preferences().expect("defaults"),
+        saved
+    );
+    assert_eq!(saved.inspector_width, 340);
+    saved.widths[0] = 420;
+    saved.visible[1] = false;
+    saved.sort = CatalogSortColumn::Size;
+    saved.descending = true;
+    saved.density = CatalogDensity::Compact;
+    saved.inspector_width = 470;
+    db.save_program_table_preferences(&saved).expect("save");
+    let mut invalid = saved;
+    invalid.visible[0] = false;
+    assert!(db.save_program_table_preferences(&invalid).is_err());
+    invalid = saved;
+    invalid.sort = CatalogSortColumn::Version;
+    assert!(db.save_program_table_preferences(&invalid).is_err());
+    invalid = saved;
+    invalid.inspector_width = 481;
+    assert!(db.save_program_table_preferences(&invalid).is_err());
+    drop(db);
+    let db = store(&dir).expect("reopen");
+    assert_eq!(
+        db.snapshot().expect("snapshot").program_table_preferences,
+        saved
+    );
+}
+
+#[test]
+fn source_metadata_persists_only_safe_field_states() {
+    use crate::{
+        InventoryCoverage, InventoryCoverageStatus, InventoryDetails, InventoryObservation,
+        InventoryRecord, InventorySource, RegistrationField as F, RegistrationFieldValue,
+        RegistrationFlag, RegistrationMetadata, RegistrationState as V,
+    };
+    let dir = fixture();
+    let mut db = store(&dir).expect("store");
+    let mut app = application();
+    app.architecture = Architecture::Unknown;
+    let wide = |value: &str| WindowsText::new(value.encode_utf16().collect()).expect("fixture");
+    app.identity = IdentityKey::Arp {
+        hive: RegistryHive::Machine,
+        view: RegistryView::View64,
+        key: wide(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\FixtureSafe"),
+    };
+    let source = InventorySource::ArpMachine64;
+    let location = wide(r"C:\PrivateFixturePath");
+    app.install_location = Some(location.clone());
+    app.protection = Protection::Protected;
+    let fields = F::ALL
+        .into_iter()
+        .map(|field| RegistrationFieldValue {
+            field,
+            state: match field {
+                F::InstallLocation => V::Text {
+                    byte_count: (location.as_wide().len() * 2) as u32,
+                    safe_text: Some(location.clone()),
+                },
+                F::DisplayIcon | F::UninstallString => V::Text {
+                    byte_count: 200,
+                    safe_text: None,
+                },
+                F::NoRemove => V::Dword { value: 1 },
+                F::SystemComponent => V::Dword { value: 0 },
+                F::Publisher => V::Unavailable,
+                _ => V::Missing,
+            },
+        })
+        .collect();
+    let details = InventoryDetails {
+        registrations: vec![RegistrationMetadata {
+            source,
+            identity: app.identity.clone(),
+            fields,
+        }],
+        display_icon_raw: Some(wide(r"C:\PrivateFixtureIcon.exe")),
+        ..Default::default()
+    };
+    assert_eq!(details.no_remove(), RegistrationFlag::Set);
+    assert_eq!(details.system_component(), RegistrationFlag::Clear);
+    let record = InventoryRecord {
+        application: app.clone(),
+        observations: vec![InventoryObservation {
+            source,
+            identity: app.identity.clone(),
+            msi_registration: false,
+        }],
+        details,
+    };
+    let coverage = vec![InventoryCoverage {
+        source,
+        status: InventoryCoverageStatus::Complete,
+        observed: 1,
+        emitted: 1,
+        skipped: 0,
+        issue_count: 0,
+    }];
+    let mut unevidenced = record.clone();
+    unevidenced.application.architecture = Architecture::X64;
+    assert!(
+        db.reconcile_inventory(vec![unevidenced], coverage.clone())
+            .is_err()
+    );
+    let mut invalid = record.clone();
+    invalid.details.registrations[0].fields[F::UninstallString as usize].state = V::Text {
+        byte_count: 200,
+        safe_text: Some(wide("private fixture command")),
+    };
+    assert!(
+        db.reconcile_inventory(vec![invalid], coverage.clone())
+            .is_err()
+    );
+    let committed = db
+        .reconcile_inventory(vec![record], coverage)
+        .expect("commit");
+    assert!(committed.applications[0].stable_id);
+    let bytes: Vec<u8> = db
+        .connection
+        .query_row("SELECT record FROM source_metadata", [], |row| row.get(0))
+        .expect("summary");
+    let json = String::from_utf8(bytes).expect("summary");
+    assert!(json.contains("no_remove") && json.contains("unavailable"));
+    assert!(
+        !json.contains("PrivateFixture")
+            && !json.contains("private fixture command")
+            && !json.contains("safe_text")
+    );
+    assert!(
+        db.load_application(app.id)
+            .expect("app")
+            .expect("present")
+            .install_location
+            .is_none()
+    );
 }

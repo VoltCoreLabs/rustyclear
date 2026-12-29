@@ -3,7 +3,9 @@
 use rustyclear_domain::{
     Application, ApplicationScope, Architecture, InstallationType, Protection,
 };
-use rustyclear_storage::{InventoryItem, InventoryObservationToken, InventorySource};
+use rustyclear_storage::{
+    InventoryDetails, InventoryItem, InventoryObservationToken, InventorySource, RegistrationFlag,
+};
 use rustyclear_ui::components::programs::{ProgramColumn, ProgramSort};
 use std::cmp::Ordering;
 
@@ -12,6 +14,7 @@ pub(crate) struct IndexedApplication {
     pub sources: Vec<InventorySource>,
     pub stable_id: bool,
     pub observation: Option<InventoryObservationToken>,
+    pub details: InventoryDetails,
     name: String,
     publisher: String,
     location: String,
@@ -25,6 +28,7 @@ impl IndexedApplication {
             sources,
             stable_id,
             observation,
+            details,
         } = item;
         let name = application.name.to_lowercase();
         let publisher = application
@@ -46,6 +50,7 @@ impl IndexedApplication {
             sources,
             stable_id,
             observation,
+            details,
             name,
             publisher,
             location,
@@ -61,15 +66,17 @@ pub(crate) enum Filter {
     Scope,
     Size,
     Protection,
+    SystemComponent,
 }
 
 impl Filter {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Kind,
         Self::Architecture,
         Self::Scope,
         Self::Size,
         Self::Protection,
+        Self::SystemComponent,
     ];
     const fn index(self) -> usize {
         self as usize
@@ -92,6 +99,12 @@ impl Filter {
                 "Область: другая/неизвестно",
             ],
             Self::Size => &["Размер: все", "Размер: известен", "Размер: неизвестен"],
+            Self::SystemComponent => &[
+                "Системные: все",
+                "Системные компоненты",
+                "Не отмечен системным",
+                "Системность: неизвестно/конфликт",
+            ],
             Self::Protection => &[
                 "Защита: все",
                 "Защищённые",
@@ -106,7 +119,7 @@ impl Filter {
 pub(crate) struct Query {
     pub text: String,
     pub sort: ProgramSort,
-    filters: [usize; 5],
+    filters: [usize; 6],
 }
 
 impl Default for Query {
@@ -117,7 +130,7 @@ impl Default for Query {
                 column: ProgramColumn::Name,
                 descending: false,
             },
-            filters: [0; 5],
+            filters: [0; 6],
         }
     }
 }
@@ -149,7 +162,7 @@ impl Query {
                     || row.name.contains(&text)
                     || row.publisher.contains(&text)
                     || row.location.contains(&text))
-                    && self.matches(&row.application)
+                    && self.matches(row)
             })
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
@@ -157,7 +170,8 @@ impl Query {
         visible
     }
 
-    fn matches(&self, application: &Application) -> bool {
+    fn matches(&self, row: &IndexedApplication) -> bool {
+        let application = &row.application;
         let kind = match self.filters[0] {
             1 => application.installation_type == InstallationType::Win32,
             2 => application.installation_type == InstallationType::Msi,
@@ -198,7 +212,16 @@ impl Query {
             3 => application.protection == Protection::NotProtected,
             _ => true,
         };
-        kind && architecture && scope && size && protection
+        let system = match self.filters[5] {
+            1 => row.details.system_component() == RegistrationFlag::Set,
+            2 => row.details.system_component() == RegistrationFlag::Clear,
+            3 => matches!(
+                row.details.system_component(),
+                RegistrationFlag::Unknown | RegistrationFlag::Conflicting
+            ),
+            _ => true,
+        };
+        kind && architecture && scope && size && protection && system
     }
 
     fn compare(&self, a: &IndexedApplication, b: &IndexedApplication) -> Ordering {

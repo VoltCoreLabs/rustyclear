@@ -1,5 +1,7 @@
 use super::*;
-use rustyclear_windows::discovery::{ArpValue, DiscoverySource, MsiRecord, RawRegistryValue};
+use rustyclear_windows::discovery::{
+    ArpValue, DiscoverySource, MsiProperty, MsiRecord, RawRegistryValue,
+};
 
 fn wide(value: &str) -> WindowsText {
     WindowsText::new(value.encode_utf16().collect()).expect("fixture text")
@@ -33,6 +35,7 @@ fn arp(hive: RegistryHive, view: RegistryView, key: &str, source: DiscoverySourc
                 view,
                 key: wide(key),
             },
+            unavailable: vec![P::SystemComponent],
             values: vec![
                 text(P::DisplayName, "Same display name"),
                 text(P::InstallDate, "20240229"),
@@ -55,12 +58,24 @@ fn msi(code: Uuid, context: MsiContext, source: DiscoverySource) -> Observation 
                 product_code: code,
                 context,
             },
+            unavailable: vec![MsiProperty::Publisher],
             product_name: Some(wide("Same display name")),
             version: Some(wide("1.0")),
             publisher: None,
             install_location: None,
             install_date: None,
             url_info_about: None,
+            template: Some(rustyclear_windows::metadata::MsiTemplateEvidence {
+                architecture: Architecture::X64,
+                package: rustyclear_windows::metadata::FileStamp {
+                    identity: rustyclear_domain::FileIdentity {
+                        volume_serial: 1,
+                        file_id: [1; 16],
+                    },
+                    logical_size: 1024,
+                    last_write: 1,
+                },
+            }),
         }),
         at(),
     )
@@ -100,7 +115,7 @@ fn exact_registered_product_merges_but_name_and_view_never_define_identity() {
     ));
     let (records, ambiguous, omitted) = catalog.finish(&AtomicBool::new(false), true);
     assert_eq!(records.len(), 3);
-    assert_eq!((ambiguous, omitted), (0, 0));
+    assert_eq!((ambiguous, omitted.total()), (0, 0));
     let merged = records
         .iter()
         .find(|r| matches!(r.application.identity, IdentityKey::Msi { .. }))
@@ -116,7 +131,53 @@ fn exact_registered_product_merges_but_name_and_view_never_define_identity() {
         42 * 1024
     );
     assert_eq!(merged.application.protection, Protection::Protected);
-    assert_eq!(merged.application.architecture, Architecture::Unknown);
+    assert_eq!(merged.application.architecture, Architecture::X64);
+    assert_eq!(
+        merged.details.architecture_origin,
+        Some(ArchitectureOrigin::MsiSummaryTemplate)
+    );
+    assert_eq!(
+        merged.details.no_remove(),
+        rustyclear_storage::RegistrationFlag::Set
+    );
+    assert_eq!(
+        merged.details.system_component(),
+        rustyclear_storage::RegistrationFlag::Unknown
+    );
+    let reg = merged
+        .details
+        .registrations
+        .iter()
+        .find(|r| matches!(r.identity, IdentityKey::Arp { .. }))
+        .expect("ARP metadata");
+    use rustyclear_storage::{RegistrationField as F, RegistrationState as V};
+    assert_eq!(reg.fields.len(), 15);
+    assert!(matches!(
+        reg.field(F::UninstallString),
+        Some(V::Text {
+            safe_text: None,
+            ..
+        })
+    ));
+    assert!(matches!(
+        reg.field(F::SystemComponent),
+        Some(V::Unavailable)
+    ));
+    assert!(matches!(reg.field(F::DisplayIcon), Some(V::Missing)));
+    let msi = merged
+        .details
+        .registrations
+        .iter()
+        .find(|r| matches!(r.identity, IdentityKey::Msi { .. }))
+        .expect("MSI metadata");
+    assert!(matches!(msi.field(F::Publisher), Some(V::Unavailable)));
+    assert!(matches!(msi.field(F::InstallDate), Some(V::Missing)));
+    assert!(
+        records
+            .iter()
+            .filter(|row| matches!(row.application.identity, IdentityKey::Arp { .. }))
+            .all(|row| row.application.architecture == Architecture::Unknown)
+    );
     assert!(merged.application.executable.is_none());
     assert!(merged.application.installation_date.is_some());
     assert!(date(Some(&wide("20230229")), MetadataSource::Arp, at()).is_none());
@@ -162,4 +223,37 @@ fn ambiguous_managed_unmanaged_scope_stays_separate_and_cancel_stops() {
     let mut catalog = Catalog::default();
     catalog.add(msi(code, MsiContext::Machine, S::MsiMachine));
     assert!(catalog.finish(&AtomicBool::new(true), true).0.is_empty());
+}
+
+#[test]
+fn omissions_are_counted_by_reason_without_synthetic_rows() {
+    let mut catalog = Catalog::default();
+    let observation = Observation::from_native(
+        DiscoveryRecord::Arp(ArpRecord {
+            source: DiscoverySource::ArpMachine64,
+            identity: IdentityKey::Arp {
+                hive: RegistryHive::Machine,
+                view: RegistryView::View64,
+                key: wide(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Unnamed"),
+            },
+            unavailable: vec![],
+            values: vec![text(P::Publisher, "Fixture publisher")],
+        }),
+        at(),
+    )
+    .expect("observation");
+    catalog.add(observation);
+    catalog.omit_invalid(1);
+    let (records, ambiguous, omissions) = catalog.finish(&AtomicBool::new(false), true);
+    assert!(records.is_empty());
+    assert_eq!(ambiguous, 0);
+    assert_eq!(
+        (
+            omissions.unnamed,
+            omissions.invalid,
+            omissions.limited,
+            omissions.total()
+        ),
+        (1, 1, 0, 2)
+    );
 }

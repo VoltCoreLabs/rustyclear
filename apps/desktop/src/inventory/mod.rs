@@ -1,3 +1,6 @@
+pub(crate) mod icons;
+pub(crate) mod layout;
+pub(crate) mod path_actions;
 pub(crate) mod query;
 mod selection;
 mod worker;
@@ -10,6 +13,7 @@ use rustyclear_engine::inventory::{
 };
 use rustyclear_storage::{InventoryCoverage, InventoryRecord};
 use rustyclear_ui::components::programs::{ProgramColumn, ProgramColumns, ProgramRowEvent};
+use rustyclear_windows::metadata::SupplementalCoverage;
 use selection::Selection;
 use std::{
     sync::{Arc, mpsc::TryRecvError},
@@ -50,6 +54,11 @@ pub(crate) struct Inventory {
     pub summary: Option<DiscoverySummary>,
     pub ambiguous_matches: u32,
     pub omitted_records: u32,
+    pub omissions: [u32; 3],
+    pub supplemental_coverage: Vec<SupplementalCoverage>,
+    pub supplemental_unchecked: u32,
+    pub metadata_checking: bool,
+    pub metadata_progress: Option<(u32, u32)>,
     pub conflicts: u32,
     pub finished_at: Option<Instant>,
     started_at: Option<Instant>,
@@ -61,6 +70,7 @@ pub(crate) struct Inventory {
     pub selection: Selection,
     pub query: Query,
     pub columns: ProgramColumns,
+    pub layout: layout::ViewLayout,
     pub scroll: UniformListScrollHandle,
     pub horizontal: ScrollHandle,
     pub query_running: bool,
@@ -81,6 +91,11 @@ impl Inventory {
             summary: None,
             ambiguous_matches: 0,
             omitted_records: 0,
+            omissions: [0; 3],
+            supplemental_coverage: Vec::new(),
+            supplemental_unchecked: 0,
+            metadata_checking: false,
+            metadata_progress: None,
             conflicts: 0,
             finished_at: None,
             started_at: None,
@@ -92,6 +107,7 @@ impl Inventory {
             selection: Selection::default(),
             query: Query::default(),
             columns: ProgramColumns::default(),
+            layout: layout::ViewLayout::default(),
             scroll: UniformListScrollHandle::default(),
             horizontal: ScrollHandle::new(),
             query_running: false,
@@ -102,6 +118,15 @@ impl Inventory {
         }
     }
 
+    #[cfg(test)]
+    pub fn seed_fixture(&mut self, catalog: Catalog) {
+        self.catalog = catalog;
+        self.phase = ScanPhase::Ready;
+        self.finished_at = Some(Instant::now());
+        self.started_at = self.finished_at;
+        self.persisted = false;
+        self.invalidate_query();
+    }
     pub fn busy(&self) -> bool {
         matches!(
             self.phase,
@@ -125,6 +150,11 @@ impl Inventory {
         self.summary = None;
         self.ambiguous_matches = 0;
         self.omitted_records = 0;
+        self.omissions = [0; 3];
+        self.supplemental_coverage.clear();
+        self.supplemental_unchecked = 0;
+        self.metadata_checking = false;
+        self.metadata_progress = None;
         self.conflicts = 0;
         match ScanTask::start(self.generation) {
             Ok(task) => {
@@ -165,6 +195,13 @@ impl Inventory {
                             self.coverage.push(coverage);
                         }
                         InventoryProgress::Observed(count) => self.observed = count,
+                        InventoryProgress::SupplementalStarted => {
+                            self.metadata_checking = true;
+                            self.current_source = None;
+                        }
+                        InventoryProgress::MetadataProgress { processed, total } => {
+                            self.metadata_progress = Some((processed, total))
+                        }
                     }
                 }
                 Ok(ScanMessage::Finished(done)) => {
@@ -180,6 +217,14 @@ impl Inventory {
                     self.summary = Some(done.result.discovery);
                     self.ambiguous_matches = done.result.ambiguous_matches;
                     self.omitted_records = done.result.omitted_records;
+                    self.omissions = [
+                        done.result.omissions.unnamed,
+                        done.result.omissions.invalid,
+                        done.result.omissions.limited,
+                    ];
+                    self.supplemental_coverage = done.result.supplemental_coverage;
+                    self.supplemental_unchecked = done.result.supplemental_unchecked;
+                    self.metadata_checking = false;
                     if cancelled {
                         self.phase = ScanPhase::Cancelled;
                     } else if can_commit {
@@ -284,6 +329,25 @@ impl Inventory {
         true
     }
 
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    pub fn current_row(&self, id: ApplicationId) -> Option<&IndexedApplication> {
+        if !self.visible_ids.contains(&id) {
+            return None;
+        }
+        self.catalog.iter().find(|r| r.application.id == id)
+    }
+    pub fn focused_position(&self) -> Option<usize> {
+        let id = self.selection.focused?;
+        self.visible_ids.iter().position(|row| *row == id)
+    }
+    pub fn path_target(&self, id: ApplicationId) -> Option<&IndexedApplication> {
+        let row = self.current_row(id)?;
+        (row.application.install_location.is_some()
+            && self.review_target_for(id).is_some_and(|t| t.fresh()))
+        .then_some(row)
+    }
     pub fn row(&self, index: usize) -> Option<&IndexedApplication> {
         self.visible.get(index).and_then(|ix| self.catalog.get(*ix))
     }
@@ -291,8 +355,14 @@ impl Inventory {
         if self.phase != ScanPhase::Ready || !self.persisted {
             return None;
         }
-        let row = self.inspected()?;
-        if !row.stable_id || !self.visible_ids.contains(&row.application.id) {
+        self.review_target_for(self.selection.inspector?)
+    }
+    pub fn review_target_for(&self, id: ApplicationId) -> Option<crate::review::ReviewTarget> {
+        if self.phase != ScanPhase::Ready || !self.persisted {
+            return None;
+        }
+        let row = self.current_row(id)?;
+        if !row.stable_id {
             return None;
         }
         Some(crate::review::ReviewTarget {
@@ -327,6 +397,7 @@ impl Inventory {
                 }
             }
             ProgramRowEvent::Toggle => self.selection.toggle(id),
+            ProgramRowEvent::ContextMenu { .. } => self.selection.focused = Some(id),
             ProgramRowEvent::Details => {
                 self.selection.focused = Some(id);
                 self.selection.inspector = Some(id);

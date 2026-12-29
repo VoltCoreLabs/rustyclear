@@ -9,13 +9,16 @@ use rustyclear_domain::{
     InstallationType, MetadataSource, MsiContext, ObservedDate, ObservedSize, Protection,
     RegistryHive, RegistryView, SignatureStatus, TimestampMs, UserSid, WindowsText,
 };
-use rustyclear_storage::{InventoryObservation, InventoryRecord, arp_product_code};
+use rustyclear_storage::{
+    ArchitectureOrigin, InventoryDetails, InventoryObservation, InventoryRecord,
+    RegistrationMetadata, arp_product_code,
+};
 use rustyclear_windows::discovery::{
     ArpProperty as P, ArpRecord, DiscoveryRecord, registry_key_order,
 };
 use uuid::Uuid;
 
-use super::source;
+use super::{InventoryOmissions, registration, source};
 
 #[derive(Default)]
 struct Metadata {
@@ -26,11 +29,14 @@ struct Metadata {
     date: Option<ObservedDate>,
     size: Option<ObservedSize>,
     protected: bool,
+    architecture: Option<Architecture>,
 }
 
 pub(super) struct Observation {
     observation: InventoryObservation,
     metadata: Metadata,
+    registration: RegistrationMetadata,
+    display_icon_raw: Option<WindowsText>,
     at: TimestampMs,
 }
 
@@ -59,8 +65,11 @@ impl Observation {
                     }),
                     protected: arp_dword(&record, P::SystemComponent) == Some(1)
                         || arp_dword(&record, P::NoRemove) == Some(1),
+                    architecture: None,
                 };
                 let registration = arp_dword(&record, P::WindowsInstaller) == Some(1);
+                let metadata_fields = registration::arp(&record);
+                let display_icon_raw = arp_text(&record, P::DisplayIcon);
                 Some(Self {
                     observation: InventoryObservation {
                         source: source(record.source),
@@ -68,6 +77,8 @@ impl Observation {
                         msi_registration: registration,
                     },
                     metadata,
+                    registration: metadata_fields,
+                    display_icon_raw,
                     at,
                 })
             }
@@ -77,12 +88,18 @@ impl Observation {
                 {
                     return None;
                 }
+                let metadata_fields = registration::msi(&record);
                 let metadata = Metadata {
                     name: display(record.product_name.as_ref()),
                     version: display(record.version.as_ref()),
                     publisher: display(record.publisher.as_ref()),
                     location: record.install_location,
                     date: date(record.install_date.as_ref(), MetadataSource::Msi, at),
+                    architecture: record
+                        .template
+                        .as_ref()
+                        .map(|value| value.architecture)
+                        .filter(|value| *value != Architecture::Unknown),
                     ..Metadata::default()
                 };
                 Some(Self {
@@ -92,6 +109,8 @@ impl Observation {
                         msi_registration: false,
                     },
                     metadata,
+                    registration: metadata_fields,
+                    display_icon_raw: None,
                     at,
                 })
             }
@@ -171,6 +190,9 @@ struct Group {
     primary: IdentityKey,
     metadata: Metadata,
     observations: Vec<InventoryObservation>,
+    registrations: Vec<RegistrationMetadata>,
+    display_icon_raw: Option<WindowsText>,
+    architecture_conflict: bool,
     at: TimestampMs,
 }
 
@@ -180,6 +202,9 @@ impl Group {
             primary: observation.observation.identity.clone(),
             metadata: observation.metadata,
             observations: vec![observation.observation],
+            registrations: vec![observation.registration],
+            display_icon_raw: observation.display_icon_raw,
+            architecture_conflict: false,
             at: observation.at,
         }
     }
@@ -191,14 +216,36 @@ impl Group {
                 row.source == observation.source && row.identity == observation.identity
             }) {
                 existing.msi_registration &= observation.msi_registration;
+                if let Some(incoming) = other.registrations.iter().find(|row| {
+                    row.source == observation.source && row.identity == observation.identity
+                }) && let Some(current) = self.registrations.iter_mut().find(|row| {
+                    row.source == observation.source && row.identity == observation.identity
+                }) {
+                    registration::merge_duplicate_flags(current, incoming);
+                }
                 continue;
             }
             if self.observations.len() >= 16 {
                 omitted += 1;
                 continue;
             }
+            if let Some(row) = other.registrations.iter().find(|row| {
+                row.source == observation.source && row.identity == observation.identity
+            }) {
+                if self.display_icon_raw.is_none()
+                    && row
+                        .field(rustyclear_storage::RegistrationField::DisplayIcon)
+                        .is_some_and(|state| {
+                            matches!(state, rustyclear_storage::RegistrationState::Text { .. })
+                        })
+                {
+                    self.display_icon_raw = other.display_icon_raw.clone();
+                }
+                self.registrations.push(row.clone());
+            }
             self.observations.push(observation);
         }
+        let other_architecture_conflict = other.architecture_conflict;
         let other = other.metadata;
         if self.metadata.name.is_none() {
             self.metadata.name = other.name;
@@ -219,6 +266,21 @@ impl Group {
             self.metadata.size = other.size;
         }
         self.metadata.protected |= other.protected;
+        self.architecture_conflict |= other_architecture_conflict;
+        if let Some(arch) = other.architecture {
+            if self
+                .metadata
+                .architecture
+                .is_some_and(|current| current != arch)
+            {
+                self.architecture_conflict = true;
+            } else if self.metadata.architecture.is_none() {
+                self.metadata.architecture = Some(arch);
+            }
+        }
+        if self.architecture_conflict {
+            self.metadata.architecture = None;
+        }
         omitted
     }
 
@@ -227,7 +289,7 @@ impl Group {
             && self.observations.iter().all(|row| row.msi_registration)
     }
 
-    fn into_record(self) -> Option<InventoryRecord> {
+    fn into_record(self) -> Result<InventoryRecord, OmissionKind> {
         let scope = match &self.primary {
             IdentityKey::Arp {
                 hive: RegistryHive::Machine,
@@ -245,7 +307,7 @@ impl Group {
                 context: MsiContext::UserManaged(sid) | MsiContext::UserUnmanaged(sid),
                 ..
             } => ApplicationScope::User(sid.clone()),
-            _ => return None,
+            _ => return Err(OmissionKind::Invalid),
         };
         let msi = matches!(self.primary, IdentityKey::Msi { .. });
         let registered = self.registered_arp();
@@ -253,10 +315,10 @@ impl Group {
         let application = Application {
             id: ApplicationId::new(),
             identity: self.primary,
-            name: data.name?,
+            name: data.name.ok_or(OmissionKind::Unnamed)?,
             version: data.version,
             publisher: data.publisher,
-            architecture: Architecture::Unknown,
+            architecture: data.architecture.unwrap_or(Architecture::Unknown),
             installation_type: if msi || registered {
                 InstallationType::Msi
             } else {
@@ -282,26 +344,43 @@ impl Group {
             claims: vec![],
             dependencies: vec![],
         };
-        application.validate().ok()?;
-        Some(InventoryRecord {
+        application.validate().map_err(|_| OmissionKind::Invalid)?;
+        Ok(InventoryRecord {
             application,
             observations: self.observations,
+            details: InventoryDetails {
+                registrations: self.registrations,
+                display_icon_raw: self.display_icon_raw,
+                architecture_origin: data
+                    .architecture
+                    .map(|_| ArchitectureOrigin::MsiSummaryTemplate),
+                msi_template_architecture: data.architecture,
+                architecture_conflict: self.architecture_conflict,
+                executable: None,
+            },
         })
     }
 }
 
+enum OmissionKind {
+    Unnamed,
+    Invalid,
+}
 #[derive(Default)]
 pub(super) struct Catalog {
     groups: Vec<Option<Group>>,
     exact: HashMap<IdentityKey, usize>,
     registry: HashMap<RegistryScope, Vec<RegistryEntry>>,
     ambiguous: u32,
-    omitted: u32,
+    omitted: InventoryOmissions,
 }
 
 impl Catalog {
-    pub(super) fn omit(&mut self, count: u32) {
-        self.omitted = self.omitted.saturating_add(count);
+    pub(super) fn omit_invalid(&mut self, count: u32) {
+        self.omitted.invalid = self.omitted.invalid.saturating_add(count);
+    }
+    fn omit_limited(&mut self, count: u32) {
+        self.omitted.limited = self.omitted.limited.saturating_add(count);
     }
 
     pub(super) fn add(&mut self, observation: Observation) {
@@ -328,7 +407,7 @@ impl Catalog {
         let incoming = Group::new(observation);
         if let Some(Some(group)) = self.groups.get_mut(index) {
             let omitted = group.append(incoming);
-            self.omit(omitted);
+            self.omit_limited(omitted);
         } else {
             self.groups.push(Some(incoming));
         }
@@ -338,7 +417,7 @@ impl Catalog {
         mut self,
         cancel: &AtomicBool,
         user_contexts_complete: bool,
-    ) -> (Vec<InventoryRecord>, u32, u32) {
+    ) -> (Vec<InventoryRecord>, u32, InventoryOmissions) {
         // Index verified installed products by exact ProductCode+scope, not
         // display names or the registry view. Distinct MSI contexts remain distinct.
         let mut msi: HashMap<MsiScope, Option<usize>> = HashMap::new();
@@ -390,7 +469,7 @@ impl Catalog {
                         && let Some(primary) = self.groups[target].as_mut()
                     {
                         let omitted = primary.append(other);
-                        self.omit(omitted);
+                        self.omit_limited(omitted);
                     }
                 }
                 Some(_) => self.ambiguous = self.ambiguous.saturating_add(1),
@@ -404,10 +483,14 @@ impl Catalog {
                 return (vec![], self.ambiguous, omitted);
             }
             let count = group.observations.len() as u32;
-            if let Some(record) = group.into_record() {
-                records.push(record);
-            } else {
-                omitted = omitted.saturating_add(count);
+            match group.into_record() {
+                Ok(record) => records.push(record),
+                Err(OmissionKind::Unnamed) => {
+                    omitted.unnamed = omitted.unnamed.saturating_add(count)
+                }
+                Err(OmissionKind::Invalid) => {
+                    omitted.invalid = omitted.invalid.saturating_add(count)
+                }
             }
         }
         (records, self.ambiguous, omitted)

@@ -1,13 +1,15 @@
 use super::{banner, history::utc_label, page_title};
 use crate::{
     app::{
-        CloseDetails, Command, Desktop, FocusSearch, ListExtendNext, ListExtendPrevious, ListNext,
-        ListOpen, ListPrevious, ListSelectAll, ListToggle,
+        CloseDetails, Command, CopyProgramPath, Desktop, FocusSearch, ListExtendNext,
+        ListExtendPrevious, ListNext, ListOpen, ListPrevious, ListSelectAll, ListToggle,
+        OpenProgramMenu,
     },
     inventory::{
         Inventory, ScanPhase,
         query::{Filter, IndexedApplication, kind_label, scope_label},
     },
+    storage_worker::LayoutState,
     views::control,
 };
 use gpui::{Div, ElementId, SharedString, Stateful, Window, div, prelude::*, px};
@@ -15,18 +17,19 @@ use rustyclear_domain::{
     Architecture, InstallationSource, InstallationType, MetadataSource, Protection, SignatureStatus,
 };
 use rustyclear_engine::inventory::{DiscoverySource, DiscoveryStatus, SourceStatus};
-use rustyclear_storage::InventorySource;
+use rustyclear_storage::{InventorySource, RegistrationField, RegistrationFlag, RegistrationState};
 use rustyclear_ui::{
     assets::IconName,
     components::{
         ButtonState, ButtonVariant, button,
         programs::{
-            ProgramDetailField, ProgramDetailsData, ProgramRowData, ProgramRowState,
-            program_details, program_header, program_row, programs_table,
+            ProgramColumn, ProgramDetailField, ProgramDetailsData, ProgramIcon, ProgramRowData,
+            ProgramRowState, program_details, program_header, program_row, programs_table,
         },
     },
-    theme::{ColorRole, Palette, Spacing, TextStyle, geometry},
+    theme::{ColorRole, Density, Palette, Spacing, TextStyle, geometry},
 };
+use rustyclear_windows::metadata::{AssociationSource, SupplementalStatus};
 
 pub(crate) fn programs(
     desktop: &Desktop,
@@ -39,18 +42,23 @@ pub(crate) fn programs(
     }
     let inventory = &desktop.inventory;
     let busy = inventory.busy();
+    let scan_available = desktop.native_scan_available();
     let refresh = button(
         "inventory-refresh",
         "Обновить список",
         ButtonVariant::Primary,
-        if busy {
+        if !scan_available {
+            ButtonState::Disabled
+        } else if busy {
             ButtonState::Loading
         } else {
             ButtonState::Enabled
         },
         palette,
     );
-    let refresh = if busy {
+    let refresh = if !scan_available {
+        refresh
+    } else if busy {
         refresh.track_focus(&desktop.refresh_focus).tab_stop(true)
     } else {
         control(refresh, &desktop.refresh_focus, Command::Refresh, cx)
@@ -108,6 +116,7 @@ pub(crate) fn programs(
                             "filter-scope",
                             "filter-size",
                             "filter-protection",
+                            "filter-system-component",
                         ][index];
                         control(
                             button(
@@ -203,13 +212,19 @@ pub(crate) fn programs(
                         )),
                 ),
         );
+    let toolbar = toolbar
+        .child(layout_controls(desktop, palette, cx))
+        .when_some(desktop.path_actions.message, |this, message| {
+            this.child(TextStyle::Caption.apply(div().child(message)))
+        });
     let details = inventory.inspected().map(|row| {
-        let data = detail_data(row);
+        let data=detail_data(row,desktop.icons.peek(row.application.id));
         let view = cx.weak_entity();
+ let resize_view=cx.weak_entity();
         let review_ready = inventory.review_target().is_some_and(|target| desktop.review.eligible(&target));
         div()
             .key_context("RustyClearDetails")
-            .w(px(geometry::INSPECTOR_WIDTH))
+            .w(px(f32::from(inventory.layout.inspector_width)))
             .max_w_full()
             .min_h_0()
             .flex_shrink_0()
@@ -219,12 +234,14 @@ pub(crate) fn programs(
             .child(program_details(
                 &data,
                 palette,
+ f32::from(inventory.layout.inspector_width),
                 &desktop.details_focus,
                 move |window, cx| {
                     if let Some(view) = view.upgrade() {
                         view.update(cx, |this, cx| this.close_details(window, cx));
                     }
                 },
+ move|e,window,cx|{if let Some(view)=resize_view.upgrade(){view.update(cx,|this,cx|this.resize_inspector(e,window,cx));}},
             ).flex_1().min_h_0())
             .child(if review_ready {
                 div().flex_shrink_0().child(control(
@@ -251,11 +268,13 @@ pub(crate) fn programs(
             cx.stop_propagation();
         }))
         .on_action(cx.listener(|this, _: &CloseDetails, window, cx| {
-            this.close_details(window, cx);
+            this.escape_programs(window, cx);
             cx.stop_propagation();
         }));
     let details = match (narrow, details) {
-        (true, Some(details)) => return content.child(details.flex_1()),
+        (true, Some(details)) => {
+            return content.child(div().flex().flex_1().min_h_0().justify_end().child(details));
+        }
         (_, details) => details,
     };
     let table = table(desktop, palette, cx);
@@ -277,6 +296,122 @@ pub(crate) fn programs(
     )
 }
 
+fn layout_controls(desktop: &Desktop, palette: Palette, cx: &Context<Desktop>) -> Div {
+    let inv = &desktop.inventory;
+    let enabled = !matches!(desktop.storage.layout, LayoutState::Loading);
+    let state = if enabled {
+        ButtonState::Enabled
+    } else {
+        ButtonState::Disabled
+    };
+    let ctrl = |id: &'static str, label: &'static str, focus: &gpui::FocusHandle, command| {
+        let b = button(id, label, ButtonVariant::Ghost, state, palette);
+        if enabled {
+            control(b, focus, command, cx)
+        } else {
+            b
+        }
+    };
+    let status = match &desktop.storage.layout {
+        LayoutState::Loading => "Загружаем вид".into(),
+        LayoutState::Pending => "Сохраняем вид".into(),
+        LayoutState::Saved => "Вид сохранён".into(),
+        LayoutState::Error(e) => format!("Вид не сохранён: {e}"),
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(Spacing::S4.px())
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(Spacing::S4.px())
+                .child(ctrl(
+                    "columns-toggle",
+                    if inv.layout.show_columns {
+                        "Скрыть колонки"
+                    } else {
+                        "Колонки"
+                    },
+                    &desktop.columns_focus,
+                    Command::ToggleColumns,
+                ))
+                .child(ctrl(
+                    "density-toggle",
+                    if inv.layout.density == Density::Standard {
+                        "Строки: обычные"
+                    } else {
+                        "Строки: компактные"
+                    },
+                    &desktop.density_focus,
+                    Command::ToggleDensity,
+                ))
+                .child(ctrl(
+                    "layout-reset",
+                    "Сбросить вид",
+                    &desktop.reset_layout_focus,
+                    Command::ResetLayout,
+                ))
+                .when(
+                    matches!(desktop.storage.layout, LayoutState::Error(_)),
+                    |this| {
+                        this.child(ctrl(
+                            "layout-retry",
+                            "Повторить сохранение",
+                            &desktop.retry_layout_focus,
+                            Command::RetryLayoutSave,
+                        ))
+                    },
+                )
+                .child(TextStyle::Caption.apply(div().child(status))),
+        )
+        .when(inv.layout.show_columns, |this| {
+            this.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(Spacing::S4.px())
+                    .child("Имя: всегда")
+                    .children(ProgramColumn::ALL.into_iter().skip(1).map(|c| {
+                        let id = [
+                            "column-name",
+                            "column-version",
+                            "column-type",
+                            "column-size",
+                            "column-date",
+                            "column-scope",
+                        ][c.index()];
+                        let b = button(
+                            id,
+                            format!(
+                                "{}: {}",
+                                c.label(),
+                                if inv.columns.is_visible(c) {
+                                    "показано"
+                                } else {
+                                    "скрыто"
+                                }
+                            ),
+                            ButtonVariant::Secondary,
+                            state,
+                            palette,
+                        );
+                        if enabled {
+                            control(
+                                b,
+                                &desktop.column_focus[c.index()],
+                                Command::ToggleColumn(c),
+                                cx,
+                            )
+                        } else {
+                            b
+                        }
+                    })),
+            )
+        })
+}
 fn table(desktop: &Desktop, palette: Palette, cx: &Context<Desktop>) -> Stateful<Div> {
     let inventory = &desktop.inventory;
     let list = if inventory.visible.is_empty() {
@@ -305,6 +440,7 @@ fn table(desktop: &Desktop, palette: Palette, cx: &Context<Desktop>) -> Stateful
             )
     } else {
         let view = cx.weak_entity();
+        let resize_view = cx.weak_entity();
         let header = program_header(
             &inventory.columns,
             inventory.query.sort,
@@ -312,6 +448,11 @@ fn table(desktop: &Desktop, palette: Palette, cx: &Context<Desktop>) -> Stateful
             move |column, window, cx| {
                 if let Some(view) = view.upgrade() {
                     view.update(cx, |this, cx| this.sort_programs(column, window, cx));
+                }
+            },
+            move |e, window, cx| {
+                if let Some(view) = resize_view.upgrade() {
+                    view.update(cx, |this, cx| this.resize_column(e, window, cx));
                 }
             },
         );
@@ -324,14 +465,16 @@ fn table(desktop: &Desktop, palette: Palette, cx: &Context<Desktop>) -> Stateful
             cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                 let mut rows = Vec::with_capacity(range.len());
                 for index in range {
+                    let icon = this.program_icon(index, window, cx);
                     let Some(row) = this.inventory.row(index) else {
                         continue;
                     };
                     let id = row.application.id;
-                    let data = row_data(row);
+                    let data = row_data(row, icon);
                     let selection = &this.inventory.selection;
                     let state = ProgramRowState {
                         selected: selection.selected.contains(&id),
+                        density: this.inventory.layout.density,
                         focused: selection.focused == Some(id)
                             && this.table_focus.is_focused(window),
                     };
@@ -417,12 +560,25 @@ fn table(desktop: &Desktop, palette: Palette, cx: &Context<Desktop>) -> Stateful
             cx.notify();
             cx.stop_propagation();
         }))
+        .on_action(cx.listener(|this, _: &OpenProgramMenu, window, cx| {
+            if this.table_focus.is_focused(window) {
+                this.open_focused_menu(window, cx);
+                cx.stop_propagation();
+            }
+        }))
+        .on_action(cx.listener(|this, _: &CopyProgramPath, window, cx| {
+            if this.table_focus.is_focused(window) {
+                this.copy_focused_path(window, cx);
+                cx.stop_propagation();
+            }
+        }))
         .child(list)
 }
 
 fn phase_panel(inventory: &Inventory, palette: Palette) -> Div {
     let (title, detail, warning) = match inventory.phase {
         ScanPhase::Idle => ("Список ещё не проверялся", "Обновление читает записи Win32/MSI компьютера и текущего пользователя, сохраняет локальный каталог SQLite. Чужие профили не читаются. Установщики не запускаются; удаления нет.".to_owned(), false),
+        ScanPhase::Running if inventory.metadata_checking=>("Проверяем связанные метаданные",format!("Основные источники просмотрены. {}",inventory.metadata_progress.map_or_else(||"Проверяем дополнительные источники.".to_owned(),|(processed,total)|format!("Обработано {processed} из {total} записей."))),false),
         ScanPhase::Running => ("Обнаруживаем программы", format!("Источник: {} · получено записей: {}. {}", inventory.current_source.as_ref().map_or("Подготовка", source_label), inventory.observed, if inventory.finished_at.is_some() { "Пока показан предыдущий каталог." } else { "Ожидаем результат." }), false),
         ScanPhase::Cancelling => ("Отмена обнаружения", "Ожидаем завершения текущего вызова Windows. Незавершённый результат не будет записан как новый каталог.".into(), true),
         ScanPhase::Saving => ("Сохраняем каталог", "Обнаружение закончено. Обновляем локальную базу; прежний список остаётся до подтверждения записи.".into(), false),
@@ -433,7 +589,8 @@ fn phase_panel(inventory: &Inventory, palette: Palette) -> Div {
             let label = match status { Some(DiscoveryStatus::Complete) if inventory.omitted_records == 0 => "Win32/MSI проверены",
             Some(DiscoveryStatus::Complete) => "Каталог с пропусками", Some(DiscoveryStatus::Partial) => "Частичный каталог", Some(DiscoveryStatus::Truncated) => "Каталог ограничен", _ => "Каталог получен" };
             let mut detail = format!("{} приложений в полученной выборке. {}", inventory.catalog.len(), if inventory.persisted && inventory.conflicts != 0 { "Сохранена непротиворечивая часть; конфликтующие записи остаются в памяти." } else if inventory.persisted { "Локальная запись подтверждена." } else { "Результат только в памяти; сохранение не подтверждено." });
-            if inventory.omitted_records > 0 { detail.push_str(&format!(" Пропущено неполных/некорректных записей: {}.", inventory.omitted_records)); }
+            if inventory.omitted_records > 0 { detail.push_str(&format!(" Без имени: {}; некорректных: {}; ограничено: {}.",inventory.omissions[0],inventory.omissions[1],inventory.omissions[2])); }
+            if inventory.supplemental_unchecked>0{detail.push_str(&format!(" Связанные метаданные не подтверждены: {}.",inventory.supplemental_unchecked));}
             if inventory.ambiguous_matches > 0 { detail.push_str(&format!(" Неоднозначных совпадений: {}.", inventory.ambiguous_matches)); }
             if inventory.conflicts > 0 { detail.push_str(&format!(" Конфликтов идентичности: {}.", inventory.conflicts)); }
             if let Some(error) = &inventory.error { detail.push_str(&format!(" {error}")); }
@@ -506,8 +663,31 @@ fn coverage_panel(inventory: &Inventory, palette: Palette) -> Stateful<Div> {
                     )),
             )
         }))
+        .children(inventory.supplemental_coverage.iter().map(|c| {
+            TextStyle::Caption.apply(div().child(format!(
+                "{} · {} · замечено {} · принято {} · ошибок {}",
+                match c.source {
+                    AssociationSource::AppPathsMachine => "App Paths · компьютер",
+                    AssociationSource::AppPathsCurrentUser => "App Paths · пользователь",
+                    AssociationSource::StartMenuCurrentUser => "Пуск · пользователь",
+                    AssociationSource::StartMenuCommon => "Пуск · общий",
+                    AssociationSource::DesktopCurrentUser => "Рабочий стол · пользователь",
+                    AssociationSource::DesktopCommon => "Рабочий стол · общий",
+                },
+                match c.status {
+                    SupplementalStatus::Complete => "Обход завершён",
+                    SupplementalStatus::Partial => "Частично",
+                    SupplementalStatus::Unavailable => "Недоступен",
+                    SupplementalStatus::Cancelled => "Отменён",
+                    SupplementalStatus::Truncated => "Ограничен",
+                    SupplementalStatus::NotRun => "Не проверен",
+                },
+                c.observed,
+                c.accepted,
+                c.issue_count
+            )))
+        }))
 }
-
 fn source_label(source: &DiscoverySource) -> &'static str {
     match source {
         DiscoverySource::ArpMachine32 => "HKLM · 32-bit",
@@ -531,10 +711,11 @@ fn coverage_label(status: &SourceStatus) -> &'static str {
     }
 }
 
-fn row_data(row: &IndexedApplication) -> ProgramRowData {
+fn row_data(row: &IndexedApplication, icon: ProgramIcon) -> ProgramRowData {
     let app = &row.application;
     ProgramRowData {
         key: ElementId::Uuid(app.id.as_uuid()),
+        icon,
         name: visual_text(&app.name).into(),
         publisher: app.publisher.as_deref().map(visual_text).map(Into::into),
         version: app
@@ -564,18 +745,17 @@ fn row_data(row: &IndexedApplication) -> ProgramRowData {
             )
             .into(),
         scope: scope_label(&app.scope).into(),
-        protection_note: (app.protection == Protection::Protected)
-            .then(|| "Защищённый объект".into()),
+        protection_note: row_protection(row).map(Into::into),
     }
 }
-fn detail_data(row: &IndexedApplication) -> ProgramDetailsData {
+fn detail_data(row: &IndexedApplication, icon: ProgramIcon) -> ProgramDetailsData {
     let app = &row.application;
     let field = |label: &'static str, value: String| ProgramDetailField {
         label: label.into(),
         value: value.into(),
     };
     let unknown = || "Неизвестно".to_owned();
-    let fields = vec![
+    let mut fields = vec![
         field(
             "Версия",
             app.version
@@ -589,7 +769,30 @@ fn detail_data(row: &IndexedApplication) -> ProgramDetailsData {
             installation_source(app.installation_source).into(),
         ),
         field("Область", scope_label(&app.scope).into()),
-        field("Архитектура", architecture_label(app.architecture).into()),
+        field(
+            "Архитектура",
+            if row.details.architecture_conflict {
+                "Противоречащие сведения · неизвестно".into()
+            } else {
+                format!(
+                    "{} · {}",
+                    architecture_label(app.architecture),
+                    row.details
+                        .architecture_origin
+                        .map_or("Источник не подтверждён", |o| o
+                            .label())
+                )
+            },
+        ),
+        field(
+            "WindowsInstaller · регистрация",
+            row.details.windows_installer().label().into(),
+        ),
+        field(
+            "SystemComponent",
+            row.details.system_component().label().into(),
+        ),
+        field("NoRemove", row.details.no_remove().label().into()),
         field("Подпись", signature_label(app.signature).into()),
         field(
             "Защита",
@@ -651,7 +854,65 @@ fn detail_data(row: &IndexedApplication) -> ProgramDetailsData {
             },
         ),
     ];
-    ProgramDetailsData { name: visual_text(&app.name).into(), publisher: app.publisher.as_deref().map(visual_text).map(SharedString::from), fields, protection_note: protection_note(app.protection).map(Into::into), availability_note: "Сканирование остатков, запуск удаления и проверка связанных объектов пока не подключены.".into() }
+    if let Some(architecture) = row.details.msi_template_architecture {
+        fields.push(field(
+            "MSI · шаблон пакета",
+            architecture_label(architecture).into(),
+        ));
+    }
+    if let Some(exe) = &row.details.executable {
+        fields.push(field("Связанный EXE · источник", exe.source.label().into()));
+        fields.push(field(
+            "PE архитектура",
+            architecture_label(exe.architecture).into(),
+        ));
+        fields.push(field(
+            "Встроенная подпись · наличие",
+            exe.embedded_signature.label().into(),
+        ));
+        if let Some(v) = &exe.version {
+            fields.push(field("PE-версия", visual_text(v)));
+        }
+    }
+    for r in &row.details.registrations {
+        for e in &r.fields {
+            let hidden = matches!(
+                e.field,
+                RegistrationField::UninstallString
+                    | RegistrationField::QuietUninstallString
+                    | RegistrationField::ModifyPath
+                    | RegistrationField::UrlInfoAbout
+                    | RegistrationField::DisplayIcon
+            );
+            let value = match &e.state {
+                RegistrationState::Unavailable => "Недоступно".into(),
+                RegistrationState::Missing => "Нет значения".into(),
+                RegistrationState::Invalid {
+                    native_type,
+                    byte_count,
+                } => format!("Некорректное значение · тип {native_type} · {byte_count} байт"),
+                RegistrationState::Text {
+                    byte_count,
+                    safe_text,
+                } => {
+                    if hidden {
+                        format!("Наличие зафиксировано · {byte_count} байт · скрыто")
+                    } else {
+                        safe_text.as_ref().map_or_else(
+                            || format!("Наличие зафиксировано · {byte_count} байт"),
+                            |t| visual_text(&t.display_lossy()),
+                        )
+                    }
+                }
+                RegistrationState::Dword { value } => value.to_string(),
+            };
+            fields.push(ProgramDetailField {
+                label: format!("{} · {}", r.source.label(), e.field.label()).into(),
+                value: value.into(),
+            });
+        }
+    }
+    ProgramDetailsData { icon, name: visual_text(&app.name).into(), publisher: app.publisher.as_deref().map(visual_text).map(SharedString::from), fields, protection_note: protection_note(app.protection).map(Into::into), availability_note: "Сканирование остатков, запуск удаления и проверка связанных объектов пока не подключены.".into() }
 }
 /// Render untrusted registry/MSI metadata without hidden controls or bidi
 /// overrides, preserving exact identities and stored strings unchanged.
@@ -687,6 +948,17 @@ fn date_label(timestamp: i64) -> String {
         .unwrap_or("—")
         .to_owned()
 }
+fn row_protection(row: &IndexedApplication) -> Option<&'static str> {
+    if row.details.system_component() == RegistrationFlag::Set {
+        Some("Системный компонент")
+    } else if row.details.no_remove() == RegistrationFlag::Set {
+        Some("NoRemove: штатное удаление ограничено")
+    } else if row.application.protection == Protection::Protected {
+        Some("Защищённый объект")
+    } else {
+        None
+    }
+}
 fn protection_note(protection: Protection) -> Option<&'static str> {
     match protection {
         Protection::Protected => Some("Защищённый объект"),
@@ -706,7 +978,7 @@ fn architecture_label(value: Architecture) -> &'static str {
 }
 fn signature_label(value: SignatureStatus) -> &'static str {
     match value {
-        SignatureStatus::Verified => "Проверена",
+        SignatureStatus::Verified => "Проверена локально (кэш доверия)",
         SignatureStatus::Invalid => "Недействительна",
         SignatureStatus::Unsigned => "Без подписи",
         SignatureStatus::Unknown => "Не проверена",

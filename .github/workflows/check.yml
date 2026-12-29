@@ -2,12 +2,16 @@ name: Windows checks
 
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review]
 
 permissions:
   contents: read
 
 jobs:
   checks:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.draft == false
     name: Rust / Windows x64
     runs-on: windows-latest
     steps:

@@ -1,23 +1,32 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AppContext, Context, Entity, FocusHandle, Focusable, Font, IntoElement, Render, ScrollStrategy,
-    Subscription, Window, actions,
+    AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable, Font, IntoElement, Pixels,
+    Point, Render, ScrollStrategy, Subscription, Window, actions, point,
 };
 use rustyclear_domain::ApplicationId;
 use rustyclear_ui::{
     components::{
-        programs::{ProgramColumn, ProgramRowEvent},
+        programs::{
+            ProgramColumn, ProgramIcon, ProgramInspectorResizeEvent, ProgramMenuAction,
+            ProgramResizeEvent, ProgramRowEvent,
+        },
         search::{SearchChanged, SearchInput, SearchPasteError},
     },
-    theme::{Palette, ThemeMode, font_for_ui},
+    theme::{Density, Palette, ThemeMode, font_for_ui},
 };
 use rustyclear_windows::{HostStatus, probe_host};
 
 use crate::{
-    inventory::{Inventory, ScanPhase, query::Filter},
+    inventory::{
+        Inventory, ScanPhase,
+        icons::Icons,
+        path_actions::{PathAction, PathActions, perform},
+        query::Filter,
+    },
+    program_menu::ProgramMenu,
     review::{ReviewContent, ReviewState},
-    storage_worker::{StorageState, ThemeState},
+    storage_worker::{LayoutState, StorageState, ThemeState},
     views,
 };
 
@@ -36,7 +45,12 @@ actions!(
         ListOpen,
         ListSelectAll,
         FocusSearch,
-        CloseDetails
+        CloseDetails,
+        OpenProgramMenu,
+        CloseProgramMenu,
+        MenuNext,
+        MenuPrevious,
+        CopyProgramPath
     ]
 );
 
@@ -61,6 +75,11 @@ pub(super) enum Command {
     StartReview,
     RecheckReview,
     CloseReview,
+    ToggleColumn(ProgramColumn),
+    ToggleDensity,
+    ToggleColumns,
+    ResetLayout,
+    RetryLayoutSave,
 }
 
 pub(super) struct Desktop {
@@ -73,16 +92,28 @@ pub(super) struct Desktop {
     pub probing: bool,
     pub storage: StorageState,
     pub inventory: Inventory,
+    pub icons: Icons,
+    pub program_menu: Option<ProgramMenu>,
+    pub menu_focus: [FocusHandle; 4],
+    pub path_actions: PathActions,
+    #[cfg(test)]
+    fixture_mode: bool,
     pub review: ReviewState,
     pub review_open_focus: FocusHandle,
     pub review_back_focus: FocusHandle,
     pub review_recheck_focus: FocusHandle,
+    pub columns_focus: FocusHandle,
+    pub column_focus: [FocusHandle; 6],
+    pub density_focus: FocusHandle,
+    pub reset_layout_focus: FocusHandle,
+    pub retry_layout_focus: FocusHandle,
     pub search: Entity<SearchInput>,
     search_palette: Palette,
+    inspector_overlay: bool,
     pub programs_focus: FocusHandle,
     pub table_focus: FocusHandle,
     pub details_focus: FocusHandle,
-    pub filter_focus: [FocusHandle; 5],
+    pub filter_focus: [FocusHandle; 6],
     pub cancel_focus: FocusHandle,
     pub selection_focus: FocusHandle,
     pub coverage_focus: FocusHandle,
@@ -96,16 +127,47 @@ pub(super) struct Desktop {
     pub theme_focus: [FocusHandle; 3],
     pub closing_since: Option<Instant>,
     _appearance: Subscription,
+    _activation: Subscription,
+    _table_blur: Subscription,
 }
 
 impl Desktop {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, has_local_font: bool) -> Self {
         let appearance = cx.observe_window_appearance(window, |_, _, cx| cx.notify());
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.inventory.layout.cancel(&mut this.inventory.columns);
+                if this.program_menu.take().is_some() {
+                    window.focus(&this.table_focus)
+                }
+                this.path_actions.cancel();
+                cx.notify();
+            }
+        });
+        let table_focus = cx.focus_handle().tab_index(13).tab_stop(true);
+        let table_blur = cx.on_blur(&table_focus, window, |this, window, cx| {
+            if !this.table_focus.is_focused(window) && this.path_actions.busy() {
+                this.path_actions.cancel();
+                cx.notify();
+            }
+        });
         let search_palette = Palette::for_appearance(ThemeMode::System, window.appearance());
         let search = cx.new(|cx| {
             let mut input = SearchInput::new(search_palette, cx);
+            #[cfg(test)]
+            input.set_clipboard_writes_enabled(false, cx);
             input.set_paste_reader(
-                || rustyclear_windows::read_query_clipboard_text().map_err(|_| SearchPasteError),
+                || {
+                    #[cfg(test)]
+                    {
+                        Err(SearchPasteError)
+                    }
+                    #[cfg(not(test))]
+                    {
+                        rustyclear_windows::read_query_clipboard_text()
+                            .map_err(|_| SearchPasteError)
+                    }
+                },
                 cx,
             );
             input
@@ -129,14 +191,31 @@ impl Desktop {
             probing: false,
             storage: StorageState::new(),
             inventory: Inventory::new(),
+            icons: Icons::default(),
+            program_menu: None,
+            menu_focus: std::array::from_fn(|i| {
+                cx.focus_handle().tab_index(28 + i as isize).tab_stop(true)
+            }),
+            path_actions: PathActions::default(),
+            #[cfg(test)]
+            fixture_mode: false,
             review: ReviewState::default(),
             review_open_focus: cx.focus_handle().tab_index(17).tab_stop(true),
             review_back_focus: cx.focus_handle().tab_index(5).tab_stop(true),
             review_recheck_focus: cx.focus_handle().tab_index(6).tab_stop(true),
+            columns_focus: cx.focus_handle().tab_index(18).tab_stop(true),
+            column_focus: std::array::from_fn(|i| {
+                cx.focus_handle().tab_index(19 + i as isize).tab_stop(true)
+            }),
+            density_focus: cx.focus_handle().tab_index(25).tab_stop(true),
+            reset_layout_focus: cx.focus_handle().tab_index(26).tab_stop(true),
+            retry_layout_focus: cx.focus_handle().tab_index(27).tab_stop(true),
             search,
             search_palette,
+            inspector_overlay: window.viewport_size().width
+                < gpui::px(rustyclear_ui::theme::geometry::INSPECTOR_OVERLAY_THRESHOLD),
             programs_focus: cx.focus_handle().tab_index(2).tab_stop(true),
-            table_focus: cx.focus_handle().tab_index(13).tab_stop(true),
+            table_focus,
             details_focus: cx.focus_handle().tab_index(14).tab_stop(true),
             filter_focus: std::array::from_fn(|i| {
                 cx.focus_handle().tab_index(7 + i as isize).tab_stop(true)
@@ -158,6 +237,8 @@ impl Desktop {
             ],
             closing_since: None,
             _appearance: appearance,
+            _activation: activation,
+            _table_blur: table_blur,
         };
         let view = cx.weak_entity();
         // Never block the native close callback on SQLite. Briefly defer exit
@@ -167,7 +248,10 @@ impl Desktop {
                 return true;
             };
             view.update(cx, |this, cx| {
-                if !this.storage.saving() && this.inventory.phase != ScanPhase::Saving {
+                if !this.storage.saving()
+                    && !this.storage.layout_saving()
+                    && this.inventory.phase != ScanPhase::Saving
+                {
                     return true;
                 }
                 if this
@@ -197,6 +281,9 @@ impl Desktop {
         match command {
             Command::Open(page) => {
                 self.review.close();
+                self.program_menu = None;
+                self.path_actions.cancel();
+                self.inventory.layout.cancel(&mut self.inventory.columns);
                 self.page = page;
                 if page == Page::History {
                     self.storage.refresh();
@@ -241,6 +328,7 @@ impl Desktop {
                 self.queue_query(window, cx);
             }
             Command::ClearSelection => {
+                self.path_actions.cancel();
                 self.inventory.selection.clear();
                 self.validate_review_target();
             }
@@ -252,7 +340,10 @@ impl Desktop {
                         .iter()
                         .position(|column| *column == sort.column)
                         .unwrap_or(0);
-                    ProgramColumn::ALL[(index + 1) % ProgramColumn::ALL.len()]
+                    (1..=6)
+                        .map(|offset| ProgramColumn::ALL[(index + offset) % 6])
+                        .find(|c| self.inventory.columns.is_visible(*c))
+                        .unwrap_or(ProgramColumn::Name)
                 } else {
                     sort.column
                 };
@@ -261,6 +352,13 @@ impl Desktop {
             Command::StartReview => self.start_review(false, window, cx),
             Command::RecheckReview => self.start_review(true, window, cx),
             Command::CloseReview => self.close_review(window, cx),
+            Command::ToggleColumn(c) => self.toggle_column(c, window, cx),
+            Command::ToggleDensity => self.toggle_density(window, cx),
+            Command::ToggleColumns => {
+                self.inventory.layout.show_columns = !self.inventory.layout.show_columns
+            }
+            Command::ResetLayout => self.reset_layout(window, cx),
+            Command::RetryLayoutSave => self.save_layout(window, cx),
         }
         self.poll_storage(window, cx);
         cx.notify();
@@ -277,6 +375,7 @@ impl Desktop {
                 timer.timer(Duration::from_millis(40)).await;
                 let result = view.update_in(cx, |this, window, cx| {
                     let changed = this.storage.poll(&mut this.theme);
+                    this.accept_loaded_layout(window, cx);
                     this.accept_inventory_commit(window, cx);
                     this.accept_review_result(window, cx);
                     let busy = this.storage.busy();
@@ -285,10 +384,12 @@ impl Desktop {
                     }
                     if this.closing_since.is_some()
                         && !this.storage.saving()
+                        && !this.storage.layout_saving()
                         && this.inventory.phase != ScanPhase::Saving
                     {
                         this.closing_since = None;
                         if !matches!(this.storage.theme, ThemeState::Error(_))
+                            && !matches!(this.storage.layout, LayoutState::Error(_))
                             && this.inventory.error.is_none()
                         {
                             window.remove_window();
@@ -308,13 +409,44 @@ impl Desktop {
         .detach();
     }
 
+    #[cfg(test)]
+    pub(crate) fn seed_fixture(
+        &mut self,
+        catalog: crate::inventory::Catalog,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.fixture_mode = true;
+        self.inventory.seed_fixture(catalog);
+        self.page = Page::Programs;
+        self.queue_query(window, cx);
+        window.focus(&self.programs_focus);
+        cx.notify()
+    }
+    pub(crate) fn native_scan_available(&self) -> bool {
+        #[cfg(test)]
+        {
+            !self.fixture_mode
+        }
+        #[cfg(not(test))]
+        {
+            true
+        }
+    }
     fn start_inventory(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.native_scan_available() {
+            return;
+        }
         if self.inventory.busy() {
             return;
         }
         self.review
             .invalidate("Список программ обновляется. Прежняя проверка недействительна.");
+        self.inventory.layout.cancel(&mut self.inventory.columns);
+        self.program_menu = None;
+        self.path_actions.cancel();
         self.inventory.start();
+        self.icons.reset(self.inventory.generation());
         if !self.inventory.scanning() {
             return;
         }
@@ -326,6 +458,7 @@ impl Desktop {
                     let (changed, commit) = this.inventory.poll_scan();
                     if let Some(commit) = commit {
                         this.storage.queue_inventory(commit);
+                        this.accept_loaded_layout(window, cx);
                         this.accept_inventory_commit(window, cx);
                         this.accept_review_result(window, cx);
                         this.poll_storage(window, cx);
@@ -357,8 +490,15 @@ impl Desktop {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(self.storage.layout, LayoutState::Loading)
+            || !self.inventory.columns.is_visible(column)
+        {
+            return;
+        }
+        self.inventory.layout.cancel(&mut self.inventory.columns);
         self.inventory.sort(column);
         self.queue_query(window, cx);
+        self.save_layout(window, cx);
         cx.notify();
     }
 
@@ -383,6 +523,14 @@ impl Desktop {
                     if this.inventory.apply_query(revision, visible) {
                         this.inventory.query_running = false;
                         this.validate_review_target();
+                        this.validate_path_target();
+                        if this
+                            .program_menu
+                            .as_ref()
+                            .is_some_and(|m| this.inventory.current_row(m.id).is_none())
+                        {
+                            this.close_program_menu(window, cx);
+                        }
                         if this.inventory.selection.inspector.is_none()
                             && this.details_focus.is_focused(window)
                         {
@@ -411,6 +559,11 @@ impl Desktop {
     ) {
         self.inventory.row_event(id, event);
         self.validate_review_target();
+        self.validate_path_target();
+        if let ProgramRowEvent::ContextMenu { at } = event {
+            self.open_program_menu(id, at, window, cx);
+            return;
+        }
         if matches!(
             event,
             ProgramRowEvent::Details
@@ -428,6 +581,7 @@ impl Desktop {
 
     pub(crate) fn list_step(&mut self, down: bool, extend: bool, cx: &mut Context<Self>) {
         if let Some(index) = self.inventory.step(down, extend) {
+            self.validate_path_target();
             self.inventory
                 .scroll
                 .scroll_to_item(index, ScrollStrategy::Top);
@@ -437,6 +591,7 @@ impl Desktop {
 
     pub(crate) fn open_focused(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.inventory.open_focused();
+        self.validate_path_target();
         self.validate_review_target();
         if self.inventory.selection.inspector.is_some() {
             window.focus(&self.details_focus);
@@ -446,6 +601,8 @@ impl Desktop {
 
     pub(crate) fn close_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.inventory.selection.inspector.take().is_some() {
+            self.path_actions.cancel();
+            self.inventory.layout.cancel(&mut self.inventory.columns);
             self.validate_review_target();
             window.focus(&self.table_focus);
             cx.notify();
@@ -454,12 +611,15 @@ impl Desktop {
 
     pub(crate) fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.inventory.selection.inspector = None;
+        self.path_actions.cancel();
         self.validate_review_target();
         cx.notify();
         window.focus(&self.search.read(cx).focus_handle(cx));
     }
 
     fn start_review(&mut self, recheck: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.inventory.layout.cancel(&mut self.inventory.columns);
+        self.path_actions.cancel();
         if self.review.loading() {
             return;
         }
@@ -548,6 +708,323 @@ impl Desktop {
         cx.notify();
     }
 
+    fn accept_loaded_layout(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if let Some(p) = self.storage.loaded_layout.take() {
+            let sort = self.inventory.layout.apply(&mut self.inventory.columns, p);
+            if self.inventory.query.sort != sort {
+                self.inventory.query.sort = sort;
+                self.inventory.invalidate_query();
+                self.queue_query(window, cx);
+            }
+            cx.notify();
+        }
+    }
+    fn save_layout(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if matches!(self.storage.layout, LayoutState::Loading) {
+            return;
+        }
+        if self.inventory.layout.dragging() {
+            self.inventory.layout.cancel(&mut self.inventory.columns);
+        }
+        self.storage.save_layout(
+            self.inventory
+                .layout
+                .preferences(&self.inventory.columns, self.inventory.query.sort),
+        );
+        self.poll_storage(window, cx);
+        cx.notify();
+    }
+    pub(crate) fn resize_column(
+        &mut self,
+        e: ProgramResizeEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.storage.layout, LayoutState::Loading) {
+            return;
+        }
+        if self
+            .inventory
+            .layout
+            .column_event(&mut self.inventory.columns, e)
+        {
+            self.save_layout(window, cx)
+        }
+        cx.notify();
+    }
+    pub(crate) fn resize_inspector(
+        &mut self,
+        e: ProgramInspectorResizeEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.storage.layout, LayoutState::Loading) {
+            return;
+        }
+        if self
+            .inventory
+            .layout
+            .inspector_event(&mut self.inventory.columns, e)
+        {
+            self.save_layout(window, cx)
+        }
+        cx.notify();
+    }
+    fn toggle_column(&mut self, c: ProgramColumn, window: &Window, cx: &mut Context<Self>) {
+        if c == ProgramColumn::Name || matches!(self.storage.layout, LayoutState::Loading) {
+            return;
+        }
+        self.inventory.layout.cancel(&mut self.inventory.columns);
+        let v = !self.inventory.columns.is_visible(c);
+        self.inventory.columns.set_visible(c, v);
+        if !v && self.inventory.query.sort.column == c {
+            self.inventory.query.sort = Default::default();
+            self.inventory.invalidate_query();
+            self.queue_query(window, cx);
+        }
+        self.save_layout(window, cx)
+    }
+    fn toggle_density(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if matches!(self.storage.layout, LayoutState::Loading) {
+            return;
+        }
+        self.inventory.layout.cancel(&mut self.inventory.columns);
+        self.inventory.layout.density = if self.inventory.layout.density == Density::Standard {
+            Density::Compact
+        } else {
+            Density::Standard
+        };
+        if let Some(i) = self.inventory.focused_position() {
+            self.inventory.scroll.scroll_to_item(i, ScrollStrategy::Top);
+        }
+        self.save_layout(window, cx)
+    }
+    fn reset_layout(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if matches!(self.storage.layout, LayoutState::Loading) {
+            return;
+        }
+        let sort = self.inventory.layout.apply(
+            &mut self.inventory.columns,
+            rustyclear_storage::ProgramTablePreferences::default(),
+        );
+        if self.inventory.query.sort != sort {
+            self.inventory.query.sort = sort;
+            self.inventory.invalidate_query();
+            self.queue_query(window, cx);
+        }
+        self.save_layout(window, cx)
+    }
+    pub(crate) fn program_icon(
+        &mut self,
+        index: usize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> ProgramIcon {
+        if !self.native_scan_available() {
+            return ProgramIcon::Unavailable;
+        }
+        let Some(row) = self.inventory.row(index) else {
+            return ProgramIcon::Unavailable;
+        };
+        if self.inventory.phase != ScanPhase::Ready {
+            return self.icons.peek(row.application.id);
+        }
+        let icon = self.icons.request(row, self.inventory.generation());
+        if self.icons.busy() && !self.icons.polling {
+            self.icons.polling = true;
+            let timer = cx.background_executor().clone();
+            cx.spawn_in(window, async move |view, cx| {
+                loop {
+                    timer.timer(Duration::from_millis(40)).await;
+                    let r = view.update_in(cx, |this, _, cx| {
+                        let changed = this.icons.poll();
+                        let busy = this.icons.busy();
+                        if !busy {
+                            this.icons.polling = false
+                        }
+                        if changed {
+                            cx.notify()
+                        }
+                        busy
+                    });
+                    if !matches!(r, Ok(true)) {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        icon
+    }
+    pub(crate) fn escape_programs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.path_actions.busy() {
+            self.path_actions.cancel();
+            cx.notify();
+            return;
+        }
+        if self.program_menu.is_some() {
+            self.close_program_menu(window, cx)
+        } else if self.inventory.layout.cancel(&mut self.inventory.columns) {
+            cx.notify()
+        } else if self.inventory.selection.inspector.is_some() {
+            self.close_details(window, cx)
+        } else {
+            self.inventory.selection.clear();
+            self.validate_review_target();
+            cx.notify()
+        }
+    }
+    pub(crate) fn open_focused_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.inventory.selection.focused {
+            let v = window.viewport_size();
+            self.open_program_menu(id, point(v.width / 2., v.height / 2.), window, cx)
+        }
+    }
+    fn open_program_menu(
+        &mut self,
+        id: ApplicationId,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.inventory.current_row(id).is_none() {
+            return;
+        }
+        self.inventory.layout.cancel(&mut self.inventory.columns);
+        self.inventory.selection.focused = Some(id);
+        self.validate_path_target();
+        let path = self.native_scan_available()
+            && self.inventory.path_target(id).is_some()
+            && !self.path_actions.busy();
+        let review = self
+            .inventory
+            .review_target_for(id)
+            .is_some_and(|t| self.review.eligible(&t));
+        self.program_menu = Some(ProgramMenu {
+            id,
+            at,
+            enabled: [true, path, path, review],
+        });
+        window.focus(&self.menu_focus[0]);
+        cx.notify()
+    }
+    pub(crate) fn close_program_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.program_menu.take().is_some() {
+            window.focus(&self.table_focus);
+            cx.notify()
+        }
+    }
+    pub(crate) fn menu_step(&self, forward: bool, window: &mut Window) {
+        let Some(m) = &self.program_menu else { return };
+        let start = self
+            .menu_focus
+            .iter()
+            .position(|f| f.is_focused(window))
+            .unwrap_or(if forward { 3 } else { 0 });
+        for n in 1..=4 {
+            let i = if forward {
+                (start + n) % 4
+            } else {
+                (start + 4 - n) % 4
+            };
+            if m.enabled[i] {
+                window.focus(&self.menu_focus[i]);
+                break;
+            }
+        }
+    }
+    pub(crate) fn menu_action(
+        &mut self,
+        a: ProgramMenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(m) = self.program_menu.take() else {
+            return;
+        };
+        window.focus(&self.table_focus);
+        if !m.enabled(a) || self.inventory.current_row(m.id).is_none() {
+            cx.notify();
+            return;
+        }
+        match a {
+            ProgramMenuAction::Details => {
+                self.program_row(m.id, ProgramRowEvent::Details, window, cx)
+            }
+            ProgramMenuAction::Review => {
+                self.inventory.row_event(m.id, ProgramRowEvent::Details);
+                self.start_review(false, window, cx)
+            }
+            ProgramMenuAction::CopyPath => {
+                self.start_path_action(m.id, PathAction::Copy, window, cx)
+            }
+            ProgramMenuAction::OpenFolder => {
+                self.start_path_action(m.id, PathAction::Open, window, cx)
+            }
+        }
+        cx.notify();
+    }
+    pub(crate) fn copy_focused_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.inventory.selection.focused {
+            self.start_path_action(id, PathAction::Copy, window, cx)
+        }
+    }
+    fn validate_path_target(&mut self) {
+        if self.path_actions.busy()
+            && !self.inventory.selection.focused.is_some_and(|id| {
+                self.inventory.path_target(id).is_some()
+                    && self.path_actions.matches(id, self.inventory.generation())
+            })
+        {
+            self.path_actions.cancel();
+        }
+    }
+    fn start_path_action(
+        &mut self,
+        id: ApplicationId,
+        action: PathAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.native_scan_available()
+            || !window.is_window_active()
+            || !self.table_focus.is_focused(window)
+            || self.inventory.selection.focused != Some(id)
+            || self.path_actions.busy()
+        {
+            return;
+        }
+        let Some(row) = self.inventory.path_target(id) else {
+            self.path_actions.message = Some("Нет актуальной известной папки.");
+            cx.notify();
+            return;
+        };
+        let application = row.application.clone();
+        let g = self.inventory.generation();
+        let Some((seq, cancel)) = self.path_actions.begin(id, g, action) else {
+            return;
+        };
+        let task = cx
+            .background_executor()
+            .spawn(async move { perform(application, action, cancel) });
+        cx.spawn_in(window, async move |view, cx| {
+            let r = task.await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                let current = this.page == Page::Programs
+                    && this.inventory.generation() == g
+                    && this.inventory.selection.focused == Some(id)
+                    && this.inventory.path_target(id).is_some()
+                    && (action == PathAction::Open
+                        || (window.is_window_active() && this.table_focus.is_focused(window)));
+                if let Some(text) = this.path_actions.finish(seq, current, r) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text))
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
     fn refresh_host(&mut self, cx: &mut Context<Self>) {
         if self.probing {
             return;
@@ -573,6 +1050,12 @@ impl Desktop {
 
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let overlay = window.viewport_size().width
+            < gpui::px(rustyclear_ui::theme::geometry::INSPECTOR_OVERLAY_THRESHOLD);
+        if overlay != self.inspector_overlay {
+            self.inspector_overlay = overlay;
+            self.inventory.layout.cancel(&mut self.inventory.columns);
+        }
         let palette = Palette::for_appearance(self.theme, window.appearance());
         if self.search_palette != palette {
             self.search_palette = palette;

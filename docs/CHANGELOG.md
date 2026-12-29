@@ -1,5 +1,12 @@
 # Изменения
 
+## 2026-12-29 — F03-completion, рабочий каталог (текущая cloud-реализация, приёмка ожидается)
+
+- SQLite v4: аддитивная миграция, typed layout defaults 340px inspector, сохранение ширин/видимости/сортировки/плотности/инспектора через текущий actor с подтверждением последней записи. Drag/keyboard/context actions в обычном UI; без новых продуктовых feature flags.
+- Поля реестра/MSI с distinct Missing/Unavailable/Invalid и независимыми SystemComponent/NoRemove; безопасная typed source summary без raw commands/URLs/файловых путей. MSI Summary Template, constrained supplemental App Paths/Start Menu/Desktop, уникальный связанный PE, cache-only Authenticode, lazy физически квалифицированные иконки, unknown/fallback при неподтверждённом evidence. Не добавляют apps/aliases по имени и не доказывают право удаления.
+- После отсоединения ПК по просьбе пользователя текущая разработка перенесена в облако; lock/известные 8 UI-файлов восстановлены точно, часть остальных исходников реконструирована. Pinned rustfmt, точная lock metadata; Windows compile/test/Clippy, нативный запуск и интерактивное/10k/DPI подтверждение ещё открыты. Hosted Windows CI на недрафтовых PR, не на каждом push/main; результаты записываются только после выполнения.
+- До F03 DoD отдельный срез явно согласованной loaded-other-SID области и оставшаяся квалификация; не считать исходники завершённой задачей. F05/удаление не начаты.
+
 ## 2026-12-29 — F04, предварительная проверка и безопасность
 
 - Явный preview только актуальной стабильной строки, неизменяемые Review/Verify DryRun plan+v3 точная scan/alias/time binding, защита от stale/revision/clock, family lock от generic operation; никаких выполненных шагов или подтверждения изменения.

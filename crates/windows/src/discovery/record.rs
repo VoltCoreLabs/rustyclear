@@ -284,6 +284,7 @@ pub struct ArpRecord {
     pub source: DiscoverySource,
     pub identity: IdentityKey,
     pub values: Vec<ArpValue>,
+    pub unavailable: Vec<ArpProperty>,
 }
 
 impl ArpRecord {
@@ -293,6 +294,17 @@ impl ArpRecord {
             .find(|value| value.property == property)
             .map(|value| &value.value)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MsiProperty {
+    ProductName,
+    Version,
+    Publisher,
+    InstallLocation,
+    InstallDate,
+    UrlInfoAbout,
+    Template,
 }
 
 /// A verified installed product instance. Missing optional properties remain
@@ -307,6 +319,8 @@ pub struct MsiRecord {
     pub install_location: Option<WindowsText>,
     pub install_date: Option<WindowsText>,
     pub url_info_about: Option<WindowsText>,
+    pub template: Option<crate::metadata::MsiTemplateEvidence>,
+    pub unavailable: Vec<MsiProperty>,
 }
 
 #[derive(Clone, PartialEq, Eq)]

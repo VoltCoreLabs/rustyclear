@@ -15,10 +15,11 @@ use windows::{
         },
         System::ApplicationInstallationAndServicing::{
             INSTALLPROPERTY_INSTALLDATE, INSTALLPROPERTY_INSTALLEDPRODUCTNAME,
-            INSTALLPROPERTY_INSTALLLOCATION, INSTALLPROPERTY_PRODUCTSTATE,
-            INSTALLPROPERTY_PUBLISHER, INSTALLPROPERTY_URLINFOABOUT, INSTALLPROPERTY_VERSIONSTRING,
-            MSIINSTALLCONTEXT, MSIINSTALLCONTEXT_MACHINE, MSIINSTALLCONTEXT_USERMANAGED,
-            MSIINSTALLCONTEXT_USERUNMANAGED, MsiEnumProductsExW, MsiGetProductInfoExW,
+            INSTALLPROPERTY_INSTALLLOCATION, INSTALLPROPERTY_LOCALPACKAGE,
+            INSTALLPROPERTY_PRODUCTSTATE, INSTALLPROPERTY_PUBLISHER, INSTALLPROPERTY_URLINFOABOUT,
+            INSTALLPROPERTY_VERSIONSTRING, MSIINSTALLCONTEXT, MSIINSTALLCONTEXT_MACHINE,
+            MSIINSTALLCONTEXT_USERMANAGED, MSIINSTALLCONTEXT_USERUNMANAGED, MsiEnumProductsExW,
+            MsiGetProductInfoExW,
         },
     },
     core::{PCWSTR, PWSTR},
@@ -238,6 +239,8 @@ fn optional_property<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
     source: DiscoverySource,
     product: &ProductInstance,
     property: PCWSTR,
+    field: MsiProperty,
+    unavailable: &mut Vec<MsiProperty>,
 ) -> Result<Option<WindowsText>, MsiFailure> {
     match read_property(scan, source, product, property) {
         Ok(value) => Ok(value),
@@ -246,6 +249,7 @@ fn optional_property<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
         Err(error @ MsiFailure::Native(code)) if code == ERROR_UNKNOWN_PRODUCT.0 => Err(error),
         Err(error) => {
             error.report(scan, source, IssueStage::ReadValue);
+            unavailable.push(field);
             Ok(None)
         }
     }
@@ -270,14 +274,97 @@ fn installed_record<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
         (DiscoverySource::MsiUserUnmanaged, Some(sid)) => MsiContext::UserUnmanaged(sid.clone()),
         _ => return Err(MsiFailure::Scope),
     };
-    let product_name =
-        optional_property(scan, source, &product, INSTALLPROPERTY_INSTALLEDPRODUCTNAME)?;
-    let version = optional_property(scan, source, &product, INSTALLPROPERTY_VERSIONSTRING)?;
-    let publisher = optional_property(scan, source, &product, INSTALLPROPERTY_PUBLISHER)?;
-    let install_location =
-        optional_property(scan, source, &product, INSTALLPROPERTY_INSTALLLOCATION)?;
-    let install_date = optional_property(scan, source, &product, INSTALLPROPERTY_INSTALLDATE)?;
-    let url_info_about = optional_property(scan, source, &product, INSTALLPROPERTY_URLINFOABOUT)?;
+    let mut unavailable = Vec::new();
+    let product_name = optional_property(
+        scan,
+        source,
+        &product,
+        INSTALLPROPERTY_INSTALLEDPRODUCTNAME,
+        MsiProperty::ProductName,
+        &mut unavailable,
+    )?;
+    let version = optional_property(
+        scan,
+        source,
+        &product,
+        INSTALLPROPERTY_VERSIONSTRING,
+        MsiProperty::Version,
+        &mut unavailable,
+    )?;
+    let publisher = optional_property(
+        scan,
+        source,
+        &product,
+        INSTALLPROPERTY_PUBLISHER,
+        MsiProperty::Publisher,
+        &mut unavailable,
+    )?;
+    let install_location = optional_property(
+        scan,
+        source,
+        &product,
+        INSTALLPROPERTY_INSTALLLOCATION,
+        MsiProperty::InstallLocation,
+        &mut unavailable,
+    )?;
+    let install_date = optional_property(
+        scan,
+        source,
+        &product,
+        INSTALLPROPERTY_INSTALLDATE,
+        MsiProperty::InstallDate,
+        &mut unavailable,
+    )?;
+    let url_info_about = optional_property(
+        scan,
+        source,
+        &product,
+        INSTALLPROPERTY_URLINFOABOUT,
+        MsiProperty::UrlInfoAbout,
+        &mut unavailable,
+    )?;
+    let template = match optional_property(
+        scan,
+        source,
+        &product,
+        INSTALLPROPERTY_LOCALPACKAGE,
+        MsiProperty::Template,
+        &mut unavailable,
+    )? {
+        Some(reference) => {
+            checkpoint(scan, source)?;
+            match crate::metadata::read_msi_template(&reference) {
+                Ok(Some(value)) => Some(value),
+                Ok(None) => {
+                    unavailable.push(MsiProperty::Template);
+                    None
+                }
+                Err(error) => {
+                    unavailable.push(MsiProperty::Template);
+                    match error {
+                        crate::metadata::MetadataError::Native { hresult, .. } => scan.issue(
+                            source,
+                            IssueStage::ReadValue,
+                            IssueKind::NativeFailure,
+                            Some(NativeErrorCode::HResult(hresult)),
+                        ),
+                        crate::metadata::MetadataError::Io { win32 } => scan.issue(
+                            source,
+                            IssueStage::ReadValue,
+                            IssueKind::NativeFailure,
+                            win32.map(|code| NativeErrorCode::Win32(code as u32)),
+                        ),
+                        crate::metadata::MetadataError::Limit => {
+                            scan.issue(source, IssueStage::Limit, IssueKind::LimitExceeded, None)
+                        }
+                        _ => {}
+                    }
+                    None
+                }
+            }
+        }
+        None => None,
+    };
     // Recheck state after the property reads so a known uninstall/race is not
     // reported as a successful installed snapshot.
     let state = read_property(scan, source, &product, INSTALLPROPERTY_PRODUCTSTATE)?
@@ -297,6 +384,8 @@ fn installed_record<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
         install_location,
         install_date,
         url_info_about,
+        template,
+        unavailable,
     }))
 }
 

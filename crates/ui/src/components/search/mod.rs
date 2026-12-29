@@ -84,6 +84,7 @@ pub struct SearchInput {
     marked: Option<Range<usize>>,
     selecting: bool,
     limited: bool,
+    clipboard_writes_enabled: bool,
     paste_reader: Option<SearchPasteReader>,
     paste_pending: bool,
     paste_notice: Option<&'static str>,
@@ -108,6 +109,7 @@ impl SearchInput {
             marked: None,
             selecting: false,
             limited: false,
+            clipboard_writes_enabled: true,
             paste_reader: None,
             paste_pending: false,
             paste_notice: None,
@@ -134,6 +136,13 @@ impl SearchInput {
     /// until a focused explicit paste. Never falls back to generic clipboard APIs.
     pub fn set_paste_reader(&mut self, reader: SearchPasteReader, cx: &mut Context<Self>) {
         self.paste_reader = Some(reader);
+        cx.notify();
+    }
+
+    /// Allow the owning environment to deny external clipboard writes entirely.
+    /// Synthetic native fixtures turn this off before any input is handled.
+    pub fn set_clipboard_writes_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.clipboard_writes_enabled = enabled;
         cx.notify();
     }
 
@@ -285,6 +294,10 @@ impl SearchInput {
         if !self.focus.is_focused(window) {
             return;
         }
+        if !self.clipboard_writes_enabled {
+            cx.stop_propagation();
+            return;
+        }
         let selection = self.selected();
         if !selection.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
@@ -295,6 +308,10 @@ impl SearchInput {
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
         if !self.focus.is_focused(window) {
+            return;
+        }
+        if !self.clipboard_writes_enabled {
+            cx.stop_propagation();
             return;
         }
         let selection = self.selected();
