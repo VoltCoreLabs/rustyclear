@@ -24,6 +24,7 @@ use crate::{
         path_actions::{PathAction, PathActions, perform},
         query::Filter,
     },
+    loaded_scope::{LoadedScope, ScopeConfirmation},
     program_menu::ProgramMenu,
     review::{ReviewContent, ReviewState},
     storage_worker::{LayoutState, StorageState, ThemeState},
@@ -80,6 +81,11 @@ pub(super) enum Command {
     ToggleColumns,
     ResetLayout,
     RetryLayoutSave,
+    EnterLoadedScope,
+    ListLoadedProfiles(u64),
+    ScanLoadedProfile(ScopeConfirmation),
+    CancelLoadedScope,
+    LeaveLoadedScope,
 }
 
 pub(super) struct Desktop {
@@ -92,6 +98,12 @@ pub(super) struct Desktop {
     pub probing: bool,
     pub storage: StorageState,
     pub inventory: Inventory,
+    pub loaded_scope: LoadedScope,
+    pub loaded_scope_open_focus: FocusHandle,
+    pub loaded_scope_list_focus: FocusHandle,
+    pub loaded_scope_scan_focus: FocusHandle,
+    pub loaded_scope_cancel_focus: FocusHandle,
+    pub loaded_scope_return_focus: FocusHandle,
     pub icons: Icons,
     pub program_menu: Option<ProgramMenu>,
     pub menu_focus: [FocusHandle; 4],
@@ -176,6 +188,9 @@ impl Desktop {
             &search,
             window,
             |this, _, event: &SearchChanged, window, cx| {
+                if this.loaded_scope.active {
+                    return;
+                }
                 this.inventory.set_text(event.query.to_string());
                 this.queue_query(window, cx);
                 cx.notify();
@@ -191,6 +206,12 @@ impl Desktop {
             probing: false,
             storage: StorageState::new(),
             inventory: Inventory::new(),
+            loaded_scope: LoadedScope::default(),
+            loaded_scope_open_focus: cx.focus_handle().tab_index(32).tab_stop(true),
+            loaded_scope_list_focus: cx.focus_handle().tab_index(6).tab_stop(true),
+            loaded_scope_scan_focus: cx.focus_handle().tab_index(7).tab_stop(true),
+            loaded_scope_cancel_focus: cx.focus_handle().tab_index(8).tab_stop(true),
+            loaded_scope_return_focus: cx.focus_handle().tab_index(5).tab_stop(true),
             icons: Icons::default(),
             program_menu: None,
             menu_focus: std::array::from_fn(|i| {
@@ -248,6 +269,7 @@ impl Desktop {
                 return true;
             };
             view.update(cx, |this, cx| {
+                this.loaded_scope.leave();
                 if !this.storage.saving()
                     && !this.storage.layout_saving()
                     && this.inventory.phase != ScanPhase::Saving
@@ -278,8 +300,37 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Loaded-profile mode has no current-catalogue commands or implicit
+        // refresh. Even queued callbacks from the hidden page are ignored.
+        if !self.loaded_scope.active
+            && matches!(
+                command,
+                Command::ListLoadedProfiles(_)
+                    | Command::ScanLoadedProfile(_)
+                    | Command::CancelLoadedScope
+                    | Command::LeaveLoadedScope
+            )
+        {
+            return;
+        }
+        if self.loaded_scope.active
+            && !matches!(
+                command,
+                Command::Open(_)
+                    | Command::SetTheme(_)
+                    | Command::ListLoadedProfiles(_)
+                    | Command::ScanLoadedProfile(_)
+                    | Command::CancelLoadedScope
+                    | Command::LeaveLoadedScope
+            )
+        {
+            return;
+        }
         match command {
             Command::Open(page) => {
+                if self.loaded_scope.active {
+                    self.loaded_scope.leave();
+                }
                 self.review.close();
                 self.program_menu = None;
                 self.path_actions.cancel();
@@ -359,9 +410,109 @@ impl Desktop {
             }
             Command::ResetLayout => self.reset_layout(window, cx),
             Command::RetryLayoutSave => self.save_layout(window, cx),
+            Command::EnterLoadedScope => self.enter_loaded_scope(window),
+            Command::ListLoadedProfiles(generation) => {
+                self.list_loaded_profiles(generation, window, cx)
+            }
+            Command::ScanLoadedProfile(confirmation) => {
+                self.scan_loaded_profile(confirmation, window, cx)
+            }
+            Command::CancelLoadedScope => {
+                self.loaded_scope.cancel();
+                window.focus(&self.loaded_scope_return_focus);
+            }
+            Command::LeaveLoadedScope => {
+                self.loaded_scope.leave();
+                window.focus(&self.loaded_scope_open_focus);
+            }
         }
         self.poll_storage(window, cx);
         cx.notify();
+    }
+
+    fn enter_loaded_scope(&mut self, window: &mut Window) {
+        if self.page != Page::Programs || self.inventory.busy() || self.loaded_scope.active {
+            return;
+        }
+        self.review.close();
+        self.program_menu = None;
+        self.path_actions.cancel();
+        self.inventory.layout.cancel(&mut self.inventory.columns);
+        self.loaded_scope.enter();
+        window.focus(&self.loaded_scope_return_focus);
+    }
+
+    fn list_loaded_profiles(
+        &mut self,
+        generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.page != Page::Programs
+            || !self.native_scan_available()
+            || self.loaded_scope.generation() != generation
+        {
+            return;
+        }
+        let Some((generation, cancelled)) = self.loaded_scope.begin_listing() else {
+            return;
+        };
+        window.focus(&self.loaded_scope_return_focus);
+        let task = cx
+            .background_executor()
+            .spawn(async move { rustyclear_windows::discovery::list_loaded_profiles(&cancelled) });
+        cx.spawn_in(window, async move |view, cx| {
+            let listing = task.await;
+            let _ = view.update_in(cx, |this, _, cx| {
+                this.loaded_scope
+                    .finish_listing(generation, listing, |count| {
+                        (0..count)
+                            .map(|i| cx.focus_handle().tab_index(9 + i as isize).tab_stop(true))
+                            .collect()
+                    });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn choose_loaded_profile(
+        &mut self,
+        generation: u64,
+        index: usize,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.page == Page::Programs && self.loaded_scope.choose(generation, index) {
+            // Focus remains on the choice: a held Enter cannot trigger the
+            // separate confirmation button through automatic focus movement.
+            cx.notify();
+        }
+    }
+
+    fn scan_loaded_profile(
+        &mut self,
+        confirmation: ScopeConfirmation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.page != Page::Programs || !self.native_scan_available() {
+            return;
+        }
+        let Some(job) = self.loaded_scope.begin_scan(confirmation) else {
+            return;
+        };
+        let generation = job.generation;
+        window.focus(&self.loaded_scope_return_focus);
+        let task = cx.background_executor().spawn(async move { job.run() });
+        cx.spawn_in(window, async move |view, cx| {
+            let completed = task.await;
+            let _ = view.update_in(cx, |this, _, cx| {
+                this.loaded_scope.finish_scan(generation, completed);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn poll_storage(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -434,7 +585,7 @@ impl Desktop {
         }
     }
     fn start_inventory(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if !self.native_scan_available() {
+        if self.loaded_scope.active || !self.native_scan_available() {
             return;
         }
         if self.inventory.busy() {
@@ -490,7 +641,8 @@ impl Desktop {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(self.storage.layout, LayoutState::Loading)
+        if self.loaded_scope.active
+            || matches!(self.storage.layout, LayoutState::Loading)
             || !self.inventory.columns.is_visible(column)
         {
             return;
@@ -557,6 +709,9 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.loaded_scope.active {
+            return;
+        }
         self.inventory.row_event(id, event);
         self.validate_review_target();
         self.validate_path_target();
@@ -580,6 +735,9 @@ impl Desktop {
     }
 
     pub(crate) fn list_step(&mut self, down: bool, extend: bool, cx: &mut Context<Self>) {
+        if self.loaded_scope.active {
+            return;
+        }
         if let Some(index) = self.inventory.step(down, extend) {
             self.validate_path_target();
             self.inventory
@@ -590,6 +748,9 @@ impl Desktop {
     }
 
     pub(crate) fn open_focused(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.loaded_scope.active {
+            return;
+        }
         self.inventory.open_focused();
         self.validate_path_target();
         self.validate_review_target();
@@ -600,6 +761,9 @@ impl Desktop {
     }
 
     pub(crate) fn close_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.loaded_scope.active {
+            return;
+        }
         if self.inventory.selection.inspector.take().is_some() {
             self.path_actions.cancel();
             self.inventory.layout.cancel(&mut self.inventory.columns);
@@ -610,6 +774,9 @@ impl Desktop {
     }
 
     pub(crate) fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.loaded_scope.active {
+            return;
+        }
         self.inventory.selection.inspector = None;
         self.path_actions.cancel();
         self.validate_review_target();
@@ -618,6 +785,9 @@ impl Desktop {
     }
 
     fn start_review(&mut self, recheck: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.loaded_scope.active {
+            return;
+        }
         self.inventory.layout.cancel(&mut self.inventory.columns);
         self.path_actions.cancel();
         if self.review.loading() {
@@ -740,7 +910,7 @@ impl Desktop {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(self.storage.layout, LayoutState::Loading) {
+        if self.loaded_scope.active || matches!(self.storage.layout, LayoutState::Loading) {
             return;
         }
         if self
@@ -758,7 +928,7 @@ impl Desktop {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(self.storage.layout, LayoutState::Loading) {
+        if self.loaded_scope.active || matches!(self.storage.layout, LayoutState::Loading) {
             return;
         }
         if self
@@ -820,7 +990,7 @@ impl Desktop {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> ProgramIcon {
-        if !self.native_scan_available() {
+        if self.loaded_scope.active || !self.native_scan_available() {
             return ProgramIcon::Unavailable;
         }
         let Some(row) = self.inventory.row(index) else {
@@ -857,6 +1027,9 @@ impl Desktop {
         icon
     }
     pub(crate) fn escape_programs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.loaded_scope.active {
+            return;
+        }
         if self.path_actions.busy() {
             self.path_actions.cancel();
             cx.notify();
@@ -887,7 +1060,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.inventory.current_row(id).is_none() {
+        if self.loaded_scope.active || self.inventory.current_row(id).is_none() {
             return;
         }
         self.inventory.layout.cancel(&mut self.inventory.columns);
@@ -986,7 +1159,8 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.native_scan_available()
+        if self.loaded_scope.active
+            || !self.native_scan_available()
             || !window.is_window_active()
             || !self.table_focus.is_focused(window)
             || self.inventory.selection.focused != Some(id)

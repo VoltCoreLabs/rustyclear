@@ -1,7 +1,10 @@
 //! Bounded, read-only discovery of registered Win32/MSI applications.
-//! No other-user hives, installer execution, path resolution, or shell calls.
+//! Default own/machine discovery plus separately selected loaded profile scope.
+//! No hive loading, installer execution, path resolution, or shell calls.
 mod record;
 pub use record::*;
+mod loaded_scope;
+pub use loaded_scope::*;
 #[cfg(windows)]
 mod limits;
 #[cfg(windows)]
@@ -113,6 +116,8 @@ pub fn discover_installed(
                     SourceStatus::Unavailable
                 }
             },
+            // Never scheduled by ALL; fail closed if the default source list changes.
+            S::ArpExplicitLoadedUser => SourceStatus::NotRun,
             S::MsiMachine => msi::scan_products(&mut scan, source, None),
             S::MsiUserManaged | S::MsiUserUnmanaged => match &own_sid {
                 Ok(sid) => msi::scan_products(&mut scan, source, Some(sid)),

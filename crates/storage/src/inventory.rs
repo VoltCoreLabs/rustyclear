@@ -43,6 +43,8 @@ pub enum InventorySource {
     MsiMachine,
     MsiUserManaged,
     MsiUserUnmanaged,
+    /// Display-only source for explicitly selected foreign loaded scope. Never committable.
+    ArpExplicitLoadedUser,
 }
 
 impl InventorySource {
@@ -55,6 +57,7 @@ impl InventorySource {
             Self::MsiMachine => "MSI · компьютер",
             Self::MsiUserManaged => "MSI · пользователь (managed)",
             Self::MsiUserUnmanaged => "MSI · пользователь",
+            Self::ArpExplicitLoadedUser => "Реестр · выбранный SID (только память)",
         }
     }
     pub(crate) fn matches(self, key: &IdentityKey) -> bool {
@@ -509,7 +512,8 @@ fn validate_scan(
     let mut usable = HashSet::new();
     let mut all = HashSet::new();
     for row in coverage {
-        if !all.insert(row.source)
+        if row.source == InventorySource::ArpExplicitLoadedUser
+            || !all.insert(row.source)
             || row.status == InventoryCoverageStatus::Cancelled
             || row.emitted > row.observed
             || row.skipped > row.observed
@@ -596,4 +600,21 @@ fn validate_scan(
         return Err(StorageError::InvalidRecord("inventory emitted count"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod explicit_scope_boundary_tests {
+    use super::*;
+    #[test]
+    fn foreign_source_is_never_valid_for_default_catalogue_even_when_empty() {
+        let coverage = InventoryCoverage {
+            source: InventorySource::ArpExplicitLoadedUser,
+            status: InventoryCoverageStatus::Complete,
+            observed: 0,
+            emitted: 0,
+            skipped: 0,
+            issue_count: 0,
+        };
+        assert!(validate_scan(&[], &[coverage]).is_err());
+    }
 }

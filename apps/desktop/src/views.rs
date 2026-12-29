@@ -21,6 +21,9 @@ pub(super) fn render(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
     let compact = window.viewport_size().width < px(geometry::COMPACT_SIDEBAR_THRESHOLD);
     let content = match desktop.page {
         Page::Overview => screens::overview(desktop, window, palette, cx),
+        Page::Programs if desktop.loaded_scope.active => {
+            screens::loaded_scope(desktop, palette, cx)
+        }
         Page::Programs => screens::programs(desktop, window, palette, cx),
         Page::History => screens::history(desktop, palette, cx),
         Page::Settings => screens::settings(desktop, palette, cx),
@@ -203,7 +206,9 @@ pub(super) fn control(
 }
 
 fn status_bar(desktop: &Desktop, palette: Palette) -> Div {
-    let phase = if desktop.closing_since.is_some() {
+    let phase = if desktop.loaded_scope.active {
+        "Другой загруженный профиль · только чтение · только память"
+    } else if desktop.closing_since.is_some() {
         "Сохранение перед выходом · повторное закрытие через 5 с — без гарантии"
     } else if desktop.review.loading() {
         "Предварительная проверка · без изменения Windows"

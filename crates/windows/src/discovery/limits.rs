@@ -20,7 +20,8 @@ pub(super) struct Scan<'a, F> {
     started: Instant,
     callback_stopped: bool,
     halt: Option<DiscoveryStatus>,
-    coverages: [SourceCoverage; 7],
+    coverages: [SourceCoverage; 8],
+    explicit_loaded_only: bool,
     issues: Vec<DiscoveryIssue>,
     pending: Vec<DiscoveryRecord>,
     raw_bytes: usize,
@@ -30,13 +31,22 @@ pub(super) struct Scan<'a, F> {
 
 impl<'a, F: FnMut(DiscoveryEvent) -> ControlFlow<()>> Scan<'a, F> {
     pub(super) fn new(cancel: &'a AtomicBool, emit: F) -> Self {
+        Self::for_scope(cancel, emit, false)
+    }
+
+    pub(super) fn explicit_loaded(cancel: &'a AtomicBool, emit: F) -> Self {
+        Self::for_scope(cancel, emit, true)
+    }
+
+    fn for_scope(cancel: &'a AtomicBool, emit: F, explicit_loaded_only: bool) -> Self {
         Self {
             cancel,
             emit,
             started: Instant::now(),
             callback_stopped: false,
             halt: None,
-            coverages: DiscoverySource::ALL.map(SourceCoverage::new),
+            coverages: DiscoverySource::COVERAGE_SLOTS.map(SourceCoverage::new),
+            explicit_loaded_only,
             issues: Vec::new(),
             pending: Vec::with_capacity(BATCH_SIZE),
             raw_bytes: 0,
@@ -214,8 +224,13 @@ impl<'a, F: FnMut(DiscoveryEvent) -> ControlFlow<()>> Scan<'a, F> {
     }
 
     pub(super) fn summary(self) -> DiscoverySummary {
+        let sources = if self.explicit_loaded_only {
+            &self.coverages[DiscoverySource::ArpExplicitLoadedUser as usize..]
+        } else {
+            &self.coverages[..DiscoverySource::ALL.len()]
+        };
         let status = self.halt.unwrap_or_else(|| {
-            if self.coverages.iter().all(|coverage| {
+            if sources.iter().all(|coverage| {
                 matches!(
                     coverage.status,
                     SourceStatus::Complete | SourceStatus::AliasSatisfied
@@ -228,7 +243,7 @@ impl<'a, F: FnMut(DiscoveryEvent) -> ControlFlow<()>> Scan<'a, F> {
         });
         DiscoverySummary {
             status,
-            sources: self.coverages.to_vec(),
+            sources: sources.to_vec(),
             issues: self.issues,
             records_emitted: self.emitted,
         }
@@ -238,6 +253,18 @@ impl<'a, F: FnMut(DiscoveryEvent) -> ControlFlow<()>> Scan<'a, F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cancelled_explicit_scope_has_one_source_and_never_default_sources() {
+        let cancel = AtomicBool::new(true);
+        let source = DiscoverySource::ArpExplicitLoadedUser;
+        let mut scan = Scan::explicit_loaded(&cancel, |_| ControlFlow::Continue(()));
+        assert!(!scan.checkpoint(source));
+        let summary = scan.summary();
+        assert_eq!(summary.status, DiscoveryStatus::Cancelled);
+        assert_eq!(summary.sources.len(), 1);
+        assert_eq!(summary.sources[0].source, source);
+        assert_eq!(summary.records_emitted, 0);
+    }
     #[test]
     fn callback_cancel_and_source_status_are_not_success() {
         let cancel = AtomicBool::new(false);

@@ -6,7 +6,12 @@ use super::{
 use rustyclear_domain::{
     IdentityKey, NativeErrorCode, RegistryHive, RegistryView, UserSid, WindowsText,
 };
-use std::{collections::HashSet, ops::ControlFlow};
+use std::{
+    collections::HashSet,
+    ops::ControlFlow,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
+};
 use windows::{
     Win32::{
         Foundation::{
@@ -315,6 +320,22 @@ fn read_value<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
     Err(ReadFailure::Limit)
 }
 
+/// Foreign-profile scope deliberately has the minimum eight catalog fields.
+/// Paths, commands, URLs, icon references and parent metadata are never queried.
+fn foreign_property(property: ArpProperty) -> bool {
+    matches!(
+        property,
+        ArpProperty::DisplayName
+            | ArpProperty::DisplayVersion
+            | ArpProperty::Publisher
+            | ArpProperty::InstallDate
+            | ArpProperty::EstimatedSize
+            | ArpProperty::WindowsInstaller
+            | ArpProperty::SystemComponent
+            | ArpProperty::NoRemove
+    )
+}
+
 fn read_row<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
     scan: &mut Scan<'_, F>,
     source: DiscoverySource,
@@ -336,6 +357,10 @@ fn read_row<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
     let mut values = Vec::new();
     let mut unavailable = Vec::new();
     for property in ArpProperty::ALL {
+        if source == DiscoverySource::ArpExplicitLoadedUser && !foreign_property(property) {
+            unavailable.push(property);
+            continue;
+        }
         let raw = match read_value(scan, source, key.0, property) {
             Ok(Some(raw)) => raw,
             Ok(None) => continue,
@@ -537,14 +562,31 @@ pub(super) fn scan_current_user<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
     scan: &mut Scan<'_, F>,
     sid: &UserSid,
 ) -> UserScan {
-    let source = DiscoverySource::ArpCurrentUser;
+    scan_loaded_user_hive(scan, sid, DiscoverySource::ArpCurrentUser)
+}
+
+/// Called only after the consumed explicit request verifies the actual owner,
+/// expiry, and one selected account SID. No external generic path/hive API.
+pub(super) fn scan_selected_user<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
+    scan: &mut Scan<'_, F>,
+    sid: &UserSid,
+) -> SourceStatus {
+    scan_loaded_user_hive(scan, sid, DiscoverySource::ArpExplicitLoadedUser).status
+}
+
+fn scan_loaded_user_hive<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
+    scan: &mut Scan<'_, F>,
+    sid: &UserSid,
+    source: DiscoverySource,
+) -> UserScan {
     // HKCU\Software\...\Uninstall is a shared WOW64 key on supported Windows.
-    // Open only the validated current user's loaded HKEY_USERS SID. In particular,
+    // Open only the validated exact loaded HKEY_USERS SID (current or separately
+    // selected foreign profile). In particular,
     // RegOpenCurrentUser may fall back to .DEFAULT when a profile is unavailable,
     // so using that convenience API would misattribute another registry hive.
     let view = REG_SAM_FLAGS(0);
     let sid_name: Vec<u16> = sid.as_str().encode_utf16().collect();
-    let own_hive = match open_key(scan, source, HKEY_USERS, &sid_name, view, true) {
+    let selected_hive = match open_key(scan, source, HKEY_USERS, &sid_name, view, true) {
         Ok(key) => key,
         Err(error) => {
             error.report(scan, source, IssueStage::Open);
@@ -554,7 +596,7 @@ pub(super) fn scan_current_user<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
             };
         }
     };
-    let root = open_uninstall(scan, source, own_hive.0, view);
+    let root = open_uninstall(scan, source, selected_hive.0, view);
     match root {
         Ok(root) => UserScan {
             status: enumerate(
@@ -581,9 +623,136 @@ pub(super) fn scan_current_user<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
     }
 }
 
+/// Explicit list gesture only. Enumerate loaded root key names, never subkeys
+/// or application fields; for each account-shaped SID open that root read-only
+/// with OPEN_LINK and query only literal SymbolicLinkValue type/size, then close.
+/// No account-name/profile path lookup and no foreign root chosen automatically.
+pub(super) fn list_accessible_profiles(
+    cancel: &AtomicBool,
+    owner: &UserSid,
+) -> super::LoadedProfileListing {
+    use super::loaded_scope::{LIST_BUDGET, MAX_PROFILE_KEYS, choice_from_key};
+    use super::{LoadedProfileListing, LoadedProfileStatus as Status};
+    let source = DiscoverySource::ArpExplicitLoadedUser;
+    let started = Instant::now();
+    let mut scan = Scan::explicit_loaded(cancel, |_| ControlFlow::Continue(()));
+    let mut result = LoadedProfileListing {
+        status: Status::Complete,
+        choices: Vec::new(),
+        observed: 0,
+        issue_count: 0,
+    };
+    // HKEY_USERS is predefined/borrowed; never close it or enumerate a subkey.
+    let before = root_stamp(&mut scan, source, HKEY_USERS).ok();
+    let mut seen = HashSet::new();
+    let mut reached_end = false;
+    for index in 0..MAX_PROFILE_KEYS {
+        if cancel.load(Ordering::Acquire) {
+            result.status = Status::Cancelled;
+            break;
+        }
+        if started.elapsed() >= LIST_BUDGET
+            || result.choices.len() >= super::MAX_LOADED_PROFILE_CHOICES
+        {
+            result.status = Status::Truncated;
+            break;
+        }
+        let key = match next_key(&mut scan, source, HKEY_USERS, index) {
+            Ok(None) => {
+                reached_end = true;
+                break;
+            }
+            Ok(Some(key)) => key,
+            Err(ReadFailure::Stopped) => {
+                result.status = if cancel.load(Ordering::Acquire) {
+                    Status::Cancelled
+                } else {
+                    Status::Truncated
+                };
+                break;
+            }
+            Err(_) => {
+                result.issue_count += 1;
+                result.status = if result.observed == 0 {
+                    Status::Unavailable
+                } else {
+                    Status::Partial
+                };
+                break;
+            }
+        };
+        result.observed += 1;
+        let Some(choice) = choice_from_key(&key, owner, started) else {
+            continue;
+        };
+        if !seen.insert(choice.sid().clone()) {
+            result.issue_count += 1;
+            continue;
+        }
+        // Verify root accessibility with exact read-only rights. Drop the
+        // owned handle right away; no retention, value data, subkey enumeration.
+        match open_key(&mut scan, source, HKEY_USERS, &key, REG_SAM_FLAGS(0), true) {
+            Ok(_root) => result.choices.push(choice),
+            Err(ReadFailure::Stopped) => {
+                result.status = if cancel.load(Ordering::Acquire) {
+                    Status::Cancelled
+                } else {
+                    Status::Truncated
+                };
+                break;
+            }
+            Err(_) => result.issue_count += 1,
+        }
+    }
+    if cancel.load(Ordering::Acquire) {
+        result.status = Status::Cancelled;
+    } else if result.status == Status::Complete && !reached_end {
+        result.status = Status::Truncated;
+    }
+    if matches!(result.status, Status::Complete | Status::Partial) {
+        if started.elapsed() >= LIST_BUDGET {
+            result.status = Status::Truncated;
+        } else if before.is_none() || before != root_stamp(&mut scan, source, HKEY_USERS).ok() {
+            result.issue_count += 1;
+        }
+    }
+    if result.status == Status::Complete && result.issue_count > 0 {
+        result.status = Status::Partial;
+    }
+    if cancel.load(Ordering::Acquire) || result.status == Status::Cancelled {
+        result.status = Status::Cancelled;
+        result.choices.clear();
+    } else {
+        result
+            .choices
+            .sort_unstable_by(|a, b| a.sid().as_str().cmp(b.sid().as_str()));
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn foreign_metadata_whitelist_never_reads_paths_or_commands() {
+        let actual: Vec<_> = ArpProperty::ALL
+            .into_iter()
+            .filter(|property| foreign_property(*property))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                ArpProperty::DisplayName,
+                ArpProperty::DisplayVersion,
+                ArpProperty::Publisher,
+                ArpProperty::InstallDate,
+                ArpProperty::EstimatedSize,
+                ArpProperty::WindowsInstaller,
+                ArpProperty::SystemComponent,
+                ArpProperty::NoRemove
+            ]
+        );
+    }
     #[test]
     fn missing_own_hive_is_not_empty_verified_user_inventory() {
         let missing = ReadFailure::Native(ERROR_FILE_NOT_FOUND.0);

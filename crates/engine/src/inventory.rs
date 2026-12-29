@@ -1,6 +1,8 @@
 //! Bounded orchestration for native Win32/MSI discovery. Only reconciled
 //! typed catalog rows escape this module; raw commands never reach GPUI/SQLite.
 mod enrich;
+mod loaded_scope;
+pub use loaded_scope::{LoadedScopeScan, LoadedScopeSession};
 mod reconcile;
 mod registration;
 
@@ -60,6 +62,10 @@ pub struct InventoryScan {
 impl InventoryScan {
     pub fn can_commit(&self) -> bool {
         self.time_valid
+            && self
+                .coverage
+                .iter()
+                .all(|row| row.source != InventorySource::ArpExplicitLoadedUser)
             && matches!(
                 self.discovery.status,
                 DiscoveryStatus::Complete | DiscoveryStatus::Partial | DiscoveryStatus::Truncated
@@ -97,6 +103,10 @@ pub fn scan_installed(
                         if cancel.load(Ordering::Acquire) {
                             callback_stopped = true;
                             return ControlFlow::Break(());
+                        }
+                        if source.source() == DiscoverySource::ArpExplicitLoadedUser {
+                            catalog.omit_invalid(1);
+                            continue;
                         }
                         if let Some(observation) = Observation::from_native(source, at) {
                             catalog.add(observation);
@@ -164,6 +174,7 @@ pub(crate) const fn source(value: DiscoverySource) -> InventorySource {
         S::MsiMachine => InventorySource::MsiMachine,
         S::MsiUserManaged => InventorySource::MsiUserManaged,
         S::MsiUserUnmanaged => InventorySource::MsiUserUnmanaged,
+        S::ArpExplicitLoadedUser => InventorySource::ArpExplicitLoadedUser,
     }
 }
 
