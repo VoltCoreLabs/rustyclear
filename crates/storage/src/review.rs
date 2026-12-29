@@ -4,7 +4,9 @@ mod evidence_scan;
 mod seal;
 pub use evidence_scan::{
     EvidencePrepareRequest, EvidenceScanAnchor, EvidenceScanHeader, EvidenceScanPage,
-    evidence_app_paths_key, evidence_path_contains, evidence_same_declared_path,
+    RuleActivationRequest, RuleAuthorRequest, RuleCatalog, RuleChange, RuleChangeKind, RuleDetail,
+    RuleDraft, RuleSaveMode, RuleSummary, evidence_app_paths_key, evidence_path_contains,
+    evidence_same_declared_path,
 };
 pub use seal::ReviewSeal;
 pub(crate) use seal::checked_plan_read;

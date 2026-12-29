@@ -63,7 +63,9 @@ pub(super) fn evidence_screen(
             cx,
         ));
     if matches!(session.phase, EvidencePhase::Consent) {
-        let enabled = !desktop.evidence.busy() && desktop.evidence_binding().is_some();
+        let enabled = !desktop.evidence.busy()
+            && !desktop.rules.busy()
+            && desktop.evidence_binding().is_some();
         let start = button(
             "evidence-start",
             "Начать чтение выбранной области",
@@ -231,7 +233,18 @@ pub(super) fn evidence_screen(
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .child(evidence_coverage(&coverage_rows(session), palette)),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(Spacing::S8.px())
+                            .child(evidence_coverage(&coverage_rows(session), palette))
+                            .child(super::local_rules::evaluation_panel(
+                                &session.rule_evaluation,
+                                session.result.as_ref(),
+                                palette,
+                            )),
+                    ),
             );
     }
     if narrow_detail && let Some(row) = session.inspected_row() {
@@ -400,7 +413,7 @@ pub(super) fn evidence_screen(
                     continue;
                 };
                 let id = row.candidate.id;
-                let data = row_data(row);
+                let data = row_data(session, row);
                 let focused =
                     session.focused == Some(id) && this.evidence_list_focus.is_focused(window);
                 let selected = session.inspected == Some(id);
@@ -662,6 +675,12 @@ fn inspector(
             Command::CloseEvidenceInspector(generation),
             cx,
         ))
+        .child({
+            let eligible=!desktop.rules.busy()&&desktop.current_rule_target().is_some_and(|target|target.candidate_id==row.candidate.id);
+            let button=button("evidence-local-rules","Локальные правила этого объекта",ButtonVariant::Secondary,if eligible{ButtonState::Enabled}else{ButtonState::Disabled},palette);
+            if eligible{control(button,&desktop.evidence_rules_focus,Command::OpenRulesEvidence(generation,row.candidate.id),cx)}else{button}
+        })
+        .when(!desktop.current_rule_target().is_some_and(|target|target.candidate_id==row.candidate.id),|this|this.child(TextStyle::Caption.apply(div().whitespace_normal().text_color(palette.color(ColorRole::TextSecondary)).child("Правило доступно только для точного текущего наблюдения с полностью отображаемым поддерживаемым селектором."))))
         .child(
             div()
                 .id("evidence-inspector-scroll")
@@ -1024,7 +1043,7 @@ fn registry_type(kind: u32) -> String {
         _ => format!("Тип {kind}"),
     }
 }
-fn row_data(row: &EvidenceGraphRow) -> EvidenceRowData {
+fn row_data(session: &EvidenceSession, row: &EvidenceGraphRow) -> EvidenceRowData {
     let object = &row.candidate.object;
     let (title, location) = match &object.location {
         ObjectLocation::File { path, .. } => {
@@ -1062,8 +1081,10 @@ fn row_data(row: &EvidenceGraphRow) -> EvidenceRowData {
             value_type,
         } => {
             let name = match value {
-                RegistryValueName::Default => "(по умолчанию)".to_owned(),
-                RegistryValueName::Named(name) => safe_display(&name.display_lossy()),
+                RegistryValueName::Default => "Безымянное (по умолчанию)".to_owned(),
+                RegistryValueName::Named(name) => {
+                    format!("Именованное: {}", safe_display(&name.display_lossy()))
+                }
             };
             (
                 format!("Значение: {name} · {}", registry_type(*value_type)),
@@ -1112,12 +1133,46 @@ fn row_data(row: &EvidenceGraphRow) -> EvidenceRowData {
         confidence: row.candidate.confidence.get(),
         logical_size: logical_size.into(),
         allocated_size: allocated_size.into(),
-        status: match row.candidate.review_suggestion() {
-            ReviewSuggestion::DoNotSelect => "Не выбирать · только сведения",
-            ReviewSuggestion::ManualReview | ReviewSuggestion::StrongEvidence => "Только сведения",
-        }
-        .into(),
+        status: rule_status(
+            session,
+            row,
+            match row.candidate.review_suggestion() {
+                ReviewSuggestion::DoNotSelect => "Не выбирать · только сведения",
+                ReviewSuggestion::ManualReview | ReviewSuggestion::StrongEvidence => {
+                    "Только сведения"
+                }
+            },
+        ),
     }
+}
+fn rule_status(
+    session: &EvidenceSession,
+    row: &EvidenceGraphRow,
+    base: &str,
+) -> gpui::SharedString {
+    let mut status = base.to_owned();
+    if let crate::local_rules::RuleEvaluationState::Ready(report, provenance) =
+        &session.rule_evaluation
+        && session
+            .result
+            .as_ref()
+            .is_some_and(|result| result.id == report.scan_id)
+    {
+        let matched = |effect| {
+            report.evaluations.iter().any(|entry| {
+                entry.status == rustyclear_domain::RuleEvaluationStatus::Matched
+                    && entry.object_id == Some(row.candidate.object.id)
+                    && entry.effect == effect
+            })
+        };
+        if matched(rustyclear_domain::RuleEffect::Exclude) {
+            status.push_str(&format!(" · исключение ({})", provenance.badge()));
+        }
+        if matched(rustyclear_domain::RuleEffect::RequireReview) {
+            status.push_str(&format!(" · ручная проверка ({})", provenance.badge()));
+        }
+    }
+    status.into()
 }
 fn evidence_source(source: EvidenceSource) -> &'static str {
     match source {
@@ -1155,7 +1210,7 @@ fn details_data(
 ) -> EvidenceDetailsData {
     let object = &row.candidate.object;
     EvidenceDetailsData {
-        row: row_data(row),
+        row: row_data(session,row),
         application: safe_display(&session.binding.target.name).into(),
         scope: scope_label(&session.binding.target.scope).into(),
         identity: match &object.location {

@@ -5,10 +5,11 @@ use gpui::{
     Point, Render, ScrollHandle, ScrollStrategy, Subscription, Window, actions, point, px,
 };
 use rustyclear_domain::{
-    ApplicationId, CandidateId, EvidenceDeclaredRoot, EvidenceExecutableHint, EvidenceFileScope,
-    EvidenceMsiRegistryScope, EvidenceMsiScope, EvidenceScanMode, IdentityKey,
-    MAX_EVIDENCE_COMPETING_ROOTS, MAX_EVIDENCE_PATH_UNITS, MsiContext, OperationId,
-    validate_shortcut_hints,
+    ApplicationId, CandidateId, EvidenceDeclaredRoot, EvidenceExecutableHint, EvidenceFileOrigin,
+    EvidenceFileScope, EvidenceMsiRegistryScope, EvidenceMsiScope, EvidenceObjectKind,
+    EvidenceScanMode, IdentityKey, MAX_EVIDENCE_COMPETING_ROOTS, MAX_EVIDENCE_PATH_UNITS,
+    MsiContext, ObjectLocation, OperationId, RegistryHive, RegistryValueName, RegistryView,
+    RuleEffect, RuleId, validate_shortcut_hints,
 };
 use rustyclear_engine::{
     inventory::{DiscoverySource, SourceStatus},
@@ -43,6 +44,9 @@ use crate::{
         query::Filter,
     },
     loaded_scope::{LoadedScope, ScopeConfirmation},
+    local_rules::{
+        Requirement, RuleJob, RuleOrigin, RulePage, RuleState, RuleTarget, RuleTargetHint,
+    },
     navigation::SidebarGroup,
     program_menu::ProgramMenu,
     review::{ReviewContent, ReviewState},
@@ -135,6 +139,23 @@ pub(super) enum Command {
     ToggleEvidenceMsiCoverage(u64),
     CloseEvidenceMsiInspector(u64),
     FilterEvidence(u64, EvidenceFilter),
+    OpenRulesSettings,
+    OpenRulesEvidence(u64, CandidateId),
+    CloseRules(u64),
+    BackRules(u64),
+    RefreshRules(u64),
+    RulesInspect(u64, usize, RuleId),
+    RulesEvaluation(u64),
+    RulesSelectRevision(u64, u32),
+    RulesConfigure(u64, bool),
+    RulesEffect(u64, RuleEffect),
+    RulesRequirement(u64, Requirement),
+    RulesPrepareDraft(u64),
+    RulesSaveDraft(u64, bool),
+    RulesPrepareActivation(u64),
+    RulesActivate(u64),
+    RulesReviewDeactivate(u64),
+    RulesDeactivate(u64),
 }
 
 pub(super) struct Desktop {
@@ -173,6 +194,24 @@ pub(super) struct Desktop {
     fixture_mode: bool,
     pub review: ReviewState,
     pub evidence: EvidenceState,
+    pub rules: RuleState,
+    pub settings_rules_focus: FocusHandle,
+    pub evidence_rules_focus: FocusHandle,
+    pub rules_close_focus: FocusHandle,
+    pub rules_back_focus: FocusHandle,
+    pub rules_refresh_focus: FocusHandle,
+    pub rules_list_focus: FocusHandle,
+    pub rules_evaluation_focus: FocusHandle,
+    pub rules_create_focus: FocusHandle,
+    pub rules_revise_focus: FocusHandle,
+    pub rules_revision_focus: [FocusHandle; 32],
+    pub rules_effect_focus: [FocusHandle; 2],
+    pub rules_requirement_focus: [FocusHandle; 3],
+    pub rules_prepare_focus: FocusHandle,
+    pub rules_keep_focus: FocusHandle,
+    pub rules_activate_focus: FocusHandle,
+    pub rules_deactivate_focus: FocusHandle,
+    pub rules_confirm_focus: FocusHandle,
     pub evidence_open_focus: FocusHandle,
     pub evidence_back_focus: FocusHandle,
     pub evidence_start_focus: FocusHandle,
@@ -354,6 +393,30 @@ impl Desktop {
             fixture_mode: false,
             review: ReviewState::default(),
             evidence: EvidenceState::default(),
+            rules: RuleState::default(),
+            settings_rules_focus: cx.focus_handle().tab_index(20).tab_stop(true),
+            evidence_rules_focus: cx.focus_handle().tab_index(12).tab_stop(true),
+            rules_close_focus: cx.focus_handle().tab_index(5).tab_stop(true),
+            rules_back_focus: cx.focus_handle().tab_index(6).tab_stop(true),
+            rules_refresh_focus: cx.focus_handle().tab_index(7).tab_stop(true),
+            rules_list_focus: cx.focus_handle().tab_index(9).tab_stop(true),
+            rules_evaluation_focus: cx.focus_handle().tab_index(10).tab_stop(true),
+            rules_create_focus: cx.focus_handle().tab_index(8).tab_stop(true),
+            rules_revise_focus: cx.focus_handle().tab_index(10).tab_stop(true),
+            rules_revision_focus: std::array::from_fn(|i| {
+                cx.focus_handle().tab_index(12 + i as isize).tab_stop(true)
+            }),
+            rules_effect_focus: std::array::from_fn(|i| {
+                cx.focus_handle().tab_index(8 + i as isize).tab_stop(true)
+            }),
+            rules_requirement_focus: std::array::from_fn(|i| {
+                cx.focus_handle().tab_index(10 + i as isize).tab_stop(true)
+            }),
+            rules_prepare_focus: cx.focus_handle().tab_index(45).tab_stop(true),
+            rules_keep_focus: cx.focus_handle().tab_index(46).tab_stop(true),
+            rules_activate_focus: cx.focus_handle().tab_index(47).tab_stop(true),
+            rules_deactivate_focus: cx.focus_handle().tab_index(48).tab_stop(true),
+            rules_confirm_focus: cx.focus_handle().tab_index(49).tab_stop(true),
             evidence_open_focus: cx.focus_handle().tab_index(7).tab_stop(true),
             evidence_back_focus: cx.focus_handle().tab_index(5).tab_stop(true),
             evidence_start_focus: cx.focus_handle().tab_index(14).tab_stop(true),
@@ -446,6 +509,7 @@ impl Desktop {
             view.update(cx, |this, cx| {
                 this.loaded_scope.leave();
                 this.helper_diagnostics.leave();
+                this.rules.leave();
                 this.evidence.leave();
                 this.history.leave();
                 this.history.active = this.page == Page::History;
@@ -534,6 +598,35 @@ impl Desktop {
         {
             return;
         }
+        if self.rules.active.is_some()
+            && !matches!(
+                command,
+                Command::Open(_)
+                    | Command::SetTheme(_)
+                    | Command::SetSidebarPreference(_)
+                    | Command::ToggleSidebarCompact
+                    | Command::ToggleSidebarGroup(_)
+                    | Command::RetryShellSave
+                    | Command::Refresh
+                    | Command::CloseRules(_)
+                    | Command::BackRules(_)
+                    | Command::RefreshRules(_)
+                    | Command::RulesInspect(_, _, _)
+                    | Command::RulesEvaluation(_)
+                    | Command::RulesSelectRevision(_, _)
+                    | Command::RulesConfigure(_, _)
+                    | Command::RulesEffect(_, _)
+                    | Command::RulesRequirement(_, _)
+                    | Command::RulesPrepareDraft(_)
+                    | Command::RulesSaveDraft(_, _)
+                    | Command::RulesPrepareActivation(_)
+                    | Command::RulesActivate(_)
+                    | Command::RulesReviewDeactivate(_)
+                    | Command::RulesDeactivate(_)
+            )
+        {
+            return;
+        }
         // A selected evidence screen is independent of underlying program
         // table/review actions. Hidden/stale controls cannot launch a scan,
         // open a path, re-plan or adjust object selection for mutation.
@@ -561,12 +654,29 @@ impl Desktop {
                     | Command::ToggleEvidenceMsiCoverage(_)
                     | Command::CloseEvidenceMsiInspector(_)
                     | Command::FilterEvidence(_, _)
+                    | Command::OpenRulesEvidence(_, _)
+                    | Command::CloseRules(_)
+                    | Command::BackRules(_)
+                    | Command::RefreshRules(_)
+                    | Command::RulesInspect(_, _, _)
+                    | Command::RulesEvaluation(_)
+                    | Command::RulesSelectRevision(_, _)
+                    | Command::RulesConfigure(_, _)
+                    | Command::RulesEffect(_, _)
+                    | Command::RulesRequirement(_, _)
+                    | Command::RulesPrepareDraft(_)
+                    | Command::RulesSaveDraft(_, _)
+                    | Command::RulesPrepareActivation(_)
+                    | Command::RulesActivate(_)
+                    | Command::RulesReviewDeactivate(_)
+                    | Command::RulesDeactivate(_)
             )
         {
             return;
         }
         match command {
             Command::Open(page) => {
+                self.rules.leave();
                 self.evidence.leave();
                 if page != self.page {
                     self.helper_diagnostics.leave();
@@ -596,7 +706,12 @@ impl Desktop {
                 }
             }
             Command::Refresh => {
-                if self.evidence.active.is_some() {
+                if self.rules.active.is_some() {
+                    self.validate_rule_target();
+                    if let Some(job) = self.rules.refresh(self.rules.generation()) {
+                        self.queue_rule(job, window, cx);
+                    }
+                } else if self.evidence.active.is_some() {
                     self.reset_evidence(self.evidence.generation(), window, cx);
                 } else if self.page == Page::Programs {
                     if self.review.active.is_some() {
@@ -753,6 +868,7 @@ impl Desktop {
             Command::ResetEvidence(generation) => self.reset_evidence(generation, window, cx),
             Command::BackEvidence(generation) => {
                 if self.evidence.generation() == generation && self.evidence.active.is_some() {
+                    self.rules.leave();
                     self.evidence.leave();
                     if self.evidence_binding().is_some() {
                         window.focus(&self.evidence_open_focus);
@@ -794,6 +910,146 @@ impl Desktop {
             Command::FilterEvidence(generation, filter) => {
                 if self.evidence.filter(generation, filter) {
                     window.focus(&self.evidence_list_focus);
+                }
+            }
+            Command::OpenRulesSettings => {
+                if self.page == Page::Settings
+                    && window.is_window_active()
+                    && !self.rules.busy()
+                    && !self.evidence.busy()
+                {
+                    self.helper_diagnostics.leave();
+                    if let Some(job) = self.rules.open(RuleOrigin::Settings) {
+                        window.focus(&self.rules_close_focus);
+                        self.queue_rule(job, window, cx);
+                    }
+                }
+            }
+            Command::OpenRulesEvidence(generation, id) => {
+                self.validate_evidence_target();
+                if self.evidence.generation() == generation
+                    && !self.rules.busy()
+                    && window.is_window_active()
+                    && let Some(target) = self.current_rule_target()
+                    && target.candidate_id == id
+                    && let Some(job) = self.rules.open(RuleOrigin::Evidence(Box::new(target)))
+                {
+                    window.focus(&self.rules_close_focus);
+                    self.queue_rule(job, window, cx);
+                }
+            }
+            Command::CloseRules(generation) => self.close_rules(generation, window),
+            Command::BackRules(generation) => {
+                if self.rules.back(generation) {
+                    window.focus(&self.rules_close_focus);
+                } else if self.rules.generation() == generation && !self.rules.busy() {
+                    self.close_rules(generation, window);
+                }
+            }
+            Command::RefreshRules(generation) => {
+                self.validate_rule_target();
+                if let Some(job) = self.rules.refresh(generation) {
+                    self.queue_rule(job, window, cx);
+                }
+            }
+            Command::RulesInspect(generation, index, id) => {
+                self.validate_rule_target();
+                if let Some(job) = self.rules.inspect(generation, index, id) {
+                    window.focus(&self.rules_close_focus);
+                    self.queue_rule(job, window, cx);
+                }
+            }
+            Command::RulesEvaluation(generation) => {
+                self.validate_rule_target();
+                if self.rules.show_evaluation(generation) {
+                    window.focus(&self.rules_back_focus);
+                }
+            }
+            Command::RulesSelectRevision(generation, revision) => {
+                self.validate_rule_target();
+                if self.rules.select_revision(generation, revision) {
+                    if let Some(focus) = revision
+                        .checked_sub(1)
+                        .and_then(|index| self.rules_revision_focus.get(index as usize))
+                    {
+                        window.focus(focus);
+                    }
+                }
+            }
+            Command::RulesConfigure(generation, edit) => {
+                self.validate_rule_target();
+                if self.rules.configure(generation, edit) {
+                    window.focus(&self.rules_effect_focus[0]);
+                }
+            }
+            Command::RulesEffect(generation, effect) => {
+                if self.rules.set_effect(generation, effect) {
+                    window.focus(
+                        &self.rules_effect_focus[usize::from(effect == RuleEffect::Exclude)],
+                    );
+                }
+            }
+            Command::RulesRequirement(generation, requirement) => {
+                if self.rules.toggle_requirement(generation, requirement)
+                    && let Some(index) = Requirement::ALL
+                        .iter()
+                        .position(|choice| *choice == requirement)
+                {
+                    window.focus(&self.rules_requirement_focus[index]);
+                }
+            }
+            Command::RulesPrepareDraft(generation) => {
+                self.validate_rule_target();
+                if let Some(job) = self.rules.prepare_draft(generation) {
+                    window.focus(&self.rules_close_focus);
+                    self.queue_rule(job, window, cx);
+                }
+            }
+            Command::RulesSaveDraft(generation, activate) => {
+                self.validate_rule_target();
+                if window.is_window_active()
+                    && let Some(job) = self.rules.save_draft(
+                        generation,
+                        if activate {
+                            rustyclear_storage::RuleSaveMode::ActivateReviewed
+                        } else {
+                            rustyclear_storage::RuleSaveMode::KeepInactive
+                        },
+                    )
+                {
+                    window.focus(&self.rules_close_focus);
+                    self.queue_rule(job, window, cx);
+                }
+            }
+            Command::RulesPrepareActivation(generation) => {
+                self.validate_rule_target();
+                if let Some(job) = self.rules.prepare_activation(generation) {
+                    window.focus(&self.rules_close_focus);
+                    self.queue_rule(job, window, cx);
+                }
+            }
+            Command::RulesActivate(generation) => {
+                self.validate_rule_target();
+                if window.is_window_active()
+                    && let Some(job) = self.rules.activate(generation)
+                {
+                    window.focus(&self.rules_close_focus);
+                    self.queue_rule(job, window, cx);
+                }
+            }
+            Command::RulesReviewDeactivate(generation) => {
+                self.validate_rule_target();
+                if self.rules.review_deactivation(generation) {
+                    window.focus(&self.rules_back_focus);
+                }
+            }
+            Command::RulesDeactivate(generation) => {
+                self.validate_rule_target();
+                if window.is_window_active()
+                    && let Some(job) = self.rules.deactivate(generation)
+                {
+                    window.focus(&self.rules_close_focus);
+                    self.queue_rule(job, window, cx);
                 }
             }
             Command::RetryShellSave => {
@@ -1493,12 +1749,155 @@ impl Desktop {
         window.focus(&self.evidence_back_focus);
         cx.notify();
     }
+    pub(crate) fn current_rule_target(&self) -> Option<RuleTarget> {
+        let session = self.evidence.active.as_ref()?;
+        if session.phase != EvidencePhase::Ready
+            || session.show_msi
+            || session.show_coverage
+            || self.evidence_binding().as_ref() != Some(&session.binding)
+            || self.evidence.busy()
+        {
+            return None;
+        }
+        crate::local_rules::identity_label(&session.binding.target.identity)?;
+        let row = session.inspected_row()?;
+        let result = session.result.as_ref()?;
+        let exact = |text: &rustyclear_domain::WindowsText| {
+            String::from_utf16(text.as_wide())
+                .ok()
+                .filter(|value| crate::evidence_scan::safe_display(value) == *value)
+        };
+        let object = &row.candidate.object;
+        let (kind, location, is_file, hint) = match &object.location {
+            ObjectLocation::File {
+                path,
+                identity: Some(identity),
+                ..
+            } if row
+                .file_origin
+                .is_some_and(|origin| origin != EvidenceFileOrigin::DirectShortcut)
+                && session
+                    .scope
+                    .declared_path
+                    .as_ref()
+                    .is_some_and(|root| root != path) =>
+            {
+                let kind = if row.kind == EvidenceObjectKind::Directory {
+                    "Каталог (контекст)"
+                } else {
+                    "Файл"
+                };
+                (
+                    kind.to_owned(),
+                    exact(path)?,
+                    row.kind == EvidenceObjectKind::File,
+                    RuleTargetHint::File {
+                        origin: row.file_origin?,
+                        identity: *identity,
+                        kind: row.kind,
+                    },
+                )
+            }
+            ObjectLocation::RegistryKey { hive, view, key }
+                if row.registry_proof.is_some() && row.origins.len() == 1 =>
+            {
+                let hive_label = match hive {
+                    RegistryHive::Machine => "HKLM",
+                    RegistryHive::User(_) => "HKCU (текущий пользователь)",
+                };
+                let view_label = match view {
+                    RegistryView::View32 => "32-bit",
+                    RegistryView::View64 => "64-bit",
+                    RegistryView::Shared => "Shared",
+                };
+                (
+                    "Ключ реестра".into(),
+                    format!(r"{hive_label} [{view_label}]\{}", exact(key)?),
+                    false,
+                    RuleTargetHint::Registry(rustyclear_domain::RuleReference::RegistryKey {
+                        hive: hive.clone(),
+                        view: *view,
+                        key: key.clone(),
+                        origin: *row.origins.first()?,
+                        proof: row.registry_proof?,
+                    }),
+                )
+            }
+            ObjectLocation::RegistryValue {
+                hive,
+                view,
+                key,
+                value,
+                value_type,
+            } if row.registry_proof.is_some() && row.origins.len() == 1 => {
+                let hive_label = match hive {
+                    RegistryHive::Machine => "HKLM",
+                    RegistryHive::User(_) => "HKCU (текущий пользователь)",
+                };
+                let view_label = match view {
+                    RegistryView::View32 => "32-bit",
+                    RegistryView::View64 => "64-bit",
+                    RegistryView::Shared => "Shared",
+                };
+                let value_label = match value {
+                    RegistryValueName::Default => "Безымянное (по умолчанию)".into(),
+                    RegistryValueName::Named(name) => format!("Именованное: {}", exact(name)?),
+                };
+                (
+                    "Значение реестра".into(),
+                    format!(
+                        r"{hive_label} [{view_label}]\{} · {value_label} · тип {value_type}",
+                        exact(key)?
+                    ),
+                    false,
+                    RuleTargetHint::Registry(rustyclear_domain::RuleReference::RegistryValue {
+                        hive: hive.clone(),
+                        view: *view,
+                        key: key.clone(),
+                        value: value.clone(),
+                        value_type: *value_type,
+                        byte_count: u32::try_from(object.snapshot.logical_bytes?).ok()?,
+                        origin: *row.origins.first()?,
+                        proof: row.registry_proof?,
+                    }),
+                )
+            }
+            _ => return None,
+        };
+        if crate::evidence_scan::safe_display(&location) != location {
+            return None;
+        }
+        Some(RuleTarget {
+            evidence_generation: self.evidence.generation(),
+            binding: session.binding.clone(),
+            scan_id: result.id,
+            candidate_id: row.candidate.id,
+            object_id: object.id,
+            application: crate::evidence_scan::safe_display(&session.binding.target.name),
+            location,
+            kind,
+            is_file,
+            hint,
+        })
+    }
+    fn validate_rule_target(&mut self) {
+        if let Some(target) = self
+            .rules
+            .active
+            .as_ref()
+            .and_then(|session| session.origin.target())
+            && self.current_rule_target().as_ref() != Some(target)
+        {
+            self.rules.invalidate();
+        }
+    }
     fn validate_evidence_target(&mut self) {
         if let Some(session) = &self.evidence.active
             && self.evidence_binding().as_ref() != Some(&session.binding)
         {
             self.evidence.invalidate();
         }
+        self.validate_rule_target();
     }
     fn propagate_evidence_invalidation(&mut self) {
         if self
@@ -1701,7 +2100,10 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         let (generation, mode, file_scope, msi_scope, msi_registry_scope) = stamp;
-        if !window.is_window_active() || self.evidence.generation() != generation {
+        if !window.is_window_active()
+            || self.rules.busy()
+            || self.evidence.generation() != generation
+        {
             return;
         }
         self.validate_evidence_target();
@@ -1758,9 +2160,74 @@ impl Desktop {
             EvidenceStorageCompletion::Commit(completion) => {
                 self.evidence.accept_commit(*completion);
             }
+            EvidenceStorageCompletion::Rule(completion) => {
+                self.rules.accept(*completion);
+                if self.rules.active.as_ref().is_some_and(|session| {
+                    matches!(session.page, RulePage::Invalidated)
+                        && session.origin.target().is_some()
+                }) {
+                    self.evidence.invalidate();
+                }
+                if let Some(session) = self.rules.active.as_ref()
+                    && let Some(target) = session.origin.target()
+                    && let Some(evidence) = self.evidence.active.as_mut()
+                    && evidence
+                        .result
+                        .as_ref()
+                        .is_some_and(|result| result.id == target.scan_id)
+                {
+                    evidence.rule_evaluation = session.evaluation.clone();
+                }
+            }
         }
         self.propagate_evidence_invalidation();
         cx.notify();
+    }
+    fn queue_rule(&mut self, job: RuleJob, window: &Window, cx: &mut Context<Self>) {
+        self.storage
+            .queue_evidence(EvidenceStorageJob::Rule(Box::new(job)));
+        self.accept_evidence_storage(window, cx);
+        self.poll_storage(window, cx);
+    }
+    fn close_rules(&mut self, generation: u64, window: &mut Window) {
+        if self.rules.generation() != generation || self.rules.active.is_none() {
+            return;
+        }
+        let from_evidence = self
+            .rules
+            .active
+            .as_ref()
+            .is_some_and(|session| session.origin.target().is_some());
+        let writing = self.rules.writing();
+        self.rules.leave();
+        if from_evidence {
+            if writing && let Some(evidence) = self.evidence.active.as_mut() {
+                evidence.rule_evaluation=crate::local_rules::RuleEvaluationState::Error("Изменение правила могло завершиться после выхода; прежняя оценка не применяется. Откройте каталог правил или обновите наблюдение.".into());
+            }
+            if self.current_rule_target().is_some() {
+                window.focus(&self.evidence_rules_focus);
+            } else {
+                window.focus(&self.evidence_back_focus);
+            }
+        } else {
+            window.focus(&self.settings_rules_focus);
+        }
+    }
+    pub(crate) fn step_rules(&mut self, down: bool, cx: &mut Context<Self>) {
+        self.validate_rule_target();
+        if let Some(index) = self.rules.step(down)
+            && let Some(session) = self.rules.active.as_ref()
+        {
+            session.scroll.scroll_to_item(index, ScrollStrategy::Top);
+            cx.notify();
+        }
+    }
+    pub(crate) fn inspect_focused_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.validate_rule_target();
+        if let Some(job) = self.rules.inspect_focused() {
+            window.focus(&self.rules_close_focus);
+            self.queue_rule(job, window, cx);
+        }
     }
     fn run_evidence(&mut self, job: EvidenceNativeJob, window: &Window, cx: &mut Context<Self>) {
         let generation = job.generation;
@@ -1808,6 +2275,9 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.rules.active.is_some() {
+            return;
+        }
         self.validate_evidence_target();
         if self.evidence.inspect(generation, index, id) {
             window.focus(&self.evidence_details_focus);
@@ -1815,6 +2285,9 @@ impl Desktop {
         }
     }
     pub(crate) fn evidence_step(&mut self, down: bool, cx: &mut Context<Self>) {
+        if self.rules.active.is_some() {
+            return;
+        }
         self.validate_evidence_target();
         if let Some(index) = self.evidence.step(down)
             && let Some(session) = &self.evidence.active
@@ -1824,6 +2297,9 @@ impl Desktop {
         }
     }
     pub(crate) fn inspect_focused_evidence(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rules.active.is_some() {
+            return;
+        }
         self.validate_evidence_target();
         if self.evidence.inspect_focused() {
             window.focus(&self.evidence_details_focus);
@@ -1839,6 +2315,9 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.rules.active.is_some() {
+            return;
+        }
         self.validate_evidence_target();
         if self.evidence.inspect_msi(generation, index, component_code) {
             window.focus(&self.evidence_msi_detail_focus);
@@ -1846,6 +2325,9 @@ impl Desktop {
         }
     }
     pub(crate) fn step_evidence_msi(&mut self, down: bool, cx: &mut Context<Self>) {
+        if self.rules.active.is_some() {
+            return;
+        }
         self.validate_evidence_target();
         if let Some(index) = self.evidence.step_msi(down)
             && let Some(session) = &self.evidence.active
@@ -1861,6 +2343,9 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.rules.active.is_some() {
+            return;
+        }
         self.validate_evidence_target();
         if self.evidence.inspect_focused_msi() {
             window.focus(&self.evidence_msi_detail_focus);
@@ -2222,6 +2707,7 @@ impl Desktop {
     }
 
     fn close_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.rules.leave();
         self.evidence.leave();
         self.review.close();
         if self

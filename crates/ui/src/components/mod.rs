@@ -13,6 +13,7 @@ pub use history::{
 pub mod evidence;
 pub mod helper_diagnostics;
 pub mod loaded_scope;
+pub mod local_rules;
 pub mod navigation;
 pub mod plan_review;
 pub mod programs;

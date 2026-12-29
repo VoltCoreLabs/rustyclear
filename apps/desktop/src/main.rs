@@ -8,6 +8,7 @@ mod helper_diagnostics;
 mod history_state;
 mod inventory;
 mod loaded_scope;
+mod local_rules;
 mod navigation;
 mod program_menu;
 mod review;
@@ -68,6 +69,10 @@ fn run_desktop(
                 KeyBinding::new("up", ListPrevious, Some("RustyClearEvidenceList")),
                 KeyBinding::new("enter", ListOpen, Some("RustyClearEvidenceList")),
                 KeyBinding::new("escape", CloseDetails, Some("RustyClearEvidence")),
+                KeyBinding::new("down", ListNext, Some("RustyClearRulesList")),
+                KeyBinding::new("up", ListPrevious, Some("RustyClearRulesList")),
+                KeyBinding::new("enter", ListOpen, Some("RustyClearRulesList")),
+                KeyBinding::new("escape", CloseDetails, Some("RustyClearRules")),
                 KeyBinding::new("up", ListPrevious, Some("RustyClearProgramsList")),
                 KeyBinding::new("shift-down", ListExtendNext, Some("RustyClearProgramsList")),
                 KeyBinding::new(

@@ -1959,7 +1959,7 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
         schema::configure(&connection).expect("fixture config");
         connection
             .execute_batch(
-                "DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes;
+                "DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes;
              DROP TABLE evidence_object_origins;
              DROP TABLE evidence_origin_coverage; DROP TABLE evidence_scan_modes;
              DROP INDEX evidence_scan_history;
@@ -2188,7 +2188,7 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
     {
         let connection = Connection::open(&path).expect("isolated v8 fixture");
         schema::configure(&connection).expect("fixture config");
-        connection.execute_batch("DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes; DROP TABLE evidence_object_origins; DROP TABLE evidence_origin_coverage; DROP TABLE evidence_scan_modes; PRAGMA user_version=8;").expect("construct v8 fixture");
+        connection.execute_batch("DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes; DROP TABLE evidence_object_origins; DROP TABLE evidence_origin_coverage; DROP TABLE evidence_scan_modes; PRAGMA user_version=8;").expect("construct v8 fixture");
     }
     let mut db = store(&dir).expect("migrate v8 with real graph");
     let legacy_graph = db
@@ -2660,7 +2660,7 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
     {
         let connection = Connection::open(&path).expect("isolated v9 fixture");
         schema::configure(&connection).expect("fixture config");
-        connection.execute_batch("DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes; PRAGMA user_version=9;").expect("construct v9 file fixture");
+        connection.execute_batch("DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes; PRAGMA user_version=9;").expect("construct v9 file fixture");
     }
     let mut db = store(&dir).expect("migrate v9 graph to v10");
     let legacy_file = db
@@ -2826,7 +2826,7 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
     {
         let connection = Connection::open(&path).expect("isolated v10 fixture");
         schema::configure(&connection).expect("fixture config");
-        connection.execute_batch("DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; PRAGMA user_version=10;").expect("construct v10 fixture");
+        connection.execute_batch("DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; PRAGMA user_version=10;").expect("construct v10 fixture");
     }
     let mut db = store(&dir).expect("migrate v10 graph to v11");
     let old = db
@@ -3300,7 +3300,7 @@ fn v11_msi_components_bind_current_primary_and_distinct_registered_clients() {
         let connection = rusqlite::Connection::open(dir.path().join("state.sqlite3"))
             .expect("isolated v11 fixture");
         schema::configure(&connection).expect("fixture config");
-        connection.execute_batch("DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; PRAGMA user_version=11;").expect("construct v11 fixture");
+        connection.execute_batch("DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; PRAGMA user_version=11;").expect("construct v11 fixture");
     }
     let mut db = store(&dir).expect("v11 graph migrates to v12");
     let previous = db
@@ -3322,6 +3322,7 @@ fn v11_msi_components_bind_current_primary_and_distinct_registered_clients() {
         .prepare_evidence_scan_at(&request, time(1101))
         .expect("explicit selected shared key context");
     result.id = registry_anchor.id();
+    result.finished_at = time(1104); // latest distinct graph timestamp
     result.msi_registry_scope = EvidenceMsiRegistryScope::SelectedSharedKeyContexts;
     let msi = result.msi.as_mut().expect("D1 current component graph");
     // Actual component membership only, no local file key path for the two
@@ -3460,5 +3461,297 @@ fn v11_msi_components_bind_current_primary_and_distinct_registered_clients() {
     );
     assert!(current.header.msi_registry.expect("contexts") == contexts);
     assert_eq!(current.rows.len(), 2, "no new cleanup candidate");
+    assert!(db.snapshot().expect("metadata only").history.is_empty());
+    assert!(
+        db.rule_evaluation(id)
+            .expect("current v13 report")
+            .expect("explicit current marker")
+            .evaluations
+            .is_empty()
+    );
+    drop(db);
+    {
+        let connection = rusqlite::Connection::open(dir.path().join("state.sqlite3"))
+            .expect("isolated v12 fixture");
+        schema::configure(&connection).expect("fixture config");
+        connection.execute_batch("DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; PRAGMA user_version=12;").expect("construct exact v12 fixture");
+    }
+    let mut db = store(&dir).expect("v12 graph to v13");
+    assert!(db.rule_evaluation(id).expect("legacy").is_none());
+    assert!(
+        db.evidence_scan_page(id, 0, 2)
+            .expect("old D2a graph")
+            .header
+            .msi_registry
+            .is_some()
+    );
+    let initial_catalog = db.rule_catalog().expect("actual empty catalog");
+    assert_eq!(initial_catalog.generation, 0);
+    assert!(initial_catalog.rules.is_empty());
+    // New observed graph with independently current root/physical identities,
+    // a distinct scan marker and distinct in-scan object ids. Synthetic only.
+    let refresh_result = |result: &mut EvidenceScanResult,
+                          anchor: &crate::EvidenceScanAnchor,
+                          start: i64,
+                          at: i64,
+                          finish: i64| {
+        result.id = anchor.id();
+        result.started_at = time(start);
+        result.finished_at = time(finish);
+        let mut ids = std::collections::HashMap::new();
+        for row in &mut result.rows {
+            let old = row.candidate.object.id;
+            row.candidate.object.id = ObjectId::new();
+            row.candidate.id = CandidateId::new();
+            ids.insert(old, row.candidate.object.id);
+            row.candidate.object.snapshot.observed_at = time(at);
+            for fact in &mut row.candidate.evidence {
+                fact.observed_at = time(at);
+            }
+        }
+        for component in &mut result.msi.as_mut().expect("D1").components {
+            component.observed_at = time(at);
+            if let Some(old) = component.file_object {
+                component.file_object = ids.get(&old).copied();
+            }
+        }
+        let registry = result.msi_registry.as_mut().expect("D2");
+        for relation in &mut registry.relations {
+            relation.observed_at = time(at);
+        }
+    };
+    let anchor = db
+        .prepare_evidence_scan_at(&request, time(1110))
+        .expect("fresh graph");
+    refresh_result(&mut result, &anchor, 1110, 1111, 1112);
+    let current_id = db
+        .commit_evidence_scan_at(&anchor, &result, time(1113))
+        .expect("actual current graph, no rules");
+    let current_object = result.rows[1].candidate.object.id;
+    let mut author = crate::RuleAuthorRequest {
+        current: request.review.clone(),
+        version,
+        scan_id: current_id,
+        object_id: current_object,
+        effect: RuleEffect::Exclude,
+        requirements: RuleRequirements {
+            complete_source: true,
+            single_link: true,
+            no_other_observed_owner: true,
+        },
+        edit: None,
+    };
+    let draft = db
+        .prepare_rule_draft_at(&author, time(1114))
+        .expect("exact observed captured reference review");
+    assert_eq!(draft.generation(), 0);
+    assert!(matches!(
+        db.save_rule_draft(
+            &draft,
+            crate::RuleSaveMode::ActivateReviewed,
+            &std::sync::atomic::AtomicBool::new(true)
+        ),
+        Err(StorageError::RuleCancelled)
+    ));
+    assert_eq!(db.rule_catalog().expect("cancelled no write").generation, 0);
+    assert!(
+        matches!(&draft.definition().reference,RuleReference::File{relative,..} if relative.len()==1 && relative[0].as_wide()=="fixture.exe".encode_utf16().collect::<Vec<_>>())
+    );
+    let mut unknown = serde_json::to_value(draft.definition()).expect("strict schema");
+    unknown["unexpected"] = serde_json::Value::Bool(true);
+    assert!(serde_json::from_value::<LocalRuleDefinition>(unknown).is_err());
+    let detail = db
+        .save_rule_draft_at(&draft, crate::RuleSaveMode::ActivateReviewed, time(1115))
+        .expect("immutable revision1 and explicit activation");
+    let rule_id = detail.id;
+    assert_eq!(
+        (
+            detail.latest_revision,
+            detail.active_revision,
+            detail.generation
+        ),
+        (1, Some(1), 2)
+    );
+    author.edit = Some(RuleVersion {
+        id: rule_id,
+        revision: 1,
+    });
+    author.effect = RuleEffect::RequireReview;
+    let draft2 = db
+        .prepare_rule_draft_at(&author, time(1116))
+        .expect("new reviewed effect, same exact reference");
+    let detail = db
+        .save_rule_draft_at(&draft2, crate::RuleSaveMode::KeepInactive, time(1117))
+        .expect("immutable edit without activation");
+    assert_eq!(
+        (
+            detail.latest_revision,
+            detail.active_revision,
+            detail.generation
+        ),
+        (2, Some(1), 3)
+    );
+    let mut activation = crate::RuleActivationRequest {
+        current: request.review.clone(),
+        version,
+        scan_id: current_id,
+        object_id: current_object,
+        rule: RuleVersion {
+            id: rule_id,
+            revision: 2,
+        },
+        expected_active: Some(1),
+        expected_generation: 3,
+    };
+    let detail = db
+        .activate_rule_at(&activation, time(1118))
+        .expect("explicit current proof activation");
+    assert_eq!((detail.active_revision, detail.generation), (Some(2), 4));
+    let preview = db
+        .evaluate_current_rules_at(&request.review, version, current_id, time(1118))
+        .expect("current active overlay");
+    assert_eq!(preview.generation, 4);
+    assert_eq!(preview.evaluations[0].effect, RuleEffect::RequireReview);
+    assert!(
+        db.rule_evaluation(current_id)
+            .expect("immutable current capture report")
+            .expect("new capture")
+            .evaluations
+            .is_empty()
+    );
+    activation.rule.revision = 1;
+    activation.expected_active = Some(2);
+    activation.expected_generation = 4;
+    let detail = db
+        .activate_rule_at(&activation, time(1119))
+        .expect("explicit rollback same observed source");
+    assert_eq!((detail.active_revision, detail.generation), (Some(1), 5));
+    assert_eq!(detail.changes[0].kind, crate::RuleChangeKind::RolledBack);
+    assert!(
+        db.save_rule_draft_at(&draft2, crate::RuleSaveMode::ActivateReviewed, time(1120))
+            .is_err(),
+        "stale review/generation cannot activate"
+    );
+    let anchor = db
+        .prepare_evidence_scan_at(&request, time(1121))
+        .expect("fresh observed graph");
+    refresh_result(&mut result, &anchor, 1121, 1122, 1123);
+    let matched_id = db
+        .commit_evidence_scan_at(&anchor, &result, time(1124))
+        .expect("rule overlay evaluation");
+    let actual = db
+        .rule_evaluation(matched_id)
+        .expect("report")
+        .expect("current evaluation");
+    assert_eq!(actual.generation, 5);
+    assert_eq!(actual.evaluations.len(), 1);
+    let row = &actual.evaluations[0];
+    assert_eq!(
+        (row.version.revision, row.effect, row.status, row.object_id),
+        (
+            1,
+            RuleEffect::Exclude,
+            RuleEvaluationStatus::Matched,
+            Some(result.rows[1].candidate.object.id)
+        )
+    );
+    assert_eq!(result.rows[1].candidate.ownership, Ownership::Unknown);
+    let anchor = db
+        .prepare_evidence_scan_at(&request, time(1125))
+        .expect("replacement observation");
+    refresh_result(&mut result, &anchor, 1125, 1126, 1127);
+    let replacement = FileIdentity {
+        volume_serial: 1,
+        file_id: [9; 16],
+    };
+    let ObjectLocation::File { identity, .. } = &mut result.rows[1].candidate.object.location
+    else {
+        panic!("actual file fixture");
+    };
+    *identity = Some(replacement);
+    result.msi.as_mut().expect("D1").components[0].file_identity = Some(replacement);
+    let replacement_id = db
+        .commit_evidence_scan_at(&anchor, &result, time(1128))
+        .expect("different current physical identity");
+    let replaced = db
+        .rule_evaluation(replacement_id)
+        .expect("report")
+        .expect("current evaluation");
+    assert_eq!(
+        replaced.evaluations[0].status,
+        RuleEvaluationStatus::NotObserved
+    );
+    activation.scan_id = replacement_id;
+    activation.object_id = result.rows[1].candidate.object.id;
+    activation.rule.revision = 2;
+    activation.expected_active = Some(1);
+    activation.expected_generation = 5;
+    assert!(
+        db.activate_rule_at(&activation, time(1129)).is_err(),
+        "same path is not prior physical identity"
+    );
+    let detail = db
+        .deactivate_rule(rule_id, 1, 5, &std::sync::atomic::AtomicBool::new(false))
+        .expect("explicit fail-safe local disable");
+    assert_eq!((detail.active_revision, detail.generation), (None, 6));
+    let after = db
+        .rule_evaluation(matched_id)
+        .expect("historical report")
+        .expect("immutable prior generation");
+    assert!(after == actual);
+    db.connection
+        .execute(
+            "INSERT INTO rule_active(rule_id,revision) VALUES(?1,1)",
+            [rule_id.to_string()],
+        )
+        .expect("isolated invalid pointer");
+    assert!(matches!(
+        db.rule_catalog(),
+        Err(StorageError::CorruptDatabase)
+    ));
+    db.connection
+        .execute(
+            "DELETE FROM rule_active WHERE rule_id=?1",
+            [rule_id.to_string()],
+        )
+        .expect("restore fixture pointer");
+    let mut wrong = detail.revisions[0].clone();
+    if let RuleReference::File { relative, .. } = &mut wrong.reference {
+        relative[0] =
+            WindowsText::new("unrelated.exe".encode_utf16().collect()).expect("fixture component");
+    }
+    let valid = crate::codec::encode(&detail.revisions[0]).expect("fixture original");
+    db.connection
+        .execute(
+            "UPDATE rule_revisions SET record=?1 WHERE rule_id=?2 AND revision=1",
+            params![
+                crate::codec::encode(&wrong).expect("fixture wrong capture"),
+                rule_id.to_string()
+            ],
+        )
+        .expect("isolated mismatched capture");
+    assert!(matches!(
+        db.rule_detail(rule_id),
+        Err(StorageError::CorruptDatabase)
+    ));
+    db.connection
+        .execute(
+            "UPDATE rule_revisions SET record=?1 WHERE rule_id=?2 AND revision=1",
+            params![valid, rule_id.to_string()],
+        )
+        .expect("restore fixture reference");
+    drop(db);
+    let db = store(&dir).expect("reopen local rules");
+    let detail = db
+        .rule_detail(rule_id)
+        .expect("immutable revisions/history");
+    assert_eq!(
+        (
+            detail.latest_revision,
+            detail.active_revision,
+            detail.generation
+        ),
+        (2, None, 6)
+    );
     assert!(db.snapshot().expect("metadata only").history.is_empty());
 }
