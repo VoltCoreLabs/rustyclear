@@ -34,6 +34,10 @@ pub enum StorageError {
     EvidenceCancelled,
     #[error("Запрос локального правила отменён")]
     RuleCancelled,
+    #[error("Проверка Portable устарела или запись изменилась")]
+    PortableStale,
+    #[error("Запрос Portable отменён")]
+    PortableCancelled,
 }
 
 pub(crate) fn io<T>(stage: &'static str, result: std::io::Result<T>) -> Result<T, StorageError> {

@@ -1,3 +1,4 @@
+mod portable_flow;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -87,6 +88,7 @@ actions!(
 pub(super) enum Page {
     Overview,
     Programs,
+    Portable,
     History,
     Settings,
 }
@@ -94,6 +96,16 @@ pub(super) enum Page {
 #[derive(Clone, Copy)]
 pub(super) enum Command {
     Open(Page),
+    PortableChoose(u64, rustyclear_domain::PortableTargetKind),
+    PortableCatalog(u64),
+    PortableTogglePe(u64),
+    PortableStart(u64),
+    PortableSave(u64),
+    PortableRefresh(u64, crate::portable::EntryStamp),
+    PortableReviewForget(u64, crate::portable::EntryStamp),
+    PortableForget(u64, crate::portable::EntryStamp),
+    PortableBack(u64),
+    PortableCancel(u64),
     SetTheme(ThemeMode),
     Refresh,
     CancelScan,
@@ -244,6 +256,16 @@ pub(super) struct Desktop {
     search_palette: Palette,
     inspector_overlay: bool,
     pub programs_focus: FocusHandle,
+    pub portable: crate::portable::PortableState,
+    pub portable_focus: FocusHandle,
+    pub portable_choose_focus: [FocusHandle; 2],
+    pub portable_refresh_focus: FocusHandle,
+    pub portable_list_focus: FocusHandle,
+    pub portable_back_focus: FocusHandle,
+    pub portable_pe_focus: FocusHandle,
+    pub portable_start_focus: FocusHandle,
+    pub portable_save_focus: FocusHandle,
+    pub portable_forget_focus: FocusHandle,
     pub table_focus: FocusHandle,
     pub details_focus: FocusHandle,
     pub filter_focus: [FocusHandle; 6],
@@ -465,6 +487,18 @@ impl Desktop {
             inspector_overlay: window.viewport_size().width
                 < gpui::px(rustyclear_ui::theme::geometry::INSPECTOR_OVERLAY_THRESHOLD),
             programs_focus: cx.focus_handle().tab_index(-5).tab_stop(true),
+            portable: crate::portable::PortableState::default(),
+            portable_focus: cx.focus_handle().tab_index(-4).tab_stop(true),
+            portable_choose_focus: std::array::from_fn(|i| {
+                cx.focus_handle().tab_index(5 + i as isize).tab_stop(true)
+            }),
+            portable_refresh_focus: cx.focus_handle().tab_index(7).tab_stop(true),
+            portable_list_focus: cx.focus_handle().tab_index(8).tab_stop(true),
+            portable_back_focus: cx.focus_handle().tab_index(5).tab_stop(true),
+            portable_pe_focus: cx.focus_handle().tab_index(6).tab_stop(true),
+            portable_start_focus: cx.focus_handle().tab_index(7).tab_stop(true),
+            portable_save_focus: cx.focus_handle().tab_index(7).tab_stop(true),
+            portable_forget_focus: cx.focus_handle().tab_index(8).tab_stop(true),
             table_focus,
             details_focus: cx.focus_handle().tab_index(14).tab_stop(true),
             filter_focus: std::array::from_fn(|i| {
@@ -513,6 +547,7 @@ impl Desktop {
                 return true;
             };
             view.update(cx, |this, cx| {
+                this.portable.leave();
                 this.loaded_scope.leave();
                 this.helper_diagnostics.leave();
                 this.rules.leave();
@@ -547,6 +582,7 @@ impl Desktop {
                     && !this.storage.saving()
                     && !this.storage.layout_saving()
                     && this.inventory.phase != ScanPhase::Saving
+                    && !this.portable.writing()
                 {
                     return true;
                 }
@@ -574,6 +610,32 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A hidden installed-inventory control cannot launch an action from
+        // the independent manually-added Portable route.
+        if self.page == Page::Portable
+            && !matches!(
+                command,
+                Command::Open(_)
+                    | Command::SetTheme(_)
+                    | Command::SetSidebarPreference(_)
+                    | Command::ToggleSidebarCompact
+                    | Command::ToggleSidebarGroup(_)
+                    | Command::RetryShellSave
+                    | Command::Refresh
+                    | Command::PortableChoose(_, _)
+                    | Command::PortableCatalog(_)
+                    | Command::PortableTogglePe(_)
+                    | Command::PortableStart(_)
+                    | Command::PortableSave(_)
+                    | Command::PortableRefresh(_, _)
+                    | Command::PortableReviewForget(_, _)
+                    | Command::PortableForget(_, _)
+                    | Command::PortableBack(_)
+                    | Command::PortableCancel(_)
+            )
+        {
+            return;
+        }
         // Loaded-profile mode has no current-catalogue commands or implicit
         // refresh. Even queued callbacks from the hidden page are ignored.
         if !self.loaded_scope.active
@@ -683,6 +745,7 @@ impl Desktop {
         }
         match command {
             Command::Open(page) => {
+                self.portable.leave();
                 self.rules.leave();
                 self.evidence.leave();
                 if page != self.page {
@@ -701,7 +764,11 @@ impl Desktop {
                 self.history_copy_focus.clear();
                 self.storage.cancel_history();
                 self.page = page;
-                if page == Page::History {
+                if page == Page::Portable {
+                    if let Some(job) = self.portable.enter() {
+                        self.queue_portable(job, window, cx);
+                    }
+                } else if page == Page::History {
                     let request = self.history.enter();
                     self.queue_history(request, window, cx);
                 }
@@ -738,6 +805,11 @@ impl Desktop {
                         }
                     } else {
                         self.start_inventory(window, cx);
+                    }
+                } else if self.page == Page::Portable {
+                    if let Some(job) = self.portable.catalog(self.portable.generation()) {
+                        window.focus(&self.portable_back_focus);
+                        self.queue_portable(job, window, cx);
                     }
                 } else if self.page == Page::History {
                     self.refresh_history(window, cx);
@@ -1061,6 +1133,62 @@ impl Desktop {
                     self.queue_rule(job, window, cx);
                 }
             }
+            Command::PortableChoose(generation, kind) => {
+                self.portable_choose(generation, kind, window, cx)
+            }
+            Command::PortableCatalog(generation) => {
+                if self.page == Page::Portable
+                    && let Some(job) = self.portable.catalog(generation)
+                {
+                    window.focus(&self.portable_back_focus);
+                    self.queue_portable(job, window, cx);
+                }
+            }
+            Command::PortableTogglePe(generation) => {
+                if self.page == Page::Portable && self.portable.toggle_pe(generation) {
+                    window.focus(&self.portable_pe_focus);
+                }
+            }
+            Command::PortableStart(generation) => self.portable_start(generation, window, cx),
+            Command::PortableSave(generation) => {
+                if self.page == Page::Portable
+                    && window.is_window_active()
+                    && let Some(job) = self.portable.save(generation)
+                {
+                    window.focus(&self.portable_back_focus);
+                    self.queue_portable(job, window, cx);
+                }
+            }
+            Command::PortableRefresh(generation, stamp) => {
+                if self.page == Page::Portable && self.portable.refresh_consent(generation, stamp) {
+                    window.focus(&self.portable_back_focus);
+                }
+            }
+            Command::PortableReviewForget(generation, stamp) => {
+                if self.page == Page::Portable && self.portable.review_forget(generation, stamp) {
+                    window.focus(&self.portable_back_focus);
+                }
+            }
+            Command::PortableForget(generation, stamp) => {
+                if self.page == Page::Portable
+                    && window.is_window_active()
+                    && let Some(job) = self.portable.forget(generation, stamp)
+                {
+                    window.focus(&self.portable_back_focus);
+                    self.queue_portable(job, window, cx);
+                }
+            }
+            Command::PortableBack(generation) => {
+                if self.page == Page::Portable && self.portable.back(generation) {
+                    self.portable_focus_current(window);
+                }
+            }
+            Command::PortableCancel(generation) => {
+                if self.page == Page::Portable {
+                    self.portable.cancel(generation);
+                    window.focus(&self.portable_focus);
+                }
+            }
             Command::RetryShellSave => {
                 if self.shell.known {
                     self.save_shell_now(window, cx, true);
@@ -1207,7 +1335,8 @@ impl Desktop {
             let tools = SidebarGroup::Tools.index();
             if !self.sidebar_groups[applications]
                 && ((self.page != Page::Overview && self.overview_focus.is_focused(window))
-                    || (self.page != Page::Programs && self.programs_focus.is_focused(window)))
+                    || (self.page != Page::Programs && self.programs_focus.is_focused(window))
+                    || (self.page != Page::Portable && self.portable_focus.is_focused(window)))
             {
                 window.focus(&self.sidebar_group_focus[applications]);
             } else if !self.sidebar_groups[tools]
@@ -2475,6 +2604,7 @@ impl Desktop {
                     this.accept_review_result(window, cx);
                     this.accept_history_result(window, cx);
                     this.accept_evidence_storage(window, cx);
+                    this.accept_portable_storage(window, cx);
                     let busy = this.storage.busy();
                     if !busy {
                         this.storage.polling = false;
@@ -2484,6 +2614,7 @@ impl Desktop {
                         && !this.storage.saving()
                         && !this.storage.layout_saving()
                         && this.inventory.phase != ScanPhase::Saving
+                        && !this.portable.writing()
                         && !matches!(this.storage.theme, ThemeState::Error(_))
                         && !matches!(this.storage.layout, LayoutState::Error(_))
                         && this.inventory.error.is_none()

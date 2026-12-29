@@ -15,6 +15,8 @@ mod limits;
 #[cfg(windows)]
 mod msi;
 #[cfg(windows)]
+pub(crate) mod portable;
+#[cfg(windows)]
 mod registry;
 #[cfg(windows)]
 mod relative;

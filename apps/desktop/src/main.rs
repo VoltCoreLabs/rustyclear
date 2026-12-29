@@ -10,6 +10,7 @@ mod inventory;
 mod loaded_scope;
 mod local_rules;
 mod navigation;
+mod portable;
 mod program_menu;
 mod review;
 mod screens;
@@ -69,6 +70,10 @@ fn run_desktop(
                 KeyBinding::new("up", ListPrevious, Some("RustyClearEvidenceList")),
                 KeyBinding::new("enter", ListOpen, Some("RustyClearEvidenceList")),
                 KeyBinding::new("escape", CloseDetails, Some("RustyClearEvidence")),
+                KeyBinding::new("escape", CloseDetails, Some("RustyClearPortable")),
+                KeyBinding::new("down", ListNext, Some("RustyClearPortableList")),
+                KeyBinding::new("up", ListPrevious, Some("RustyClearPortableList")),
+                KeyBinding::new("enter", ListOpen, Some("RustyClearPortableList")),
                 KeyBinding::new("down", ListNext, Some("RustyClearRulesList")),
                 KeyBinding::new("up", ListPrevious, Some("RustyClearRulesList")),
                 KeyBinding::new("enter", ListOpen, Some("RustyClearRulesList")),
