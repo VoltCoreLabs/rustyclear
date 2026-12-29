@@ -1,5 +1,5 @@
-//! F04 capability-only diagnostic. No elevation, arbitrary arguments, or
-//! removal operations; desktop does not launch this binary automatically.
+//! Capability-only diagnostic. No self-elevation, arbitrary arguments or
+//! removal operations. The desktop has no qualified launcher in this revision.
 use rustyclear_domain::HandshakeNonce;
 use std::{process::ExitCode, sync::atomic::AtomicBool};
 
@@ -8,18 +8,33 @@ fn main() -> ExitCode {
     let Some(argument) = args.next() else {
         return ExitCode::FAILURE;
     };
+    let (elevated, nonce_arg) = if argument == "--capabilities-v2" {
+        let Some(nonce_arg) = args.next() else {
+            return ExitCode::FAILURE;
+        };
+        (true, nonce_arg)
+    } else {
+        (false, argument)
+    };
     if args.next().is_some() {
         return ExitCode::FAILURE;
     }
-    let Some(text) = argument.to_str() else {
+    let Some(text) = nonce_arg.to_str() else {
         return ExitCode::FAILURE;
     };
     let Ok(nonce) = HandshakeNonce::parse_canonical(text) else {
         return ExitCode::FAILURE;
     };
-    // A one-shot local handshake with an internal finite deadline. No UAC,
-    // shell, path, process termination, or system mutation functions.
-    match rustyclear_windows::helper::serve_capabilities_once(nonce, &AtomicBool::new(false)) {
+    // Internal closed mode, not a feature flag or elevation request. The high
+    // mode requires an already-elevated, fixed installed signed helper and its
+    // actual linked medium peer; neither branch launches another process.
+    let cancel = AtomicBool::new(false);
+    let result = if elevated {
+        rustyclear_windows::helper::connect_elevated_capability_once(nonce, &cancel)
+    } else {
+        rustyclear_windows::helper::serve_capabilities_once(nonce, &cancel)
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     }

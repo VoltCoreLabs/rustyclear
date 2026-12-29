@@ -176,9 +176,127 @@ impl CapabilityFrame {
     }
 }
 
+/// Separate, incompatible elevated capability diagnostic. The first message
+/// is sent by the high-integrity client to the pre-created medium server.
+/// No field represents an object, command, path, process or permission.
+pub const ELEVATED_CAPABILITY_VERSION: u16 = 2;
+const ELEVATED_MAGIC: [u8; 4] = *b"RCH2";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ElevatedCapabilityPhase {
+    Hello = 1,
+    Request = 2,
+    ReadOnlyCapabilities = 3,
+    Acknowledge = 4,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ElevatedCapabilityFrame {
+    phase: ElevatedCapabilityPhase,
+    nonce: HandshakeNonce,
+}
+
+impl ElevatedCapabilityFrame {
+    pub const fn new(phase: ElevatedCapabilityPhase, nonce: HandshakeNonce) -> Self {
+        Self { phase, nonce }
+    }
+
+    pub fn encode(self) -> [u8; HELPER_FRAME_BYTES] {
+        let mut frame = [0; HELPER_FRAME_BYTES];
+        frame[..4].copy_from_slice(&ELEVATED_MAGIC);
+        frame[4..6].copy_from_slice(&ELEVATED_CAPABILITY_VERSION.to_le_bytes());
+        frame[6] = self.phase as u8;
+        frame[7] = if self.phase == ElevatedCapabilityPhase::ReadOnlyCapabilities {
+            READ_ONLY
+        } else {
+            0
+        };
+        frame[8..].copy_from_slice(self.nonce.as_uuid().as_bytes());
+        frame
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, CapabilityProtocolError> {
+        let frame: &[u8; HELPER_FRAME_BYTES] = bytes
+            .try_into()
+            .map_err(|_| CapabilityProtocolError::InvalidLength)?;
+        if frame[..4] != ELEVATED_MAGIC {
+            return Err(CapabilityProtocolError::InvalidMagic);
+        }
+        if u16::from_le_bytes([frame[4], frame[5]]) != ELEVATED_CAPABILITY_VERSION {
+            return Err(CapabilityProtocolError::UnsupportedVersion);
+        }
+        let phase = match frame[6] {
+            1 => ElevatedCapabilityPhase::Hello,
+            2 => ElevatedCapabilityPhase::Request,
+            3 => ElevatedCapabilityPhase::ReadOnlyCapabilities,
+            4 => ElevatedCapabilityPhase::Acknowledge,
+            _ => return Err(CapabilityProtocolError::UnknownPhase),
+        };
+        let expected = if phase == ElevatedCapabilityPhase::ReadOnlyCapabilities {
+            READ_ONLY
+        } else {
+            0
+        };
+        if frame[7] != expected {
+            return Err(CapabilityProtocolError::InvalidFlags);
+        }
+        let raw: [u8; 16] = frame[8..]
+            .try_into()
+            .map_err(|_| CapabilityProtocolError::InvalidLength)?;
+        let nonce = HandshakeNonce::checked(Uuid::from_bytes(raw))?;
+        Ok(Self { phase, nonce })
+    }
+
+    pub fn require(
+        self,
+        phase: ElevatedCapabilityPhase,
+        nonce: HandshakeNonce,
+    ) -> Result<(), CapabilityProtocolError> {
+        if self.phase != phase {
+            return Err(CapabilityProtocolError::UnexpectedPhase);
+        }
+        if self.nonce != nonce {
+            return Err(CapabilityProtocolError::NonceMismatch);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn elevated_capability_mode_is_closed_and_incompatible_with_ordinary_frame() {
+        use ElevatedCapabilityPhase as P;
+        let nonce = HandshakeNonce::new();
+        for phase in [
+            P::Hello,
+            P::Request,
+            P::ReadOnlyCapabilities,
+            P::Acknowledge,
+        ] {
+            let frame = ElevatedCapabilityFrame::new(phase, nonce);
+            let bytes = frame.encode();
+            assert_eq!(ElevatedCapabilityFrame::decode(&bytes), Ok(frame));
+            assert!(frame.require(phase, nonce).is_ok());
+            assert!(frame.require(phase, HandshakeNonce::new()).is_err());
+            assert!(CapabilityFrame::decode(&bytes).is_err());
+            assert!(ElevatedCapabilityFrame::decode(&bytes[..23]).is_err());
+            assert!(ElevatedCapabilityFrame::decode(&[bytes.as_slice(), &[0]].concat()).is_err());
+            let mut bad = bytes;
+            bad[7] ^= 0x80;
+            assert!(ElevatedCapabilityFrame::decode(&bad).is_err());
+        }
+        assert!(
+            ElevatedCapabilityFrame::decode(&CapabilityFrame::request(nonce).encode()).is_err()
+        );
+        assert!(
+            ElevatedCapabilityFrame::new(P::Hello, nonce)
+                .require(P::ReadOnlyCapabilities, nonce)
+                .is_err()
+        );
+    }
     #[test]
     fn exact_capability_frames_fail_closed_on_malformed_and_replayed_phases() {
         let id =

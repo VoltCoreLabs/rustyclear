@@ -480,6 +480,17 @@ pub(super) fn read_pe_icon<R: Read + Seek>(
 ) -> Result<Option<Pixels>, E> {
     Pe::open(file, len)?.icon(index)
 }
+#[cfg(windows)]
+pub(super) fn read_executable_header<R: Read + Seek>(
+    file: &mut R,
+    len: u64,
+) -> Result<(Architecture, EmbeddedSignature), E> {
+    let pe = Pe::open(file, len)?;
+    if !pe.executable {
+        return Err(E::MalformedPe);
+    }
+    Ok((pe.architecture, pe.signature))
+}
 pub(super) fn read_pe<R: Read + Seek>(
     file: &mut R,
     len: u64,

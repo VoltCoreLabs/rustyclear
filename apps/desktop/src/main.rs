@@ -3,6 +3,7 @@ mod app;
 mod component_gallery;
 #[cfg(test)]
 mod fixture;
+mod helper_diagnostics;
 mod history_state;
 mod inventory;
 mod loaded_scope;

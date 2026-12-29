@@ -1365,7 +1365,7 @@ fn v6_history_preserves_legacy_gaps_and_records_exact_new_phase_and_name() {
         }
     }
     let mut db = store(&dir).expect("migrate v5");
-    assert_eq!(db.schema_version(), 6);
+    assert_eq!(db.schema_version(), schema::SCHEMA_VERSION);
     assert_eq!(
         db.load_shell_preferences().expect("legacy prefs").sidebar,
         SidebarPreference::Compact
@@ -1699,4 +1699,296 @@ fn history_distinguishes_reboot_partial_and_unresolved_effects_without_execution
             disposition.requires_reconciliation()
         );
     }
+}
+
+#[test]
+fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
+    use crate::{
+        DryRunRequest, InventoryCoverage, InventoryCoverageStatus, InventoryObservationToken,
+        InventorySource, PlanVersion, SidebarPreference, codec::encode,
+    };
+    use rusqlite::{Connection, params};
+    let dir = fixture();
+    let path = dir.path().join("state.sqlite3");
+    let mut app = application();
+    app.identity = IdentityKey::Arp {
+        hive: RegistryHive::Machine,
+        view: RegistryView::View64,
+        key: WindowsText::new(
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ReviewFixture"
+                .encode_utf16()
+                .collect(),
+        )
+        .expect("key"),
+    };
+    app.observed_at = time(1000);
+    app.name = "Synthetic review application".into();
+    let scan = uuid::Uuid::new_v4();
+    let coverage = vec![InventoryCoverage {
+        source: InventorySource::ArpMachine64,
+        status: InventoryCoverageStatus::Complete,
+        observed: 1,
+        emitted: 1,
+        skipped: 0,
+        issue_count: 0,
+    }];
+    let legacy_plan = Plan::new(
+        PlanId::new(),
+        PlanRevision::new(1).expect("revision"),
+        app.id,
+        app.scope.clone(),
+        PlanMode::DryRun,
+        time(1100),
+        time(301_000),
+        vec![
+            PlanStep {
+                index: 0,
+                action: PlanAction::Review,
+                target: PlanTarget::Application(app.id),
+                preconditions: vec![],
+            },
+            PlanStep {
+                index: 1,
+                action: PlanAction::Verify,
+                target: PlanTarget::Application(app.id),
+                preconditions: vec![],
+            },
+        ],
+    )
+    .expect("actual old plan shape");
+    let legacy = PlanVersion {
+        id: legacy_plan.id(),
+        revision: legacy_plan.revision(),
+    };
+    let raw_identity = encode(&app.identity).expect("identity");
+    let raw_coverage = encode(&coverage).expect("coverage");
+    {
+        let mut connection = Connection::open(&path).expect("isolated fixture");
+        schema::configure(&connection).expect("config");
+        schema::create_v6_fixture(&mut connection).expect("actual v6");
+        connection
+            .execute(
+                "UPDATE shell_preferences SET sidebar=2,group_mask=3 WHERE singleton=1",
+                [],
+            )
+            .expect("previous shell preference");
+        connection
+            .execute(
+                "INSERT INTO applications(id,record) VALUES(?1,?2)",
+                params![app.id.to_string(), encode(&app).expect("app")],
+            )
+            .expect("app");
+        connection
+            .execute(
+                "INSERT INTO identities(identity,application_id) VALUES(?1,?2)",
+                params![&raw_identity, app.id.to_string()],
+            )
+            .expect("identity");
+        connection
+            .execute(
+                "INSERT INTO scans(id,observed_at,coverage,conflicts) VALUES(?1,1005,?2,0)",
+                params![scan.to_string(), &raw_coverage],
+            )
+            .expect("scan");
+        connection.execute("INSERT INTO sources(identity,source,application_id,last_scan,observed_at,msi_registration) VALUES(?1,2,?2,?3,1000,0)",params![&raw_identity,app.id.to_string(),scan.to_string()]).expect("source");
+        connection
+            .execute(
+                "INSERT INTO plans(id,revision,application_id,record) VALUES(?1,1,?2,?3)",
+                params![
+                    legacy.id.to_string(),
+                    app.id.to_string(),
+                    encode(&legacy_plan).expect("old plan")
+                ],
+            )
+            .expect("plan");
+        connection.execute("INSERT INTO dry_run_reviews(plan_id,revision,scan_id,observed_identity,observed_at) VALUES(?1,1,?2,?3,1000)",params![legacy.id.to_string(),scan.to_string(),&raw_identity]).expect("old binding");
+    }
+    let mut db = store(&dir).expect("migrate v6");
+    assert_eq!(db.schema_version(), 7);
+    assert_eq!(
+        db.load_shell_preferences().expect("prior shell").sidebar,
+        SidebarPreference::Compact
+    );
+    assert_eq!(
+        db.load_plan(legacy.id, legacy.revision)
+            .expect("old immutable plan"),
+        Some(legacy_plan)
+    );
+    let marker:(u8,Option<Vec<u8>>,Option<Vec<u8>>,Option<Vec<u8>>)=db.connection.query_row(
+        "SELECT seal_version,digest,application_digest,observation_digest FROM dry_run_review_seals WHERE plan_id=?1 AND revision=1",[legacy.id.to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+    ).expect("explicit unsealed marker");
+    assert_eq!(marker, (0, None, None, None));
+    let mut request = DryRunRequest {
+        observation: InventoryObservationToken(scan),
+        application_id: app.id,
+        expected_identity: app.identity.clone(),
+        expected_scope: app.scope.clone(),
+        expected_observed_at: app.observed_at,
+        previous: Some(legacy),
+    };
+    assert!(db.create_dry_run_plan_at(&request, time(1200)).is_err());
+    request.previous = None;
+    let first = db
+        .create_dry_run_plan_at(&request, time(1200))
+        .expect("new family with actual seal");
+    let version = PlanVersion {
+        id: first.plan.id(),
+        revision: first.plan.revision(),
+    };
+    assert_eq!(first.seal.version(), 1);
+    db.verify_dry_run_seal_at(&request, version, first.seal, time(1201))
+        .expect("real comparison");
+    assert!(
+        db.verify_dry_run_seal_at(&request, legacy, first.seal, time(1201))
+            .is_err()
+    );
+    let sizes:(i64,i64,i64)=db.connection.query_row("SELECT length(digest),length(application_digest),length(observation_digest) FROM dry_run_review_seals WHERE plan_id=?1 AND revision=1",[version.id.to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).expect("only fingerprints");
+    assert_eq!(sizes, (32, 32, 32));
+    let raw_plan: Vec<u8> = db
+        .connection
+        .query_row(
+            "SELECT record FROM plans WHERE id=?1 AND revision=1",
+            [version.id.to_string()],
+            |r| r.get(0),
+        )
+        .expect("exact bytes");
+    let mut changed_plan = raw_plan.clone();
+    changed_plan.push(b' ');
+    db.connection
+        .execute(
+            "UPDATE plans SET record=?2 WHERE id=?1 AND revision=1",
+            params![version.id.to_string(), changed_plan],
+        )
+        .expect("fixture semantically equivalent bytes");
+    assert!(db.load_plan(version.id, version.revision).is_err());
+    assert!(
+        db.verify_dry_run_seal_at(&request, version, first.seal, time(1202))
+            .is_err()
+    );
+    db.connection
+        .execute(
+            "UPDATE plans SET record=?2 WHERE id=?1 AND revision=1",
+            params![version.id.to_string(), &raw_plan],
+        )
+        .expect("restore fixture bytes");
+    // Same typed app identity/observed_at cannot hide changed report material.
+    let mut altered = app.clone();
+    altered.name = "Different report material".into();
+    db.put_application(&altered).expect("synthetic changed app");
+    assert!(
+        db.verify_dry_run_seal_at(&request, version, first.seal, time(1202))
+            .is_err()
+    );
+    db.put_application(&app).expect("restore app");
+    let mut altered_coverage = raw_coverage.clone();
+    altered_coverage.push(b' ');
+    db.connection
+        .execute(
+            "UPDATE scans SET coverage=?2 WHERE id=?1",
+            params![scan.to_string(), altered_coverage],
+        )
+        .expect("fixture exact coverage bytes changed");
+    assert!(
+        db.verify_dry_run_seal_at(&request, version, first.seal, time(1202))
+            .is_err()
+    );
+    db.connection
+        .execute(
+            "UPDATE scans SET coverage=?2 WHERE id=?1",
+            params![scan.to_string(), &raw_coverage],
+        )
+        .expect("restore exact coverage");
+    db.connection
+        .execute(
+            "UPDATE sources SET msi_registration=1 WHERE identity=?1",
+            [&raw_identity],
+        )
+        .expect("fixture source claim changed");
+    assert!(
+        db.verify_dry_run_seal_at(&request, version, first.seal, time(1202))
+            .is_err()
+    );
+    db.connection
+        .execute(
+            "UPDATE sources SET msi_registration=0 WHERE identity=?1",
+            [&raw_identity],
+        )
+        .expect("restore source");
+    let mut changed_key = raw_identity.clone();
+    changed_key.push(b' ');
+    db.connection
+        .execute(
+            "UPDATE dry_run_reviews SET observed_identity=?2 WHERE plan_id=?1 AND revision=1",
+            params![version.id.to_string(), changed_key],
+        )
+        .expect("fixture binding changed");
+    assert!(db.load_plan(version.id, version.revision).is_err());
+    db.connection
+        .execute(
+            "UPDATE dry_run_reviews SET observed_identity=?2 WHERE plan_id=?1 AND revision=1",
+            params![version.id.to_string(), &raw_identity],
+        )
+        .expect("restore binding");
+    db.verify_dry_run_seal_at(&request, version, first.seal, time(1203))
+        .expect("restored exact comparison");
+    request.previous = Some(version);
+    let next = db
+        .create_dry_run_plan_at(&request, time(1300))
+        .expect("new compared revision");
+    let current = PlanVersion {
+        id: next.plan.id(),
+        revision: next.plan.revision(),
+    };
+    assert_ne!(next.seal, first.seal);
+    assert!(
+        db.verify_dry_run_seal_at(&request, version, first.seal, time(1301))
+            .is_err()
+    );
+    assert!(
+        db.verify_dry_run_seal_at(&request, current, first.seal, time(1301))
+            .is_err()
+    );
+    db.verify_dry_run_seal_at(&request, current, next.seal, time(1301))
+        .expect("new revision");
+    assert!(
+        db.verify_dry_run_seal_at(&request, current, next.seal, time(301_000))
+            .is_err()
+    );
+    db.reconcile_inventory(
+        vec![],
+        vec![InventoryCoverage {
+            source: InventorySource::ArpMachine64,
+            status: InventoryCoverageStatus::Partial,
+            observed: 0,
+            emitted: 0,
+            skipped: 0,
+            issue_count: 0,
+        }],
+    )
+    .expect("new partial scan");
+    assert!(
+        db.verify_dry_run_seal_at(&request, current, next.seal, time(1301))
+            .is_err()
+    );
+    assert!(
+        db.snapshot()
+            .expect("no review operations")
+            .history
+            .is_empty()
+    );
+    drop(db);
+    let db = store(&dir).expect("reopen");
+    // Historical exact immutable bytes still readable; never a current-review claim.
+    assert_eq!(
+        db.load_plan(current.id, current.revision)
+            .expect("historical exact bytes"),
+        Some(next.plan)
+    );
+    db.connection
+        .execute(
+            "DELETE FROM dry_run_review_seals WHERE plan_id=?1 AND revision=?2",
+            params![current.id.to_string(), current.revision.get()],
+        )
+        .expect("disposable fixture missing new sidecar");
+    assert!(db.load_plan(current.id, current.revision).is_err());
 }

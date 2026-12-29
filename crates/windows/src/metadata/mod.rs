@@ -16,6 +16,24 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 
+/// Only used with the independently qualified retained protected helper file.
+/// No path resolution, resource/version reads or executable mapping.
+#[cfg(windows)]
+pub(crate) fn inspect_executable_header(
+    file: &mut std::fs::File,
+    len: u64,
+) -> Result<(Architecture, EmbeddedSignature), MetadataError> {
+    pe::read_executable_header(file, len)
+}
+#[cfg(windows)]
+pub(crate) fn verify_held_executable_signature(
+    file: &std::fs::File,
+    path: &WindowsText,
+    embedded: EmbeddedSignature,
+) -> SignatureStatus {
+    trust::verify_held(file, path, embedded)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FileStamp {
     pub identity: FileIdentity,

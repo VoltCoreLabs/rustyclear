@@ -18,6 +18,12 @@ pub enum PlanReviewOutcome {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanReviewComparison {
+    Matched,
+    NotAvailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlanReviewTone {
     Neutral,
     Info,
@@ -55,6 +61,7 @@ pub struct PlanReviewData {
     pub observed_at: SharedString,
     pub evaluated_at: SharedString,
     pub plan: Option<PlanReviewIdentity>,
+    pub comparison: PlanReviewComparison,
     pub outcome: PlanReviewOutcome,
     pub reasons: Vec<PlanReviewReason>,
     pub steps: Vec<PlanReviewStep>,
@@ -165,7 +172,22 @@ fn report_body(report: &PlanReviewData, palette: Palette) -> Div {
         ))
     };
 
+    let comparison = match report.comparison {
+        PlanReviewComparison::Matched => notice(
+            "Локальная запись совпадает",
+            "Проверено совпадение сохранённого черновика и его контекста. Это не подпись, не подтверждение доверия и не разрешение действия.",
+            PlanReviewTone::Info,
+            palette,
+        ),
+        PlanReviewComparison::NotAvailable => notice(
+            "Сравнение локальной записи недоступно",
+            "Совпадение сохранённого черновика и его контекста не подтверждено.",
+            PlanReviewTone::Warning,
+            palette,
+        ),
+    };
     body
+        .child(comparison)
         .child(reasons(report, palette))
         .child(preconditions(report, palette))
         .child(steps(report, palette))

@@ -54,16 +54,23 @@ fn name(nonce: HandshakeNonce) -> Vec<u16> {
         .collect()
 }
 
-fn descriptor(owner: &token::Identity) -> Result<SecurityDescriptor, HelperError> {
+fn descriptor_for_logons(
+    logon: &rustyclear_domain::UserSid,
+    linked: Option<&rustyclear_domain::UserSid>,
+) -> Result<SecurityDescriptor, HelperError> {
     // Canonical validated logon SID and literal SYSTEM ACE only. A logon SID
     // scopes DACL access to this logon, before the independent peer token check.
-    let sddl: Vec<u16> = format!(
+    let mut sddl = format!(
         "D:P(A;;0x{CLIENT_IO_RIGHTS:08x};;;{})(A;;GA;;;SY)",
-        owner.logon.as_str()
-    )
-    .encode_utf16()
-    .chain([0])
-    .collect();
+        logon.as_str()
+    );
+    if let Some(linked) = linked.filter(|linked| *linked != logon) {
+        sddl.push_str(&format!(
+            "(A;;0x{CLIENT_IO_RIGHTS:08x};;;{})",
+            linked.as_str()
+        ));
+    }
+    let sddl: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
     let mut descriptor = SecurityDescriptor(PSECURITY_DESCRIPTOR::default());
     // SAFETY: fixed SDDL with canonical SID, writable initialized descriptor
     // pointer owned by a LocalFree guard; SDDL revision 1.
@@ -87,19 +94,19 @@ fn descriptor(owner: &token::Identity) -> Result<SecurityDescriptor, HelperError
     Ok(descriptor)
 }
 
-fn create(
-    nonce: HandshakeNonce,
-    owner: &token::Identity,
+fn create_named(
+    name: &[u16],
+    logon: &rustyclear_domain::UserSid,
+    linked: Option<&rustyclear_domain::UserSid>,
     deadline: &Deadline<'_>,
 ) -> Result<OwnedHandle, HelperError> {
     deadline.check()?;
-    let security = descriptor(owner)?;
+    let security = descriptor_for_logons(logon, linked)?;
     let attributes = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: security.0.0,
         bInheritHandle: BOOL(0),
     };
-    let name = name(nonce);
     // SAFETY: fixed local NUL-terminated pipe name, non-inheritable attributes
     // with an owned protected DACL, one instance, message framing, remote reject.
     // FIRST_PIPE_INSTANCE rejects squatting rather than opening an existing pipe.
@@ -124,9 +131,8 @@ fn create(
     OwnedHandle::new(raw)
 }
 
-fn open(nonce: HandshakeNonce, deadline: &Deadline<'_>) -> Result<OwnedHandle, HelperError> {
+fn open_named(name: &[u16], deadline: &Deadline<'_>) -> Result<OwnedHandle, HelperError> {
     deadline.check()?;
-    let name = name(nonce);
     // SAFETY: exact fixed local pipe name, OPEN_EXISTING, individual I/O rights,
     // noninherit and identification-only client security QoS; no process launch.
     let raw = unsafe {
@@ -152,7 +158,42 @@ fn open(nonce: HandshakeNonce, deadline: &Deadline<'_>) -> Result<OwnedHandle, H
     Ok(pipe)
 }
 
-fn server_pid(pipe: HANDLE) -> Result<u32, HelperError> {
+fn create(
+    nonce: HandshakeNonce,
+    owner: &token::Identity,
+    deadline: &Deadline<'_>,
+) -> Result<OwnedHandle, HelperError> {
+    create_named(&name(nonce), &owner.logon, None, deadline)
+}
+fn open(nonce: HandshakeNonce, deadline: &Deadline<'_>) -> Result<OwnedHandle, HelperError> {
+    open_named(&name(nonce), deadline)
+}
+fn elevated_name(nonce: HandshakeNonce) -> Vec<u16> {
+    format!(r"\\.\pipe\RustyClear-elevated-capability-{nonce}")
+        .encode_utf16()
+        .chain([0])
+        .collect()
+}
+/// Only the private medium-side coordinator can precreate this separate pipe.
+pub(super) fn create_elevated(
+    nonce: HandshakeNonce,
+    pair: &token::SplitPair,
+    deadline: &Deadline<'_>,
+) -> Result<OwnedHandle, HelperError> {
+    create_named(
+        &elevated_name(nonce),
+        pair.own.logon(),
+        Some(pair.linked.logon()),
+        deadline,
+    )
+}
+pub(super) fn open_elevated(
+    nonce: HandshakeNonce,
+    deadline: &Deadline<'_>,
+) -> Result<OwnedHandle, HelperError> {
+    open_named(&elevated_name(nonce), deadline)
+}
+pub(super) fn server_pid(pipe: HANDLE) -> Result<u32, HelperError> {
     let mut pid = 0u32;
     // SAFETY: actual live connected client pipe, writable initialized PID.
     // This is OS transport metadata, never a request-supplied process ID.

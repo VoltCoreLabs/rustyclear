@@ -77,7 +77,11 @@ fn trusted_writer(sid: &UserSid, owner: &UserSid) -> bool {
 
 /// Metadata policy, not AccessCheck: reject permissive or unfamiliar writer
 /// grants. A restricted DACL is never evidence of executable delete authority.
-fn inspect_dacl(bytes: &[u8], owner: &UserSid) -> Result<(), FileSecurityError> {
+fn inspect_dacl_with_policy(
+    bytes: &[u8],
+    writer: impl Fn(&UserSid) -> bool,
+    ignore_inherit_only: bool,
+) -> Result<(), FileSecurityError> {
     if bytes.len() < 8 || !matches!(bytes[0], 2 | 4) {
         return Err(FileSecurityError::UnsafeAcl);
     }
@@ -108,7 +112,11 @@ fn inspect_dacl(bytes: &[u8], owner: &UserSid) -> Result<(), FileSecurityError> 
         let sid = crate::token_sid::decode_sid(&ace[8..]).ok_or(FileSecurityError::UnsafeAcl)?;
         // Conservatively reject broad mutating allows even if another deny ACE
         // appears to offset them. No attempt to claim effective access rights.
-        if header[0] == 0 && mask & MUTATING_MASK != 0 && !trusted_writer(&sid, owner) {
+        if header[0] == 0
+            && mask & MUTATING_MASK != 0
+            && !writer(&sid)
+            && !(ignore_inherit_only && header[1] & 8 != 0)
+        {
             return Err(FileSecurityError::UnsafeAcl);
         }
         cursor = end;
@@ -116,7 +124,12 @@ fn inspect_dacl(bytes: &[u8], owner: &UserSid) -> Result<(), FileSecurityError> 
     Ok(())
 }
 
-pub(super) fn check(handle: HANDLE, expected_owner: &UserSid) -> Result<(), FileSecurityError> {
+fn check_with_policy(
+    handle: HANDLE,
+    owner_allowed: impl Fn(&UserSid) -> bool,
+    writer: impl Fn(&UserSid) -> bool,
+    ignore_inherit_only: bool,
+) -> Result<(), FileSecurityError> {
     let mut descriptor = Descriptor(PSECURITY_DESCRIPTOR::default());
     let mut owner = PSID::default();
     let mut dacl: *mut ACL = ptr::null_mut();
@@ -154,7 +167,7 @@ pub(super) fn check(handle: HANDLE, expected_owner: &UserSid) -> Result<(), File
     // SAFETY: GetSecurityInfo returns descriptor and pointers into its allocated
     // buffer; the validated length bounds all subsequent pointer inspections.
     let bytes = unsafe { std::slice::from_raw_parts(descriptor.0.0.cast::<u8>(), length) };
-    if sid_in_descriptor(bytes, owner)? != *expected_owner {
+    if !owner_allowed(&sid_in_descriptor(bytes, owner)?) {
         return Err(FileSecurityError::OwnerMismatch);
     }
     let offset = bounded_offset(bytes, dacl.cast(), 8)?;
@@ -166,7 +179,45 @@ pub(super) fn check(handle: HANDLE, expected_owner: &UserSid) -> Result<(), File
     if !unsafe { IsValidAcl(dacl) }.as_bool() {
         return Err(FileSecurityError::UnsafeAcl);
     }
-    inspect_dacl(&bytes[offset..offset + size], expected_owner)
+    inspect_dacl_with_policy(&bytes[offset..offset + size], writer, ignore_inherit_only)
+}
+
+pub(super) fn check(handle: HANDLE, expected_owner: &UserSid) -> Result<(), FileSecurityError> {
+    check_with_policy(
+        handle,
+        |sid| sid == expected_owner,
+        |sid| trusted_writer(sid, expected_owner),
+        false,
+    )
+}
+
+fn privileged_install_principal(sid: &UserSid) -> bool {
+    // Exact Windows SYSTEM, BUILTIN Administrators, and TrustedInstaller service SID.
+    // Never trust the ordinary current user, generic service prefixes or names.
+    matches!(
+        sid.as_str(),
+        "S-1-5-18"
+            | "S-1-5-32-544"
+            | "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+    )
+}
+
+/// Separate strictly protective policy for the fixed installed helper and every
+/// held ancestor. Inherit-only ACEs don't apply to the observed object; each child
+/// is independently checked. An unusual/default volume ACL may fail closed.
+/// This is conservative ACL metadata, not proof against an administrator.
+pub(crate) fn check_protected_install(handle: HANDLE) -> Result<(), FileSecurityError> {
+    check_with_policy(
+        handle,
+        privileged_install_principal,
+        privileged_install_principal,
+        true,
+    )
+}
+
+#[cfg(test)]
+fn inspect_dacl(bytes: &[u8], owner: &UserSid) -> Result<(), FileSecurityError> {
+    inspect_dacl_with_policy(bytes, |sid| trusted_writer(sid, owner), false)
 }
 
 #[cfg(test)]
@@ -183,6 +234,31 @@ mod tests {
         bytes.extend(mask.to_le_bytes());
         bytes.extend(sid);
         bytes
+    }
+    #[test]
+    fn protected_install_does_not_trust_current_user_or_nonprivileged_writer() {
+        let own = [1, 2, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 1, 0, 0, 0];
+        let system = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+        assert!(
+            inspect_dacl_with_policy(
+                &acl(0, 0x4000_0000, &system),
+                privileged_install_principal,
+                true
+            )
+            .is_ok()
+        );
+        for mask in [2, 0x40, 0x10000, 0x40000, 0x80000, 0x1000_0000] {
+            assert_eq!(
+                inspect_dacl_with_policy(&acl(0, mask, &own), privileged_install_principal, true),
+                Err(FileSecurityError::UnsafeAcl)
+            );
+        }
+        let mut inherit_only = acl(0, 0x4000_0000, &own);
+        inherit_only[9] = 8;
+        assert!(
+            inspect_dacl_with_policy(&inherit_only, privileged_install_principal, true).is_ok()
+        );
+        assert!(inspect_dacl_with_policy(&inherit_only, |_| false, false).is_err());
     }
     #[test]
     fn dacl_policy_rejects_unknown_writers_and_unsupported_aces() {

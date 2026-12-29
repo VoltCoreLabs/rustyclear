@@ -1,17 +1,28 @@
 use gpui::{Div, div, prelude::*};
 use rustyclear_ui::{
     assets::IconName,
-    components::{ButtonState, ButtonVariant, button, navigation::SidebarPreference},
+    components::{
+        ButtonState, ButtonVariant, button,
+        helper_diagnostics::{
+            HelperDiagnosticsData, HelperDiagnosticsState, HelperInstallationStatus,
+            HelperLaunchStatus, HelperReleaseStatus, helper_diagnostics_panel,
+        },
+        navigation::SidebarPreference,
+    },
     theme::{ColorRole, Palette, Spacing, TextStyle, ThemeMode},
 };
 
 use crate::{
     app::{Command, Desktop},
+    helper_diagnostics::HelperDiagnosticContent,
     storage_worker::{ShellState, ThemeState},
     views::control,
 };
 
 use super::{banner, fact, page_layout, page_title, panel, storage_panel};
+use rustyclear_windows::helper::{
+    HelperError, ProtectedInstallationStatus, ProtectedLaunchStatus, ProtectedReleaseStatus,
+};
 
 pub(crate) fn settings(desktop: &Desktop, palette: Palette, cx: &Context<Desktop>) -> Div {
     let themes = [
@@ -76,6 +87,7 @@ pub(crate) fn settings(desktop: &Desktop, palette: Palette, cx: &Context<Desktop
                 .child(TextStyle::Body.apply(feedback)),
         )
         .child(shell_settings(desktop, palette, cx))
+        .child(helper_settings(desktop, palette, cx))
         .child(storage_panel(&desktop.storage, palette))
         .child(
             panel(palette)
@@ -133,4 +145,148 @@ fn shell_settings(desktop: &Desktop, palette: Palette, cx: &Context<Desktop>) ->
         .when(matches!(desktop.storage.shell, ShellState::Error(_)), |this| {
             this.child(control(button("retry-shell-save","Повторить сохранение / загрузку",ButtonVariant::Secondary,ButtonState::Enabled,palette),&desktop.shell_retry_focus,Command::RetryShellSave,cx))
         })
+}
+
+fn helper_settings(desktop: &Desktop, palette: Palette, cx: &Context<Desktop>) -> Div {
+    let diagnostics = &desktop.helper_diagnostics;
+    let enabled = desktop.native_scan_available() && !diagnostics.busy();
+    let check = button(
+        "check-protected-helper",
+        if matches!(diagnostics.content, HelperDiagnosticContent::Idle) {
+            "Проверить установку помощника"
+        } else {
+            "Проверить повторно"
+        },
+        ButtonVariant::Primary,
+        if diagnostics.loading() {
+            ButtonState::Loading
+        } else if enabled {
+            ButtonState::Enabled
+        } else {
+            ButtonState::Disabled
+        },
+        palette,
+    );
+    let check = if enabled {
+        control(
+            check,
+            &desktop.helper_check_focus,
+            Command::CheckProtectedHelper(diagnostics.generation()),
+            cx,
+        )
+    } else if diagnostics.loading() {
+        check
+            .track_focus(&desktop.helper_check_focus)
+            .tab_stop(true)
+    } else {
+        check
+    };
+    let projected = match &diagnostics.content {
+        HelperDiagnosticContent::Ready(report) => Some(HelperDiagnosticsData {
+            installation: match report.installation {
+                ProtectedInstallationStatus::Missing => HelperInstallationStatus::Missing,
+                ProtectedInstallationStatus::UnsafePath => HelperInstallationStatus::UnsafePath,
+                ProtectedInstallationStatus::UnsafeAcl => HelperInstallationStatus::UnsafeAcl,
+                ProtectedInstallationStatus::InvalidImage => HelperInstallationStatus::InvalidImage,
+                ProtectedInstallationStatus::PhysicalChecksPassed => {
+                    HelperInstallationStatus::PhysicalChecksPassed
+                }
+            },
+            release: match report.release {
+                ProtectedReleaseStatus::SigningIdentityUnavailable => {
+                    HelperReleaseStatus::SigningIdentityUnavailable
+                }
+                ProtectedReleaseStatus::NotChecked => HelperReleaseStatus::NotChecked,
+                ProtectedReleaseStatus::ArtifactMismatch => HelperReleaseStatus::ArtifactMismatch,
+                ProtectedReleaseStatus::SignatureUnverified => {
+                    HelperReleaseStatus::SignatureUnverified
+                }
+                ProtectedReleaseStatus::OfflineReleaseVerified => {
+                    HelperReleaseStatus::OfflineReleaseVerified
+                }
+            },
+            launch: match report.launch {
+                ProtectedLaunchStatus::LaunchQualificationUnavailable => {
+                    HelperLaunchStatus::LaunchQualificationUnavailable
+                }
+            },
+        }),
+        _ => None,
+    };
+    let state = match &diagnostics.content {
+        HelperDiagnosticContent::Idle => HelperDiagnosticsState::Idle,
+        HelperDiagnosticContent::Loading => HelperDiagnosticsState::Loading,
+        HelperDiagnosticContent::Cancelled => HelperDiagnosticsState::Cancelled,
+        HelperDiagnosticContent::Ready(_) => projected
+            .as_ref()
+            .map_or(HelperDiagnosticsState::Error, HelperDiagnosticsState::Ready),
+        HelperDiagnosticContent::Error(HelperError::Unsupported) => {
+            HelperDiagnosticsState::Unsupported
+        }
+        HelperDiagnosticContent::Error(_) => HelperDiagnosticsState::Error,
+    };
+    let mut section = div()
+        .flex()
+        .flex_col()
+        .gap(Spacing::S8.px())
+        .child(helper_diagnostics_panel(state, palette))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(Spacing::S8.px())
+                .child(check)
+                .when(diagnostics.loading(), |this| {
+                    this.child(control(
+                        button(
+                            "cancel-protected-helper",
+                            "Отменить",
+                            ButtonVariant::Secondary,
+                            ButtonState::Enabled,
+                            palette,
+                        ),
+                        &desktop.helper_cancel_focus,
+                        Command::CancelProtectedHelper(diagnostics.generation()),
+                        cx,
+                    ))
+                }),
+        );
+    if diagnostics.busy() && !diagnostics.loading() {
+        section = section.child(TextStyle::Caption.apply(div().text_color(palette.color(ColorRole::TextSecondary)).child("Отмена запрошена; текущий нативный вызов может завершиться. Его результат не будет показан. Следующая проверка доступна после завершения.")));
+    }
+    if !desktop.native_scan_available() {
+        section = section.child(
+            TextStyle::Caption.apply(
+                div()
+                    .text_color(palette.color(ColorRole::TextSecondary))
+                    .child("В синтетической проверке чтение установленного помощника отключено."),
+            ),
+        );
+    }
+    if let HelperDiagnosticContent::Error(error) = &diagnostics.content {
+        let feedback = match error {
+            HelperError::Native { hresult, .. } => format!(
+                "Нативная проверка не завершена: HRESULT 0x{:08X}.",
+                *hresult as u32
+            ),
+            HelperError::Timeout => {
+                "Время выполнения проверки истекло; квалификация не подтверждена.".to_owned()
+            }
+            HelperError::ScopeMismatch => {
+                "Контекст текущего приложения не подтверждён; проверка остановлена.".to_owned()
+            }
+            HelperError::Unsupported => {
+                "Эта среда не поддерживает проверку защищённой установки.".to_owned()
+            }
+            _ => "Нативные сведения не подтверждены; квалификация недоступна.".to_owned(),
+        };
+        section = section.child(
+            TextStyle::Caption.apply(
+                div()
+                    .text_color(palette.color(ColorRole::TextSecondary))
+                    .child(feedback),
+            ),
+        );
+    }
+    section
 }

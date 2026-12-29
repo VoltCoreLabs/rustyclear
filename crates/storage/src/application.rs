@@ -203,7 +203,10 @@ impl Store {
         id: PlanId,
         revision: PlanRevision,
     ) -> Result<Option<Plan>, StorageError> {
-        read_plan(&self.connection, id, revision)
+        let txn = sql("plan_checked_read", self.connection.unchecked_transaction())?;
+        let result = crate::review::checked_plan_read(&txn, crate::PlanVersion { id, revision })?;
+        sql("plan_checked_read_end", txn.commit())?;
+        Ok(result)
     }
 }
 

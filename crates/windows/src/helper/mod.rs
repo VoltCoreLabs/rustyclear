@@ -1,12 +1,19 @@
-//! F04 non-elevated local capability handshake only. This is not a trusted
-//! privileged service or proof of safe system mutation.
+//! Ordinary local capability diagnostic, protected-install observation and
+//! separate release-gated elevated capability transport. No qualified privileged
+//! launcher, mutation, action authority or proof of safe system execution.
 use rustyclear_domain::{CapabilityProtocolError, HandshakeNonce};
 use std::{fmt, sync::atomic::AtomicBool};
 
 #[cfg(windows)]
+mod elevated;
+#[cfg(windows)]
 mod io;
 #[cfg(windows)]
 mod pipe;
+#[cfg(windows)]
+mod protected_install;
+#[cfg(windows)]
+mod release_identity;
 #[cfg(windows)]
 mod token;
 
@@ -22,6 +29,9 @@ pub enum HelperError {
     Timeout,
     Cancelled,
     Unsupported,
+    SigningIdentityUnavailable,
+    LaunchQualificationUnavailable,
+    UacDeclined,
 }
 
 impl fmt::Display for HelperError {
@@ -35,8 +45,15 @@ impl fmt::Display for HelperError {
             Self::MalformedNativeResponse => formatter.write_str("Invalid native helper response"),
             Self::Timeout => formatter.write_str("Capability handshake deadline reached"),
             Self::Cancelled => formatter.write_str("Capability handshake cancelled"),
+            Self::SigningIdentityUnavailable => {
+                formatter.write_str("Approved signed helper release is unavailable")
+            }
+            Self::LaunchQualificationUnavailable => {
+                formatter.write_str("Protected cross-logon launch is not qualified")
+            }
+            Self::UacDeclined => formatter.write_str("User Account Control request declined"),
             Self::Unsupported => {
-                formatter.write_str("Non-elevated Windows x64 capability handshake required")
+                formatter.write_str("Supported Windows x64 helper endpoint required")
             }
         }
     }
@@ -86,6 +103,70 @@ pub fn query_capabilities_once(
     _: HandshakeNonce,
     _: &AtomicBool,
 ) -> Result<HelperCapabilities, HelperError> {
+    Err(HelperError::Unsupported)
+}
+
+/// Redacted, observed installation evidence. No path, owner, hash or SID leaves
+/// this boundary; PhysicalChecksPassed is not signed-release or launch trust.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtectedInstallationStatus {
+    Missing,
+    UnsafePath,
+    UnsafeAcl,
+    InvalidImage,
+    PhysicalChecksPassed,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtectedReleaseStatus {
+    SigningIdentityUnavailable,
+    NotChecked,
+    ArtifactMismatch,
+    SignatureUnverified,
+    OfflineReleaseVerified,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtectedLaunchStatus {
+    /// A signed release alone doesn't qualify Shell/UAC cross-logon path and
+    /// loader dependency handling. No launch route is currently enabled.
+    LaunchQualificationUnavailable,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProtectedHelperReadiness {
+    pub installation: ProtectedInstallationStatus,
+    pub release: ProtectedReleaseStatus,
+    pub launch: ProtectedLaunchStatus,
+}
+
+/// Explicit worker diagnostic of only the fixed protected installed helper.
+/// No elevation, registry edits, process launch, network/revocation fetch,
+/// arbitrary paths or caller-provided release pin. Cancellation is cooperative.
+#[cfg(windows)]
+pub fn check_protected_helper(
+    cancel: &AtomicBool,
+) -> Result<ProtectedHelperReadiness, HelperError> {
+    protected_install::check(cancel)
+}
+#[cfg(not(windows))]
+pub fn check_protected_helper(_: &AtomicBool) -> Result<ProtectedHelperReadiness, HelperError> {
+    Err(HelperError::Unsupported)
+}
+
+/// Internal capability-only elevated binary endpoint. Accepts only a fresh
+/// correlation nonce, not a path, target, privileged action or command. This
+/// never elevates the caller or launches another process; all pairing checks
+/// must pass on actual tokens and the exact installed process image.
+#[cfg(windows)]
+pub fn connect_elevated_capability_once(
+    nonce: HandshakeNonce,
+    cancel: &AtomicBool,
+) -> Result<(), HelperError> {
+    elevated::serve_high_client(nonce, cancel)
+}
+#[cfg(not(windows))]
+pub fn connect_elevated_capability_once(
+    _: HandshakeNonce,
+    _: &AtomicBool,
+) -> Result<(), HelperError> {
     Err(HelperError::Unsupported)
 }
 

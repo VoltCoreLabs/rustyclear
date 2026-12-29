@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior, limits::Limit};
 use crate::error::{StorageError, sql};
 
 pub(crate) const APPLICATION_ID: u32 = 0x52535443;
-pub(crate) const SCHEMA_VERSION: u32 = 6;
+pub(crate) const SCHEMA_VERSION: u32 = 7;
 pub(crate) const MAX_DATABASE_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const MAX_RECORD_BYTES: usize = 2 * 1024 * 1024;
 
@@ -131,6 +131,14 @@ const SCHEMA_V6: &[(&str, &str, &str)] = &[
         "CREATE INDEX audit_operation_sequence ON audit(operation_id,sequence)",
     ),
 ];
+
+// An explicit per-revision legacy marker survives VACUUM and rowid changes.
+// No review is silently classified as legacy because a sidecar is missing.
+const SCHEMA_V7: &[(&str, &str, &str)] = &[(
+    "table",
+    "dry_run_review_seals",
+    "CREATE TABLE dry_run_review_seals (plan_id TEXT NOT NULL, revision INTEGER NOT NULL, seal_version INTEGER NOT NULL CHECK(typeof(seal_version)='integer' AND seal_version IN (0,1)), digest BLOB, application_digest BLOB, observation_digest BLOB, PRIMARY KEY(plan_id,revision), FOREIGN KEY(plan_id,revision) REFERENCES dry_run_reviews(plan_id,revision), CHECK((seal_version=0 AND digest IS NULL AND application_digest IS NULL AND observation_digest IS NULL) OR (seal_version=1 AND typeof(digest)='blob' AND length(digest)=32 AND typeof(application_digest)='blob' AND length(application_digest)=32 AND typeof(observation_digest)='blob' AND length(observation_digest)=32)))",
+)];
 
 pub(crate) fn configure(connection: &Connection) -> Result<(), StorageError> {
     sql(
@@ -311,6 +319,19 @@ pub(crate) fn initialize(connection: &mut Connection, created: bool) -> Result<(
             }
             sql("history_watermark",txn.execute("INSERT INTO history_version(singleton,legacy_audit_through) SELECT 1,COALESCE(MAX(sequence),0) FROM audit",[]))?;
         }
+        if version < 7 {
+            for (_, _, definition) in SCHEMA_V7 {
+                sql("migration_v7", txn.execute_batch(definition))?;
+            }
+            let legacy: i64 = sql(
+                "legacy_review_count",
+                txn.query_row("SELECT COUNT(*) FROM dry_run_reviews", [], |row| row.get(0)),
+            )?;
+            let inserted=sql("review_legacy_markers",txn.execute("INSERT INTO dry_run_review_seals(plan_id,revision,seal_version,digest,application_digest,observation_digest) SELECT plan_id,revision,0,NULL,NULL,NULL FROM dry_run_reviews",[]))?;
+            if i64::try_from(inserted).ok() != Some(legacy) {
+                return Err(StorageError::CorruptDatabase);
+            }
+        }
         sql(
             "migration_version",
             txn.pragma_update(None, "user_version", SCHEMA_VERSION),
@@ -413,12 +434,42 @@ pub(crate) fn create_v5_fixture(connection: &mut Connection) -> Result<(), Stora
     validate_schema(&txn, 5)?;
     sql("fixture_commit", txn.commit())
 }
+#[cfg(test)]
+pub(crate) fn create_v6_fixture(connection: &mut Connection) -> Result<(), StorageError> {
+    let txn = sql("fixture_v6", connection.transaction())?;
+    create_v1(&txn)?;
+    for (_, _, definition) in SCHEMA_V2
+        .iter()
+        .chain(SCHEMA_V3)
+        .chain(SCHEMA_V4)
+        .chain(SCHEMA_V5)
+        .chain(SCHEMA_V6)
+    {
+        sql("fixture_v6_schema", txn.execute_batch(definition))?;
+    }
+    crate::preferences::insert_default_preferences(&txn)?;
+    crate::shell_preferences::insert_default_shell_preferences(&txn)?;
+    sql(
+        "fixture_watermark",
+        txn.execute(
+            "INSERT INTO history_version(singleton,legacy_audit_through) VALUES(1,0)",
+            [],
+        ),
+    )?;
+    sql(
+        "fixture_version",
+        txn.pragma_update(None, "user_version", 6),
+    )?;
+    validate_schema(&txn, 6)?;
+    sql("fixture_commit", txn.commit())
+}
 fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageError> {
     let additions = if version >= 2 { SCHEMA_V2 } else { &[] };
     let review = if version >= 3 { SCHEMA_V3 } else { &[] };
     let layout = if version >= 4 { SCHEMA_V4 } else { &[] };
     let shell = if version >= 5 { SCHEMA_V5 } else { &[] };
     let history = if version >= 6 { SCHEMA_V6 } else { &[] };
+    let seals = if version >= 7 { SCHEMA_V7 } else { &[] };
     let mut statement = sql(
         "schema_read",
         connection.prepare(
@@ -445,6 +496,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
             .chain(layout.iter())
             .chain(shell.iter())
             .chain(history.iter())
+            .chain(seals.iter())
             .any(|(expected_kind, expected_name, expected_definition)| {
                 kind == *expected_kind
                     && name == *expected_name
@@ -462,6 +514,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
             + layout.len()
             + shell.len()
             + history.len()
+            + seals.len()
     {
         return Err(StorageError::CorruptDatabase);
     }

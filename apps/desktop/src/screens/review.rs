@@ -9,13 +9,13 @@ use crate::{
 };
 use gpui::{Div, Window, div, prelude::*};
 use rustyclear_domain::{PlanAction, Precondition};
-use rustyclear_engine::review::{DryRunReview, PolicyStatus, ReviewDisposition};
+use rustyclear_engine::review::{DryRunReview, PolicyStatus, ReviewComparison, ReviewDisposition};
 use rustyclear_ui::{
     components::{
         ButtonState, ButtonVariant, button,
         plan_review::{
-            PlanReviewData, PlanReviewIdentity, PlanReviewOutcome, PlanReviewReason,
-            PlanReviewState, PlanReviewStep, PlanReviewTone, plan_review_panel,
+            PlanReviewComparison, PlanReviewData, PlanReviewIdentity, PlanReviewOutcome,
+            PlanReviewReason, PlanReviewState, PlanReviewStep, PlanReviewTone, plan_review_panel,
         },
     },
     theme::{Palette, Spacing},
@@ -130,6 +130,10 @@ fn project(session: &ReviewSession, report: &DryRunReview) -> PlanReviewData {
             ReviewDisposition::ReviewOnly => PlanReviewOutcome::ReviewOnly,
             ReviewDisposition::Blocked => PlanReviewOutcome::Blocked,
             ReviewDisposition::NeedsEvidence => PlanReviewOutcome::NeedsEvidence,
+        },
+        comparison: match report.comparison {
+            ReviewComparison::Matched => PlanReviewComparison::Matched,
+            ReviewComparison::NotAvailable => PlanReviewComparison::NotAvailable,
         },
         reasons: report
             .checks
