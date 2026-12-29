@@ -1,5 +1,6 @@
 //! Read-only review screen. All outcomes and conditions originate from the
 //! typed security report; no execute/confirm button or fabricated object list.
+mod provider;
 use super::{history::utc_label, page_title, programs::visual_text};
 use crate::{
     app::{CloseDetails, Command, Desktop},
@@ -25,7 +26,11 @@ pub(super) fn review_screen(desktop: &Desktop, palette: Palette, cx: &Context<De
     let Some(session) = &desktop.review.active else {
         return div();
     };
+    if session.provider.visible() {
+        return provider::screen(desktop, session, palette, cx);
+    }
     let recheck = !desktop.review.loading()
+        && !session.provider.busy()
         && !desktop.review.invalidated()
         && desktop.inventory.review_target().is_some_and(|target| {
             desktop.review.eligible(&target) && desktop.review.current(Some(&target))
@@ -47,20 +52,42 @@ pub(super) fn review_screen(desktop: &Desktop, palette: Palette, cx: &Context<De
             Command::CloseReview,
             cx,
         ))
-        .when(desktop.evidence_binding().is_some(), |this| {
-            this.child(control(
-                button(
-                    "review-evidence",
-                    "Связанные объекты",
-                    ButtonVariant::Secondary,
-                    ButtonState::Enabled,
-                    palette,
-                ),
-                &desktop.evidence_open_focus,
-                Command::OpenEvidence(session.sequence),
-                cx,
-            ))
-        })
+        .when(
+            desktop.evidence_binding().is_some() && !session.provider.busy(),
+            |this| {
+                this.child(control(
+                    button(
+                        "review-evidence",
+                        "Связанные объекты",
+                        ButtonVariant::Secondary,
+                        ButtonState::Enabled,
+                        palette,
+                    ),
+                    &desktop.evidence_open_focus,
+                    Command::OpenEvidence(session.sequence),
+                    cx,
+                ))
+            },
+        )
+        .when_some(
+            desktop
+                .provider_target()
+                .filter(|_| !session.provider.busy()),
+            |this, target| {
+                this.child(control(
+                    button(
+                        "review-provider",
+                        "Проверить поставщик удаления",
+                        ButtonVariant::Secondary,
+                        ButtonState::Enabled,
+                        palette,
+                    ),
+                    &desktop.provider_open_focus,
+                    Command::OpenProvider(session.sequence, target),
+                    cx,
+                ))
+            },
+        )
         .when(recheck, |this| {
             this.child(control(
                 button(
@@ -125,6 +152,8 @@ pub(super) fn review_screen(desktop: &Desktop, palette: Palette, cx: &Context<De
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
+                .when(session.provider.busy(),|this|this.child(gpui::div().whitespace_normal().child("Отмена запроса поставщика ещё завершается; новые проверки не запускаются.")))
+                .when(matches!(session.content,ReviewContent::Ready(_)) && desktop.provider_target().is_none()&&!session.provider.busy(),|this|this.child(gpui::div().whitespace_normal().child("Проверка поставщика недоступна: требуется точный текущий первичный MSI либо принятый связанный граф для ARP и допустимая область.")))
                 .child(plan_review_panel(state, palette)),
         )
 }

@@ -16,6 +16,7 @@ pub mod security;
 mod storage_guard;
 #[cfg(windows)]
 mod token_sid;
+pub mod uninstall;
 pub mod window_geometry;
 
 pub use host::{Architecture, HostError, HostStatus, probe_host};

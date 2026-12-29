@@ -5,6 +5,7 @@ mod msi;
 mod msi_registry;
 mod msi_service;
 mod rules;
+mod uninstall;
 pub use rules::{
     RuleActivationRequest, RuleAuthorRequest, RuleCatalog, RuleChange, RuleChangeKind, RuleDetail,
     RuleDraft, RuleSaveMode, RuleSummary,
@@ -28,6 +29,10 @@ use std::{
     cmp::Ordering,
     sync::atomic::{AtomicBool, Ordering as AtomicOrdering},
     time::Duration,
+};
+pub use uninstall::{
+    UninstallPreflightAnchor, UninstallPreflightReport, UninstallPreflightTarget,
+    UninstallProviderRequest, UninstallProviderRequestScope,
 };
 
 const PAGE_LIMIT: u32 = 100;

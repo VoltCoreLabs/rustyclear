@@ -1,5 +1,6 @@
 //! Read-only preview lifecycle. A review is bound to the exact current catalog
 //! observation; neither a UI selection nor a rendered panel grants authority.
+pub(crate) mod provider;
 use rustyclear_domain::{
     ApplicationId, ApplicationScope, IdentityKey, PlanAction, PlanMode, PlanTarget, TimestampMs,
 };
@@ -141,6 +142,7 @@ pub(crate) struct ReviewSession {
     pub target: ReviewTarget,
     pub sequence: u64,
     pub content: ReviewContent,
+    pub provider: provider::ProviderView,
     previous: Option<PlanVersion>,
     cancelled: Arc<AtomicBool>,
 }
@@ -187,6 +189,7 @@ impl ReviewState {
             target,
             sequence: self.sequence,
             content: ReviewContent::Loading,
+            provider: provider::ProviderView::default(),
             previous,
             cancelled,
         });
@@ -270,6 +273,7 @@ impl ReviewState {
             return false;
         }
         session.cancelled.store(true, Ordering::Release);
+        session.provider.invalidate();
         session.content = ReviewContent::Invalidated(detail);
         true
     }

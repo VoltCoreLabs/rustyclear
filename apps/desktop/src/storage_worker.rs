@@ -21,7 +21,10 @@ use crate::{
     packages::{PackageStorageCompletion, PackageStorageJob},
     portable::{PortableStorageCompletion, PortableStorageJob},
     quarantine::{QuarantineStorageCompletion, QuarantineStorageJob},
-    review::{ReviewCompletion, ReviewRequest},
+    review::{
+        ReviewCompletion, ReviewRequest,
+        provider::{ProviderCompletion, ProviderFailure, ProviderJob, ProviderStamp},
+    },
 };
 use rustyclear_domain::ThemePreference;
 use rustyclear_storage::{ProgramTablePreferences, ShellPreferences, StorageSnapshot, Store};
@@ -33,17 +36,20 @@ pub(crate) enum EvidenceStorageJob {
     Prepare(Box<EvidencePrepareJob>),
     Commit(Box<EvidenceCommitJob>),
     Rule(Box<RuleJob>),
+    Provider(Box<ProviderJob>),
 }
 #[derive(Clone, Copy)]
 enum EvidenceStorageKind {
     Prepare(u64),
     Commit(u64),
     Rule(u64),
+    Provider(ProviderStamp),
 }
 pub(crate) enum EvidenceStorageCompletion {
     Prepare(Box<EvidencePrepareCompletion>),
     Commit(Box<EvidenceCommitCompletion>),
     Rule(Box<RuleCompletion>),
+    Provider(Box<ProviderCompletion>),
 }
 impl EvidenceStorageJob {
     fn kind(&self) -> EvidenceStorageKind {
@@ -51,6 +57,7 @@ impl EvidenceStorageJob {
             Self::Prepare(job) => EvidenceStorageKind::Prepare(job.generation),
             Self::Commit(job) => EvidenceStorageKind::Commit(job.generation),
             Self::Rule(job) => EvidenceStorageKind::Rule(job.generation),
+            Self::Provider(job) => EvidenceStorageKind::Provider(job.stamp),
         }
     }
     fn run(self, opened: Result<&mut Store, String>) -> EvidenceStorageCompletion {
@@ -97,6 +104,7 @@ impl EvidenceStorageJob {
                 }))
             }
             Self::Rule(job) => EvidenceStorageCompletion::Rule(Box::new(job.run(opened))),
+            Self::Provider(job) => EvidenceStorageCompletion::Provider(Box::new(job.run(opened))),
         }
     }
 }
@@ -113,6 +121,12 @@ impl EvidenceStorageKind {
                 EvidenceStorageCompletion::Commit(Box::new(EvidenceCommitCompletion {
                     generation,
                     result: Err(EvidenceFailure::new(EvidencePhase::Error, WORKER_ERROR)),
+                }))
+            }
+            Self::Provider(stamp) => {
+                EvidenceStorageCompletion::Provider(Box::new(ProviderCompletion {
+                    stamp,
+                    result: Err(ProviderFailure::Unavailable),
                 }))
             }
             Self::Rule(generation) => EvidenceStorageCompletion::Rule(Box::new(RuleCompletion {

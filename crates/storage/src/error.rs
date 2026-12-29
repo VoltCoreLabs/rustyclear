@@ -48,6 +48,14 @@ pub enum StorageError {
     PackageCancelled,
     #[error("Выбранная регистрация не подходит для проверки данных семейства")]
     PackageDataIneligible,
+    #[error("Проверка деинсталлятора устарела")]
+    UninstallPreflightStale,
+    #[error("Проверка деинсталлятора отменена")]
+    UninstallPreflightCancelled,
+    #[error("Выбранная регистрация или текущий граф не подходят для проверки")]
+    UninstallPreflightIneligible,
+    #[error("Не подтверждён текущий владелец проверки")]
+    UninstallPreflightOwnerUnavailable,
 }
 
 pub(crate) fn io<T>(stage: &'static str, result: std::io::Result<T>) -> Result<T, StorageError> {

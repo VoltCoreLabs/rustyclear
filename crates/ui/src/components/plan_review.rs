@@ -1,6 +1,8 @@
 //! Read-only dry-run review. All facts and decisions come from the owning
 //! screen's typed security report; this component grants no execution authority.
 
+pub mod uninstall_preflight;
+
 use gpui::{Div, ParentElement, SharedString, Styled, div};
 
 use crate::{

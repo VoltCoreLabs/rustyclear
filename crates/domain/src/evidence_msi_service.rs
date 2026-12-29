@@ -271,7 +271,7 @@ fn proper_service_component(part: &[u16]) -> bool {
         })
     })
 }
-fn exact_dos(path: &WindowsText) -> Option<&[u16]> {
+pub(crate) fn exact_dos(path: &WindowsText) -> Option<&[u16]> {
     let mut units = path.as_wide();
     if units.len() > 32767 {
         return None;
