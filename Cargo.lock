@@ -3946,6 +3946,7 @@ name = "rustyclear-ui"
 version = "0.1.0"
 dependencies = [
  "gpui",
+ "image",
  "unicode-segmentation",
 ]
 
@@ -3953,6 +3954,7 @@ dependencies = [
 name = "rustyclear-windows"
 version = "0.1.0"
 dependencies = [
+ "image",
  "rustyclear-domain",
  "uuid",
  "windows",

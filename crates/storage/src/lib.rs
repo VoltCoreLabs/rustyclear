@@ -6,6 +6,7 @@ mod error;
 mod history;
 mod inventory;
 mod journal;
+mod preferences;
 mod profile;
 mod review;
 mod schema;
@@ -19,10 +20,13 @@ use rustyclear_domain::ThemePreference;
 pub use error::StorageError;
 pub use history::{HistoryEntry, StorageSnapshot, UnresolvedStep};
 pub use inventory::{
-    InventoryCommit, InventoryCoverage, InventoryCoverageStatus, InventoryItem,
+    ArchitectureOrigin, EmbeddedSignatureState, ExecutableOrigin, InventoryCommit,
+    InventoryCoverage, InventoryCoverageStatus, InventoryDetails, InventoryItem,
     InventoryObservation, InventoryObservationToken, InventoryRecord, InventorySource,
-    arp_product_code,
+    ObservedExecutable, RegistrationField, RegistrationFieldValue, RegistrationFlag,
+    RegistrationMetadata, RegistrationState, arp_product_code,
 };
+pub use preferences::{CatalogDensity, CatalogSortColumn, ProgramTablePreferences};
 
 pub use review::{DRY_RUN_REVIEW_WINDOW_MS, DryRunRequest, PlanVersion, StoredDryRun};
 

@@ -334,6 +334,7 @@ fn read_row<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
             RegistryHive::User(sid) => sid.as_str().len(),
         };
     let mut values = Vec::new();
+    let mut unavailable = Vec::new();
     for property in ArpProperty::ALL {
         let raw = match read_value(scan, source, key.0, property) {
             Ok(Some(raw)) => raw,
@@ -341,6 +342,7 @@ fn read_row<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
             Err(ReadFailure::Stopped) => return Err(ReadFailure::Stopped),
             Err(error) => {
                 error.report(scan, source, IssueStage::ReadValue);
+                unavailable.push(property);
                 continue;
             }
         };
@@ -355,6 +357,7 @@ fn read_row<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
         let updated_bytes = total_bytes.saturating_add(raw.bytes().len());
         if updated_bytes > super::limits::MAX_ROW_BYTES {
             scan.issue(source, IssueStage::Limit, IssueKind::LimitExceeded, None);
+            unavailable.push(property);
             continue;
         }
         total_bytes = updated_bytes;
@@ -371,6 +374,7 @@ fn read_row<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
             key: key_text,
         },
         values,
+        unavailable,
     })
 }
 

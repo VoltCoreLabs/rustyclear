@@ -1,11 +1,19 @@
-use gpui::{Div, FocusHandle, Stateful, Window, div, prelude::*, px};
-use rustyclear_ui::theme::{ColorRole, Palette, Spacing, TextStyle, geometry};
+use gpui::{Div, FocusHandle, MouseButton, Stateful, Window, div, point, prelude::*, px};
+use rustyclear_ui::{
+    components::programs::{ProgramMenuAction, ProgramMenuItem, program_context_menu},
+    theme::{ColorRole, Palette, Spacing, TextStyle, geometry},
+};
 
 use crate::{
-    app::{Activate, Command, Desktop, FocusNext, FocusPrevious, Page, Refresh},
+    app::{
+        Activate, CloseProgramMenu, Command, Desktop, FocusNext, FocusPrevious, MenuNext,
+        MenuPrevious, Page, Refresh,
+    },
     inventory::ScanPhase,
-    navigation, screens,
-    storage_worker::{ReadState, ThemeState},
+    navigation,
+    program_menu::MENU_ACTIONS,
+    screens,
+    storage_worker::{LayoutState, ReadState, ThemeState},
 };
 
 pub(super) fn render(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) -> Div {
@@ -19,18 +27,27 @@ pub(super) fn render(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
     };
     TextStyle::Body.apply(
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
             .font(desktop.font.clone())
             .bg(palette.color(ColorRole::Window))
             .text_color(palette.color(ColorRole::Text))
-            .on_action(cx.listener(|_, _: &FocusNext, window, cx| {
-                window.focus_next();
+            .on_action(cx.listener(|this, _: &FocusNext, window, cx| {
+                if this.program_menu.is_some() {
+                    this.menu_step(true, window)
+                } else {
+                    window.focus_next()
+                }
                 cx.stop_propagation();
             }))
-            .on_action(cx.listener(|_, _: &FocusPrevious, window, cx| {
-                window.focus_prev();
+            .on_action(cx.listener(|this, _: &FocusPrevious, window, cx| {
+                if this.program_menu.is_some() {
+                    this.menu_step(false, window)
+                } else {
+                    window.focus_prev()
+                }
                 cx.stop_propagation();
             }))
             .on_action(cx.listener(|this, _: &Refresh, window, cx| {
@@ -59,10 +76,108 @@ pub(super) fn render(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                             .child(content),
                     ),
             )
-            .child(status_bar(desktop, palette)),
+            .child(status_bar(desktop, palette))
+            .when(desktop.program_menu.is_some(), |this| {
+                this.child(menu_overlay(desktop, window, palette, cx))
+            }),
     )
 }
 
+fn menu_overlay(
+    desktop: &Desktop,
+    window: &Window,
+    palette: Palette,
+    cx: &Context<Desktop>,
+) -> Div {
+    let Some(menu) = &desktop.program_menu else {
+        return div();
+    };
+    let v = window.viewport_size();
+    let at = menu.at.clamp(
+        &point(px(8.), px(8.)),
+        &point(v.width - px(312.), v.height - px(280.)),
+    );
+    let items = MENU_ACTIONS
+        .into_iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let (label, reason) = match a {
+                ProgramMenuAction::Details => ("Сведения", ""),
+                ProgramMenuAction::CopyPath => {
+                    ("Копировать путь папки", "Нет актуальной известной папки.")
+                }
+                ProgramMenuAction::OpenFolder => {
+                    ("Открыть папку", "Нет актуальной известной папки.")
+                }
+                ProgramMenuAction::Review => (
+                    "Предварительная проверка",
+                    "Требуется свежая сохранённая запись.",
+                ),
+            };
+            let enabled = menu.enabled[i];
+            ProgramMenuItem {
+                action: a,
+                label: label.into(),
+                enabled,
+                disabled_reason: (!enabled).then(|| reason.into()),
+                focus: enabled.then(|| desktop.menu_focus[i].clone()),
+            }
+        })
+        .collect::<Vec<_>>();
+    let view = cx.weak_entity();
+    div()
+        .absolute()
+        .size_full()
+        .top(px(0.))
+        .left(px(0.))
+        .key_context("RustyClearProgramMenu")
+        .on_action(cx.listener(|this, _: &CloseProgramMenu, w, cx| {
+            this.close_program_menu(w, cx);
+            cx.stop_propagation();
+        }))
+        .on_action(cx.listener(|this, _: &MenuNext, w, cx| {
+            this.menu_step(true, w);
+            cx.stop_propagation();
+        }))
+        .on_action(cx.listener(|this, _: &MenuPrevious, w, cx| {
+            this.menu_step(false, w);
+            cx.stop_propagation();
+        }))
+        .child(
+            div()
+                .id("context-menu-dismiss")
+                .absolute()
+                .size_full()
+                .top(px(0.))
+                .left(px(0.))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, w, cx| {
+                        this.close_program_menu(w, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, w, cx| {
+                        this.close_program_menu(w, cx);
+                        cx.stop_propagation();
+                    }),
+                ),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(at.x)
+                .top(at.y)
+                .w(px(300.))
+                .child(program_context_menu(&items, palette, move |a, w, cx| {
+                    if let Some(view) = view.upgrade() {
+                        view.update(cx, |this, cx| this.menu_action(a, w, cx));
+                    }
+                })),
+        )
+}
 pub(super) fn control(
     element: Stateful<Div>,
     handle: &FocusHandle,
@@ -104,6 +219,10 @@ fn status_bar(desktop: &Desktop, palette: Palette) -> Div {
         "Каталог только в памяти · сохранение не подтверждено"
     } else if desktop.inventory.phase == ScanPhase::Saving {
         "Сохраняем локальный каталог"
+    } else if matches!(desktop.storage.layout, LayoutState::Pending) {
+        "Сохраняем вид таблицы"
+    } else if matches!(desktop.storage.layout, LayoutState::Error(_)) {
+        "Вид таблицы не подтверждён хранилищем"
     } else if matches!(desktop.storage.theme, ThemeState::Pending) {
         "Сохраняем тему"
     } else if matches!(desktop.storage.theme, ThemeState::Error(_)) {

@@ -56,15 +56,27 @@ pub(crate) fn review_folders() -> Result<ReviewFolders, DataPathError> {
     native::review_folders()
 }
 #[cfg(windows)]
+pub(crate) struct SupplementalFolder {
+    pub path: PathBuf,
+    pub base: PathBuf,
+    pub profile: Option<PathBuf>,
+}
+#[cfg(windows)]
+pub(crate) fn supplemental_folders() -> [Result<SupplementalFolder, DataPathError>; 4] {
+    native::supplemental_folders()
+}
+#[cfg(windows)]
 mod native {
-    use super::{DataPathError, PathBuf, ReviewFolders};
+    use super::{DataPathError, PathBuf, ReviewFolders, SupplementalFolder};
     use std::{ffi::OsString, os::windows::ffi::OsStringExt};
     use windows::Win32::{
         Foundation::HANDLE,
         System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
         UI::Shell::{
-            FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_ProgramData, FOLDERID_ProgramFiles,
-            FOLDERID_ProgramFilesX86, FOLDERID_RoamingAppData, FOLDERID_Windows,
+            FOLDERID_CommonStartMenu, FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_Profile,
+            FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_Public,
+            FOLDERID_PublicDesktop, FOLDERID_RoamingAppData, FOLDERID_StartMenu, FOLDERID_Windows,
+            KF_FLAG_DONT_VERIFY,
         },
     };
     use windows::core::{GUID, HRESULT, PWSTR};
@@ -106,19 +118,47 @@ mod native {
 
     pub(super) fn review_folders() -> Result<ReviewFolders, DataPathError> {
         Ok(ReviewFolders {
-            profile: known_folder(&FOLDERID_Profile)?,
-            local: known_folder(&FOLDERID_LocalAppData)?,
-            roaming: known_folder(&FOLDERID_RoamingAppData)?,
+            profile: unverified_path(&FOLDERID_Profile)?,
+            local: unverified_path(&FOLDERID_LocalAppData)?,
+            roaming: unverified_path(&FOLDERID_RoamingAppData)?,
             protected: vec![
-                known_folder(&FOLDERID_Windows)?,
-                known_folder(&FOLDERID_ProgramFiles)?,
-                known_folder(&FOLDERID_ProgramFilesX86)?,
-                known_folder(&FOLDERID_ProgramData)?,
+                unverified_path(&FOLDERID_Windows)?,
+                unverified_path(&FOLDERID_ProgramFiles)?,
+                unverified_path(&FOLDERID_ProgramFilesX86)?,
+                unverified_path(&FOLDERID_ProgramData)?,
             ],
         })
     }
 
+    pub(super) fn supplemental_folders() -> [Result<SupplementalFolder, DataPathError>; 4] {
+        let folder = |id: &GUID,
+                      base: &GUID,
+                      own_profile: bool|
+         -> Result<SupplementalFolder, DataPathError> {
+            Ok(SupplementalFolder {
+                path: unverified_path(id)?,
+                base: unverified_path(base)?,
+                profile: if own_profile {
+                    Some(unverified_path(&FOLDERID_Profile)?)
+                } else {
+                    None
+                },
+            })
+        };
+        [
+            folder(&FOLDERID_StartMenu, &FOLDERID_RoamingAppData, true),
+            folder(&FOLDERID_CommonStartMenu, &FOLDERID_ProgramData, false),
+            folder(&FOLDERID_Desktop, &FOLDERID_Profile, false),
+            folder(&FOLDERID_PublicDesktop, &FOLDERID_Public, false),
+        ]
+    }
+    fn unverified_path(id: &GUID) -> Result<PathBuf, DataPathError> {
+        known_folder_flags(id, KF_FLAG_DONT_VERIFY.0 as u32)
+    }
     fn known_folder(id: &GUID) -> Result<PathBuf, DataPathError> {
+        known_folder_flags(id, 0)
+    }
+    fn known_folder_flags(id: &GUID, flags: u32) -> Result<PathBuf, DataPathError> {
         // SAFETY: COM is initialized on the calling background thread with no reserved pointer.
         let result = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         if result.is_err() {
@@ -129,9 +169,9 @@ mod native {
         }
         let _apartment = ComApartment;
         let mut folder = KnownFolder(PWSTR::null());
-        // SAFETY: static folder GUID, flags zero (not CREATE), null current-user token,
+        // SAFETY: static folder GUID, fixed flags (never CREATE), null current-user token,
         // initialized writable PWSTR output whose guard frees it on every exit.
-        let result = unsafe { SHGetKnownFolderPath(id, 0, HANDLE::default(), &mut folder.0) };
+        let result = unsafe { SHGetKnownFolderPath(id, flags, HANDLE::default(), &mut folder.0) };
         if result.is_err() {
             return Err(DataPathError::Native {
                 operation: "SHGetKnownFolderPath",

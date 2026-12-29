@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior, limits::Limit};
 use crate::error::{StorageError, sql};
 
 pub(crate) const APPLICATION_ID: u32 = 0x52535443;
-pub(crate) const SCHEMA_VERSION: u32 = 3;
+pub(crate) const SCHEMA_VERSION: u32 = 4;
 pub(crate) const MAX_DATABASE_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const MAX_RECORD_BYTES: usize = 2 * 1024 * 1024;
 
@@ -87,6 +87,19 @@ const SCHEMA_V3: &[(&str, &str, &str)] = &[(
     "dry_run_reviews",
     "CREATE TABLE dry_run_reviews (plan_id TEXT NOT NULL, revision INTEGER NOT NULL, scan_id TEXT NOT NULL REFERENCES scans(id), observed_identity BLOB NOT NULL, observed_at INTEGER NOT NULL, PRIMARY KEY(plan_id,revision), FOREIGN KEY(plan_id,revision) REFERENCES plans(id,revision))",
 )];
+
+const SCHEMA_V4: &[(&str, &str, &str)] = &[
+    (
+        "table",
+        "program_table_preferences",
+        "CREATE TABLE program_table_preferences (singleton INTEGER PRIMARY KEY CHECK(singleton=1), name_width INTEGER NOT NULL CHECK(name_width BETWEEN 240 AND 640), version_width INTEGER NOT NULL CHECK(version_width BETWEEN 100 AND 640), kind_width INTEGER NOT NULL CHECK(kind_width BETWEEN 100 AND 640), size_width INTEGER NOT NULL CHECK(size_width BETWEEN 100 AND 640), date_width INTEGER NOT NULL CHECK(date_width BETWEEN 120 AND 640), scope_width INTEGER NOT NULL CHECK(scope_width BETWEEN 100 AND 640), visible_mask INTEGER NOT NULL CHECK(visible_mask BETWEEN 1 AND 63 AND (visible_mask & 1)=1), sort_column INTEGER NOT NULL CHECK(sort_column BETWEEN 0 AND 5), descending INTEGER NOT NULL CHECK(descending IN (0,1)), density INTEGER NOT NULL CHECK(density IN (0,1)), inspector_width INTEGER NOT NULL CHECK(inspector_width BETWEEN 300 AND 480), CHECK((visible_mask & (1 << sort_column))<>0))",
+    ),
+    (
+        "table",
+        "source_metadata",
+        "CREATE TABLE source_metadata (identity BLOB NOT NULL, source INTEGER NOT NULL, last_scan TEXT NOT NULL REFERENCES scans(id), record BLOB NOT NULL, PRIMARY KEY(identity,source), FOREIGN KEY(identity,source) REFERENCES sources(identity,source))",
+    ),
+];
 
 pub(crate) fn configure(connection: &Connection) -> Result<(), StorageError> {
     sql(
@@ -238,6 +251,12 @@ pub(crate) fn initialize(connection: &mut Connection, created: bool) -> Result<(
                 sql("migration_v3", txn.execute_batch(definition))?;
             }
         }
+        if version < 4 {
+            for (_, _, definition) in SCHEMA_V4 {
+                sql("migration_v4", txn.execute_batch(definition))?;
+            }
+            crate::preferences::insert_default_preferences(&txn)?;
+        }
         sql(
             "migration_version",
             txn.pragma_update(None, "user_version", SCHEMA_VERSION),
@@ -290,9 +309,24 @@ pub(crate) fn create_v2_fixture(connection: &mut Connection) -> Result<(), Stora
     sql("fixture_commit", txn.commit())
 }
 
+#[cfg(test)]
+pub(crate) fn create_v3_fixture(connection: &mut Connection) -> Result<(), StorageError> {
+    let txn = sql("fixture_v3", connection.transaction())?;
+    create_v1(&txn)?;
+    for (_, _, definition) in SCHEMA_V2.iter().chain(SCHEMA_V3) {
+        sql("fixture_v3_schema", txn.execute_batch(definition))?;
+    }
+    sql(
+        "fixture_version",
+        txn.pragma_update(None, "user_version", 3),
+    )?;
+    validate_schema(&txn, 3)?;
+    sql("fixture_commit", txn.commit())
+}
 fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageError> {
     let additions = if version >= 2 { SCHEMA_V2 } else { &[] };
     let review = if version >= 3 { SCHEMA_V3 } else { &[] };
+    let layout = if version >= 4 { SCHEMA_V4 } else { &[] };
     let mut statement = sql(
         "schema_read",
         connection.prepare(
@@ -316,6 +350,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
             .iter()
             .chain(additions.iter())
             .chain(review.iter())
+            .chain(layout.iter())
             .any(|(expected_kind, expected_name, expected_definition)| {
                 kind == *expected_kind
                     && name == *expected_name
@@ -326,7 +361,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
         }
         found += 1;
     }
-    if found != SCHEMA_V1.len() + additions.len() + review.len() {
+    if found != SCHEMA_V1.len() + additions.len() + review.len() + layout.len() {
         return Err(StorageError::CorruptDatabase);
     }
     Ok(())

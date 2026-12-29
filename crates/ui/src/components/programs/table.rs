@@ -1,17 +1,17 @@
 use std::{ops::Range, rc::Rc};
 
 use gpui::{
-    App, AppContext, Div, Font, IntoElement, ScrollHandle, SharedString, Stateful, Transformation,
-    UniformListScrollHandle, Window, div, prelude::*, px, radians, uniform_list,
+    App, AppContext, Div, Font, IntoElement, MouseButton, ScrollHandle, SharedString, Stateful,
+    Transformation, UniformListScrollHandle, Window, div, prelude::*, px, radians, uniform_list,
 };
 
 use super::{
-    ActivateSort, ProgramColumn, ProgramColumns, ProgramRowData, ProgramRowEvent, ProgramRowState,
-    ProgramSort, SORT_KEY_CONTEXT,
+    ActivateSort, ProgramColumn, ProgramColumns, ProgramResizeEvent, ProgramRowData,
+    ProgramRowEvent, ProgramRowState, ProgramSort, SORT_KEY_CONTEXT,
 };
 use crate::{
     assets::{IconName, IconSize, icon},
-    theme::{ColorRole as C, Palette, Radius, Spacing, TextStyle, geometry},
+    theme::{ColorRole as C, Density, Palette, Radius, Spacing, TextStyle, geometry},
 };
 
 /// A vertically fixed header and virtualized body share one horizontal
@@ -66,8 +66,10 @@ pub fn program_header(
     sort: ProgramSort,
     palette: Palette,
     on_sort: impl Fn(ProgramColumn, &mut Window, &mut App) + 'static,
+    on_resize: impl Fn(ProgramResizeEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
     let on_sort = Rc::new(on_sort);
+    let on_resize = Rc::new(on_resize);
     let clear = palette.color(C::Window).opacity(0.);
     TextStyle::Table.apply(
         div()
@@ -81,63 +83,85 @@ pub fn program_header(
             .border_2()
             .border_color(clear)
             .child(div().w(px(ProgramColumns::CHECKBOX)).flex_none())
-            .children(ProgramColumn::ALL.into_iter().map(|column| {
-                let active = column == sort.column;
-                let label = column.label();
-                let color = palette.color(if active {
-                    C::AccentText
-                } else {
-                    C::TextSecondary
-                });
-                let arrow = icon(IconName::ChevronDown, IconSize::Inline, color);
-                let arrow = if sort.descending {
-                    arrow
-                } else {
-                    arrow.with_transformation(Transformation::rotate(radians(std::f32::consts::PI)))
-                };
-                let tooltip = if active {
-                    format!(
-                        "{label} · {}",
-                        if sort.descending {
-                            "по убыванию"
+            .children(
+                ProgramColumn::ALL
+                    .into_iter()
+                    .filter(|&column| columns.is_visible(column))
+                    .map(|column| {
+                        let active = column == sort.column;
+                        let label = column.label();
+                        let color = palette.color(if active {
+                            C::AccentText
                         } else {
-                            "по возрастанию"
-                        }
-                    )
-                } else {
-                    format!("Сортировать: {label}")
-                };
-                let handler = on_sort.clone();
-                let keyboard = on_sort.clone();
-                let focus = palette.color(C::Focus);
-                div()
-                    .id(("sort-column", column as usize))
-                    .w(columns.width(column))
-                    .h_full()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(Spacing::S4.px())
-                    .px(Spacing::S8.px())
-                    .rounded(Radius::Small.px())
-                    .border_2()
-                    .border_color(clear)
-                    .text_color(color)
-                    .focusable()
-                    .tab_stop(true)
-                    .key_context(SORT_KEY_CONTEXT)
-                    .on_action(move |_: &ActivateSort, window, cx| {
-                        cx.stop_propagation();
-                        keyboard(column, window, cx);
-                    })
-                    .cursor_pointer()
-                    .focus(move |style| style.border_color(focus))
-                    .hover(move |style| style.bg(palette.color(C::SurfaceHover)))
-                    .child(div().flex_1().min_w_0().truncate().child(label))
-                    .when(active, |cell| cell.child(arrow))
-                    .tooltip(tooltip_builder(tooltip.into(), palette))
-                    .on_click(move |_, window, cx| handler(column, window, cx))
-            }))
+                            C::TextSecondary
+                        });
+                        let arrow = icon(IconName::ChevronDown, IconSize::Inline, color);
+                        let arrow = if sort.descending {
+                            arrow
+                        } else {
+                            arrow.with_transformation(Transformation::rotate(radians(
+                                std::f32::consts::PI,
+                            )))
+                        };
+                        let tooltip = if active {
+                            format!(
+                                "{label} · {}",
+                                if sort.descending {
+                                    "по убыванию"
+                                } else {
+                                    "по возрастанию"
+                                }
+                            )
+                        } else {
+                            format!("Сортировать: {label}")
+                        };
+                        let handler = on_sort.clone();
+                        let keyboard = on_sort.clone();
+                        let focus = palette.color(C::Focus);
+                        // Sort and resize are siblings. A divider press cannot sort.
+                        div()
+                            .id(("column-header", column.index()))
+                            .w(columns.width(column))
+                            .h_full()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .id("sort-column")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(Spacing::S4.px())
+                                    .px(Spacing::S8.px())
+                                    .rounded(Radius::Small.px())
+                                    .border_2()
+                                    .border_color(clear)
+                                    .text_color(color)
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .key_context(SORT_KEY_CONTEXT)
+                                    .on_action(move |_: &ActivateSort, window, cx| {
+                                        cx.stop_propagation();
+                                        keyboard(column, window, cx);
+                                    })
+                                    .cursor_pointer()
+                                    .focus(move |style| style.border_color(focus))
+                                    .hover(move |style| style.bg(palette.color(C::SurfaceHover)))
+                                    .child(div().flex_1().min_w_0().truncate().child(label))
+                                    .when(active, |cell| cell.child(arrow))
+                                    .tooltip(tooltip_builder(tooltip.into(), palette))
+                                    .on_click(move |_, window, cx| handler(column, window, cx)),
+                            )
+                            .child(super::resize::column_grip(
+                                column,
+                                palette,
+                                on_resize.clone(),
+                            ))
+                    }),
+            )
             .child(div().w(px(ProgramColumns::DETAILS)).flex_none()),
     )
 }
@@ -152,6 +176,7 @@ pub fn program_row(
     let action = Rc::new(on_event);
     let row_action = action.clone();
     let toggle = action.clone();
+    let context = action.clone();
     let details = action;
     let fill = palette.color(if state.selected {
         C::AccentSoft
@@ -176,7 +201,7 @@ pub fn program_row(
         div()
             .id(data.key.clone())
             .w(columns.total_width())
-            .h(px(geometry::TABLE_ROW_HEIGHT))
+            .h(state.density.table_row_height())
             .flex_none()
             .flex()
             .items_center()
@@ -187,6 +212,14 @@ pub fn program_row(
             .cursor_pointer()
             .hover(move |style| style.bg(hover))
             .active(move |style| style.bg(pressed))
+            .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                cx.stop_propagation();
+                context(
+                    ProgramRowEvent::ContextMenu { at: event.position },
+                    window,
+                    cx,
+                );
+            })
             .on_click(move |event, window, cx| {
                 let modifiers = event.modifiers();
                 row_action(
@@ -223,42 +256,57 @@ pub fn program_row(
                     })
                     .child(checkbox(state.selected, palette)),
             )
-            .child(name_cell(data, columns.width(ProgramColumn::Name), palette))
-            .child(value_cell(
-                "version",
-                &data.version,
-                columns.width(ProgramColumn::Version),
-                false,
+            .child(name_cell(
+                data,
+                columns.width(ProgramColumn::Name),
+                state.density,
                 palette,
             ))
-            .child(value_cell(
-                "kind",
-                &data.kind,
-                columns.width(ProgramColumn::Kind),
-                false,
-                palette,
-            ))
-            .child(value_cell(
-                "size",
-                &data.size,
-                columns.width(ProgramColumn::Size),
-                true,
-                palette,
-            ))
-            .child(value_cell(
-                "date",
-                &data.date,
-                columns.width(ProgramColumn::Date),
-                false,
-                palette,
-            ))
-            .child(value_cell(
-                "scope",
-                &data.scope,
-                columns.width(ProgramColumn::Scope),
-                false,
-                palette,
-            ))
+            .when(columns.is_visible(ProgramColumn::Version), |row| {
+                row.child(value_cell(
+                    "version",
+                    &data.version,
+                    columns.width(ProgramColumn::Version),
+                    false,
+                    palette,
+                ))
+            })
+            .when(columns.is_visible(ProgramColumn::Kind), |row| {
+                row.child(value_cell(
+                    "kind",
+                    &data.kind,
+                    columns.width(ProgramColumn::Kind),
+                    false,
+                    palette,
+                ))
+            })
+            .when(columns.is_visible(ProgramColumn::Size), |row| {
+                row.child(value_cell(
+                    "size",
+                    &data.size,
+                    columns.width(ProgramColumn::Size),
+                    true,
+                    palette,
+                ))
+            })
+            .when(columns.is_visible(ProgramColumn::Date), |row| {
+                row.child(value_cell(
+                    "date",
+                    &data.date,
+                    columns.width(ProgramColumn::Date),
+                    false,
+                    palette,
+                ))
+            })
+            .when(columns.is_visible(ProgramColumn::Scope), |row| {
+                row.child(value_cell(
+                    "scope",
+                    &data.scope,
+                    columns.width(ProgramColumn::Scope),
+                    false,
+                    palette,
+                ))
+            })
             .child(
                 div()
                     .id("details")
@@ -307,7 +355,12 @@ fn checkbox(selected: bool, palette: Palette) -> Div {
         })
 }
 
-fn name_cell(data: &ProgramRowData, width: gpui::Pixels, palette: Palette) -> Stateful<Div> {
+fn name_cell(
+    data: &ProgramRowData,
+    width: gpui::Pixels,
+    density: Density,
+    palette: Palette,
+) -> Stateful<Div> {
     let mut full = data.name.to_string();
     if let Some(publisher) = &data.publisher {
         full.push('\n');
@@ -321,6 +374,43 @@ fn name_cell(data: &ProgramRowData, width: gpui::Pixels, palette: Palette) -> St
         .protection_note
         .clone()
         .or_else(|| data.publisher.clone());
+    let text = if density == Density::Compact {
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(Spacing::S4.px())
+            .child(div().flex_1().min_w_0().truncate().child(data.name.clone()))
+            .when_some(data.protection_note.clone(), |cell, note| {
+                cell.child(
+                    TextStyle::Caption.apply(
+                        div()
+                            .max_w(px(96.))
+                            .truncate()
+                            .text_color(palette.color(C::TextSecondary))
+                            .child(note),
+                    ),
+                )
+            })
+    } else {
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(div().truncate().child(data.name.clone()))
+            .when_some(secondary, |cell, caption| {
+                cell.child(
+                    TextStyle::Caption.apply(
+                        div()
+                            .text_color(palette.color(C::TextSecondary))
+                            .truncate()
+                            .child(caption),
+                    ),
+                )
+            })
+    };
     div()
         .id("app-name")
         .w(width)
@@ -330,11 +420,7 @@ fn name_cell(data: &ProgramRowData, width: gpui::Pixels, palette: Palette) -> St
         .gap(Spacing::S8.px())
         .px(Spacing::S8.px())
         .tooltip(tooltip_builder(full.into(), palette))
-        .child(icon(
-            IconName::Package,
-            IconSize::Large,
-            palette.color(C::TextSecondary),
-        ))
+        .child(super::icons::program_icon(&data.icon, 24., palette))
         .when(data.protection_note.is_some(), |cell| {
             cell.child(icon(
                 IconName::Warning,
@@ -342,24 +428,7 @@ fn name_cell(data: &ProgramRowData, width: gpui::Pixels, palette: Palette) -> St
                 palette.color(C::TextSecondary),
             ))
         })
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(div().truncate().child(data.name.clone()))
-                .when_some(secondary, |cell, caption| {
-                    cell.child(
-                        TextStyle::Caption.apply(
-                            div()
-                                .text_color(palette.color(C::TextSecondary))
-                                .truncate()
-                                .child(caption),
-                        ),
-                    )
-                }),
-        )
+        .child(text)
 }
 
 fn value_cell(

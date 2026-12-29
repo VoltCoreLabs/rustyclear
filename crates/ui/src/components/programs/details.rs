@@ -1,5 +1,8 @@
 use gpui::{App, Div, FocusHandle, SharedString, Window, div, prelude::*, px};
 
+use super::{
+    ProgramIcon, ProgramInspectorResizeEvent, icons::program_icon, resize::inspector_grip,
+};
 use crate::{
     assets::{IconName, IconSize, icon},
     theme::{ColorRole as C, Palette, Radius, Spacing, TextStyle, geometry},
@@ -13,37 +16,47 @@ pub struct ProgramDetailField {
 
 /// Real metadata only, in presentation form; missing or unverified values
 /// have an explicit human-readable label from the owning catalog screen.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ProgramDetailsData {
     pub name: SharedString,
+    pub icon: ProgramIcon,
     pub publisher: Option<SharedString>,
     pub fields: Vec<ProgramDetailField>,
     pub protection_note: Option<SharedString>,
     pub availability_note: SharedString,
 }
 
+pub const DEFAULT_INSPECTOR_WIDTH: f32 = geometry::INSPECTOR_WIDTH;
+
+pub fn clamp_inspector_width(width: f32) -> f32 {
+    if width.is_finite() {
+        width
+            .round()
+            .clamp(geometry::INSPECTOR_MIN_WIDTH, geometry::INSPECTOR_MAX_WIDTH)
+    } else {
+        DEFAULT_INSPECTOR_WIDTH
+    }
+}
+
 pub fn program_details(
     data: &ProgramDetailsData,
     palette: Palette,
+    width: f32,
     close_focus: &FocusHandle,
     on_close: impl Fn(&mut Window, &mut App) + 'static,
+    on_resize: impl Fn(ProgramInspectorResizeEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
     let clear = palette.color(C::Window).opacity(0.);
     let focus = palette.color(C::Focus);
     let hover = palette.color(C::SurfaceHover);
-    div()
-        .w(px(geometry::INSPECTOR_WIDTH))
-        .max_w_full()
+    let body = div()
+        .flex_1()
+        .min_w_0()
         .min_h_0()
-        .flex_shrink_0()
         .flex()
         .flex_col()
         .gap(Spacing::S12.px())
         .p(Spacing::S16.px())
-        .border_1()
-        .border_color(palette.color(C::Border))
-        .rounded(Radius::Panel.px())
-        .bg(palette.color(C::Surface))
         .child(
             div()
                 .flex()
@@ -93,11 +106,7 @@ pub fn program_details(
                         .flex()
                         .items_start()
                         .gap(Spacing::S12.px())
-                        .child(icon(
-                            IconName::Package,
-                            IconSize::Empty,
-                            palette.color(C::TextSecondary),
-                        ))
+                        .child(program_icon(&data.icon, 48., palette))
                         .child(
                             div()
                                 .min_w_0()
@@ -185,5 +194,31 @@ pub fn program_details(
                             .child(data.availability_note.clone()),
                     ),
                 ),
-        )
+        );
+
+    div()
+        .w(px(clamp_inspector_width(width)))
+        .max_w_full()
+        .h_full()
+        .min_h_0()
+        .flex_shrink_0()
+        .flex()
+        .border_1()
+        .border_color(palette.color(C::Border))
+        .rounded(Radius::Panel.px())
+        .bg(palette.color(C::Surface))
+        .child(inspector_grip(palette, on_resize))
+        .child(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn inspector_width_keeps_design_bounds() {
+        assert_eq!(clamp_inspector_width(0.), 300.);
+        assert_eq!(clamp_inspector_width(999.), 480.);
+        assert_eq!(clamp_inspector_width(f32::NAN), DEFAULT_INSPECTOR_WIDTH);
+        assert_eq!(clamp_inspector_width(372.4), 372.);
+    }
 }

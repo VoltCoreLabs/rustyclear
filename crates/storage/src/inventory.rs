@@ -1,7 +1,13 @@
 //! A scan commits only typed observed metadata/provenance and stable identities.
 //! It never executes metadata, merges conflicting historical owners, or removes
 //! an application because a scan did not observe it.
+mod details;
 mod identity;
+pub use details::{
+    ArchitectureOrigin, EmbeddedSignatureState, ExecutableOrigin, InventoryDetails,
+    ObservedExecutable, RegistrationField, RegistrationFieldValue, RegistrationFlag,
+    RegistrationMetadata, RegistrationState,
+};
 
 use rusqlite::{Connection, TransactionBehavior, params};
 use rustyclear_domain::{
@@ -139,6 +145,8 @@ pub struct InventoryObservation {
 pub struct InventoryRecord {
     pub application: Application,
     pub observations: Vec<InventoryObservation>,
+    #[serde(skip_serializing)]
+    pub details: InventoryDetails,
 }
 
 /// Opaque identifier of an actual committed scan, not authorization.
@@ -151,6 +159,7 @@ pub struct InventoryItem {
     pub sources: Vec<InventorySource>,
     pub stable_id: bool,
     pub observation: Option<InventoryObservationToken>,
+    pub details: InventoryDetails,
 }
 
 pub struct InventoryCommit {
@@ -171,6 +180,7 @@ impl InventoryRecord {
             sources,
             stable_id: false,
             observation: None,
+            details: self.details.clone(),
         }
     }
 
@@ -211,6 +221,8 @@ impl InventoryRecord {
             }
             return Err(StorageError::Conflict("unproven inventory alias"));
         }
+        self.details
+            .validate(&self.application, &self.observations)?;
         if !primary_seen {
             return Err(StorageError::InvalidRecord("inventory primary observation"));
         }
@@ -363,6 +375,9 @@ impl Store {
                 ))?;
                 if count != 1 {
                     return Err(StorageError::Conflict("inventory source owner"));
+                }
+                if let Some(summary) = record.details.summary(observed.source, &observed.identity) {
+                    sql("source_metadata",txn.execute("INSERT INTO source_metadata(identity,source,last_scan,record) VALUES(?1,?2,?3,?4) ON CONFLICT(identity,source) DO UPDATE SET last_scan=excluded.last_scan,record=excluded.record",params![encode(&observed.identity)?,observed.source as u8,&scan,encode(&summary)?]))?;
                 }
             }
             item.stable_id = true;
@@ -551,6 +566,7 @@ fn validate_scan(
             .ok_or(StorageError::Limit("inventory"))?;
         bytes = bytes
             .checked_add(encode(record)?.len())
+            .and_then(|bytes| bytes.checked_add(record.details.ram_bytes()))
             .ok_or(StorageError::Limit("inventory"))?;
         if observations > MAX_RECORDS || bytes > MAX_SCAN_BYTES {
             return Err(StorageError::Limit("inventory"));

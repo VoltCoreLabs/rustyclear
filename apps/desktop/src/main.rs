@@ -1,6 +1,9 @@
 mod app;
+#[cfg(test)]
+mod fixture;
 mod inventory;
 mod navigation;
+mod program_menu;
 mod review;
 mod screens;
 mod storage_worker;
@@ -9,8 +12,9 @@ mod views;
 use std::{cell::Cell, process::ExitCode, rc::Rc};
 
 use app::{
-    Activate, CloseDetails, Desktop, FocusNext, FocusPrevious, FocusSearch, ListExtendNext,
-    ListExtendPrevious, ListNext, ListOpen, ListPrevious, ListSelectAll, ListToggle, Refresh,
+    Activate, CloseDetails, CloseProgramMenu, CopyProgramPath, Desktop, FocusNext, FocusPrevious,
+    FocusSearch, ListExtendNext, ListExtendPrevious, ListNext, ListOpen, ListPrevious,
+    ListSelectAll, ListToggle, MenuNext, MenuPrevious, OpenProgramMenu, Refresh,
 };
 use gpui::{
     App, AppContext, Application, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, px,
@@ -22,7 +26,11 @@ use rustyclear_ui::{
     theme::geometry,
 };
 
+#[cfg(not(test))]
 fn main() -> ExitCode {
+    run_desktop()
+}
+fn run_desktop(#[cfg(test)] fixture: inventory::Catalog) -> ExitCode {
     let startup_failed = Rc::new(Cell::new(false));
     let report = startup_failed.clone();
     Application::new()
@@ -47,6 +55,11 @@ fn main() -> ExitCode {
                 KeyBinding::new("space", ListToggle, Some("RustyClearProgramsList")),
                 KeyBinding::new("enter", ListOpen, Some("RustyClearProgramsList")),
                 KeyBinding::new("ctrl-a", ListSelectAll, Some("RustyClearProgramsList")),
+                KeyBinding::new("shift-f10", OpenProgramMenu, Some("RustyClearProgramsList")),
+                KeyBinding::new("ctrl-c", CopyProgramPath, Some("RustyClearProgramsList")),
+                KeyBinding::new("escape", CloseProgramMenu, Some("RustyClearProgramMenu")),
+                KeyBinding::new("down", MenuNext, Some("RustyClearProgramMenu")),
+                KeyBinding::new("up", MenuPrevious, Some("RustyClearProgramMenu")),
                 KeyBinding::new("ctrl-f", FocusSearch, Some("RustyClearPrograms")),
                 KeyBinding::new("escape", CloseDetails, Some("RustyClearPrograms")),
                 KeyBinding::new("enter", CloseDetails, Some("RustyClearDetails")),
@@ -69,14 +82,38 @@ fn main() -> ExitCode {
                     px(geometry::MIN_WINDOW_HEIGHT),
                 )),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("RustyClear".into()),
+                    title: Some(
+                        {
+                            #[cfg(test)]
+                            {
+                                "RustyClear QA — 10 000 synthetic rows"
+                            }
+                            #[cfg(not(test))]
+                            {
+                                "RustyClear"
+                            }
+                        }
+                        .into(),
+                    ),
                     appears_transparent: false,
                     ..Default::default()
                 }),
                 ..Default::default()
             };
             match cx.open_window(options, |window, cx| {
-                cx.new(|cx| Desktop::new(window, cx, has_local_font))
+                cx.new(|cx| {
+                    let desktop = Desktop::new(window, cx, has_local_font);
+                    #[cfg(test)]
+                    {
+                        let mut desktop = desktop;
+                        desktop.seed_fixture(fixture.clone(), window, cx);
+                        desktop
+                    }
+                    #[cfg(not(test))]
+                    {
+                        desktop
+                    }
+                })
             }) {
                 Ok(_) => {
                     cx.on_window_closed(|cx| {

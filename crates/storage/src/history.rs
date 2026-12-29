@@ -30,6 +30,7 @@ pub struct HistoryEntry {
 pub struct StorageSnapshot {
     pub schema_version: u32,
     pub theme: ThemePreference,
+    pub program_table_preferences: crate::ProgramTablePreferences,
     pub history: Vec<HistoryEntry>,
     pub unresolved_steps: u32,
     pub history_truncated: bool,
@@ -58,6 +59,7 @@ impl Store {
         Ok(StorageSnapshot {
             schema_version: self.schema_version(),
             theme: self.load_theme()?,
+            program_table_preferences: self.load_program_table_preferences()?,
             history,
             unresolved_steps,
             history_truncated,

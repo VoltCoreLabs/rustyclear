@@ -6,6 +6,7 @@ mod data_path;
 pub mod discovery;
 pub mod helper;
 mod host;
+pub mod metadata;
 mod query_clipboard;
 pub mod security;
 mod storage_guard;

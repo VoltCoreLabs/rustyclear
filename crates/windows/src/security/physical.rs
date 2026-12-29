@@ -143,7 +143,7 @@ fn ancestor(chain: &[HeldPath], identity: FileIdentity) -> Option<usize> {
         .position(|entry| physical_id(entry) == identity)
 }
 
-pub(super) fn canonical_matches(entry: &HeldPath) -> Result<(), E> {
+pub(crate) fn canonical_matches(entry: &HeldPath) -> Result<(), E> {
     let handle = HANDLE(entry.file.as_raw_handle());
     let mut capacity = 512usize;
     for _ in 0..3 {

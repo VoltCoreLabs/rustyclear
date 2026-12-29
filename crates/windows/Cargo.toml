@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 rustyclear-domain.workspace = true
 uuid.workspace = true
+image = { version = "=0.25.10", default-features = false, features = ["ico", "png"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
@@ -26,4 +27,6 @@ windows = { workspace = true, features = [
     "Win32_System_Pipes",
     "Win32_System_IO",
     "Win32_Security_Authorization",
+    "Win32_Security_WinTrust",
+    "Win32_Security_Cryptography",
 ] }
