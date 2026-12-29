@@ -159,7 +159,7 @@ fn read_catalogue(
         }
         let metadata: PackageMetadata = decode(&raw)?;
         metadata
-            .validate()
+            .validate_owner(owner)
             .map_err(|_| StorageError::CorruptDatabase)?;
         if encode(&metadata)? != raw || metadata.identity.logical_full_name() != key {
             return Err(StorageError::CorruptDatabase);
@@ -382,6 +382,7 @@ impl Store {
         scan: &PackageScanResult,
         expected_revision: Option<u32>,
         wall: TimestampMs,
+        final_owner: UserSid,
         cancel: &AtomicBool,
     ) -> Result<PackageCatalogSnapshot, StorageError> {
         let gate = CommitGate {
@@ -390,6 +391,6 @@ impl Store {
             deadline: Instant::now() + Duration::from_secs(30),
             cancel,
         };
-        self.commit_packages_inner(scan, expected_revision, gate, || Ok((owner, wall)))
+        self.commit_packages_inner(scan, expected_revision, gate, || Ok((final_owner, wall)))
     }
 }

@@ -5153,3 +5153,274 @@ fn quarantine_durable_manifest_receipt_gap_and_retention_are_recorded_not_execut
         );
     }
 }
+
+#[test]
+fn separate_packages_migrate_bind_owner_retain_exact_instance_ids_and_reopen() {
+    use rustyclear_domain::*;
+    use std::sync::atomic::AtomicBool;
+    let dir = fixture();
+    let mut db = store(&dir).expect("isolated package catalogue fixture");
+    let old_app = application();
+    db.put_application(&old_app)
+        .expect("nonempty older application");
+    db.save_theme(ThemePreference::Dark)
+        .expect("prior settings");
+    drop(db);
+    {
+        let conn = rusqlite::Connection::open(dir.path().join("state.sqlite3"))
+            .expect("synthetic previous database");
+        schema::configure(&conn).expect("fixture config");
+        conn.execute_batch("DROP TABLE package_entries; DROP TABLE package_identities; DROP TABLE package_catalog_state; PRAGMA user_version=18;").expect("exact nonempty v18");
+    }
+    let mut db = store(&dir).expect("actual v18 to v19");
+    assert_eq!(
+        db.load_application(old_app.id).expect("preserved app"),
+        Some(old_app)
+    );
+    assert_eq!(
+        db.load_theme().expect("prior settings"),
+        ThemePreference::Dark
+    );
+    let owner = UserSid::new("S-1-5-21-1-2-3-1001".into()).expect("synthetic owner");
+    let other = UserSid::new("S-1-5-21-1-2-3-1002".into()).expect("different synthetic owner");
+    assert!(
+        db.fixture_load_package_catalogue(&owner)
+            .expect("empty view")
+            .is_none()
+    );
+    let observation = |name: &str, version: u16, location: bool| PackageObservation {
+        metadata: PackageMetadata {
+            identity: PackageIdentity {
+                full_name: format!("{name}_{version}.0.0.0_x64__0123456789abc"),
+                family_name: format!("{name}_0123456789abc"),
+                name: name.into(),
+            },
+            version: Some(PackageVersion {
+                major: version,
+                minor: 0,
+                build: 0,
+                revision: 0,
+            }),
+            architecture: PackageArchitecture::X64,
+            publisher: Some("CN=Fixture".into()),
+            framework: Some(false),
+            resource: Some(false),
+            bundle: Some(false),
+            optional: Some(false),
+            development: Some(false),
+            signature: PackageSignatureKind::Store,
+            status_ok: Some(true),
+            location: if location {
+                PackageLocationStatus::ReportedAtScan
+            } else {
+                PackageLocationStatus::Unavailable
+            },
+        },
+        install_location: location.then(|| {
+            WindowsText::new(r"C:\Fixture\NeverPersistThisPath".encode_utf16().collect())
+                .expect("synthetic path only")
+        }),
+    };
+    let scan = |owner: UserSid,
+                rows: Vec<PackageObservation>,
+                status: PackageScanStatus,
+                started: i64,
+                finished: i64,
+                skipped: u32,
+                issues: u32| {
+        let emitted = rows.len() as u32;
+        let unknown_fields = rows.iter().map(|row| row.metadata.unknown_fields()).sum();
+        PackageScanResult {
+            summary: PackageScanSummary {
+                id: PackageScanId::new(),
+                owner: Some(owner),
+                started_at: Some(time(started)),
+                finished_at: Some(time(finished)),
+                status,
+                examined: emitted + skipped,
+                emitted,
+                duplicates: 0,
+                conflicting_observations: 0,
+                skipped,
+                issues,
+                unknown_fields,
+            },
+            observations: rows,
+        }
+    };
+    let first = scan(
+        owner.clone(),
+        vec![
+            observation("Fixture.App", 1, true),
+            observation("Fixture.App", 2, true),
+        ],
+        PackageScanStatus::Complete,
+        10,
+        11,
+        0,
+        0,
+    );
+    let cancel = AtomicBool::new(false);
+    let snapshot = db
+        .fixture_commit_package_scan(
+            owner.clone(),
+            &first,
+            None,
+            time(12),
+            owner.clone(),
+            &cancel,
+        )
+        .expect("actual first metadata snapshot");
+    assert_eq!(snapshot.revision, 1);
+    let first_id = snapshot
+        .rows
+        .iter()
+        .find(|row| row.metadata.version.is_some_and(|v| v.major == 1))
+        .expect("first instance")
+        .id;
+    let second_id = snapshot
+        .rows
+        .iter()
+        .find(|row| row.metadata.version.is_some_and(|v| v.major == 2))
+        .expect("second exact version")
+        .id;
+    assert_ne!(first_id, second_id);
+    assert!(db.fixture_load_package_catalogue(&other).is_err());
+    let raw: Vec<u8> = db
+        .connection
+        .query_row(
+            "SELECT metadata FROM package_entries WHERE id=?1",
+            [first_id.to_string()],
+            |r| r.get(0),
+        )
+        .expect("local fixture blob");
+    let json = String::from_utf8(raw).expect("canonical metadata");
+    assert!(!json.contains("NeverPersistThisPath") && !json.contains("install_location"));
+    let partial = scan(
+        owner.clone(),
+        vec![observation("fixture.app", 1, false)],
+        PackageScanStatus::Partial,
+        13,
+        14,
+        1,
+        1,
+    );
+    assert!(
+        db.fixture_commit_package_scan(
+            owner.clone(),
+            &partial,
+            None,
+            time(15),
+            owner.clone(),
+            &cancel
+        )
+        .is_err(),
+        "base CAS"
+    );
+    assert!(
+        db.fixture_commit_package_scan(
+            owner.clone(),
+            &partial,
+            Some(1),
+            time(15),
+            other.clone(),
+            &cancel
+        )
+        .is_err(),
+        "final owner changed rolls back"
+    );
+    assert!(
+        db.fixture_load_package_catalogue(&owner)
+            .expect("original saved")
+            .as_ref()
+            == Some(&snapshot)
+    );
+    assert!(
+        db.fixture_commit_package_scan(
+            owner.clone(),
+            &partial,
+            Some(1),
+            time(15),
+            owner.clone(),
+            &AtomicBool::new(true)
+        )
+        .is_err()
+    );
+    let next = db
+        .fixture_commit_package_scan(
+            owner.clone(),
+            &partial,
+            Some(1),
+            time(15),
+            owner.clone(),
+            &cancel,
+        )
+        .expect("actual partial replaces latest only");
+    assert_eq!(next.revision, 2);
+    assert_eq!(next.rows.len(), 1);
+    assert_eq!(next.rows[0].id, first_id);
+    assert_eq!(next.summary.status, PackageScanStatus::Partial);
+    let reappeared = scan(
+        owner.clone(),
+        vec![observation("Fixture.App", 2, true)],
+        PackageScanStatus::Complete,
+        16,
+        17,
+        0,
+        0,
+    );
+    assert!(
+        db.fixture_commit_package_scan(
+            owner.clone(),
+            &first,
+            Some(2),
+            time(18),
+            owner.clone(),
+            &cancel
+        )
+        .is_err(),
+        "older historical sample cannot overwrite newer"
+    );
+    let saved = db
+        .fixture_commit_package_scan(
+            owner.clone(),
+            &reappeared,
+            Some(2),
+            time(18),
+            owner.clone(),
+            &cancel,
+        )
+        .expect("same exact instance reappears");
+    assert_eq!(saved.rows[0].id, second_id);
+    assert!(
+        db.fixture_commit_package_scan(
+            other.clone(),
+            &reappeared,
+            Some(3),
+            time(19),
+            other.clone(),
+            &cancel
+        )
+        .is_err(),
+        "wrong owner cannot adopt"
+    );
+    drop(db);
+    let db = store(&dir).expect("reopen actual persisted scope");
+    assert!(
+        db.fixture_load_package_catalogue(&owner)
+            .expect("actual saved snapshot")
+            .as_ref()
+            == Some(&saved)
+    );
+    let installed_count: u32 = db
+        .connection
+        .query_row("SELECT COUNT(*) FROM applications", [], |r| r.get(0))
+        .expect("installed table");
+    assert_eq!(installed_count, 1, "not an installed-inventory mutation");
+    assert!(
+        db.history_page_after(None, 50)
+            .expect("history unchanged")
+            .rows
+            .is_empty()
+    );
+}

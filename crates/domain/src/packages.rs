@@ -79,6 +79,7 @@ fn identity_segment(value: &str, min: usize, max: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
         && !value.ends_with('.')
         && !value.to_ascii_lowercase().starts_with("xn--")
+        && !value.to_ascii_lowercase().contains(".xn--")
         && !reserved_stem(value)
 }
 fn publisher_id(value: &str) -> bool {
@@ -166,8 +167,29 @@ impl PackageIdentity {
             && self.name.eq_ignore_ascii_case(&other.name)
     }
 }
+/// Conservative display/privacy filter; the actual optional API datum is
+/// omitted, never truncated or rewritten, if it contains a canonical SID.
+fn contains_sid_token(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    for (index, window) in bytes.windows(4).enumerate() {
+        if window.eq_ignore_ascii_case(b"S-1-") {
+            let tail = &bytes[index + 4..];
+            let length = tail
+                .iter()
+                .take_while(|byte| byte.is_ascii_digit() || **byte == b'-')
+                .count();
+            let end = index + 4 + length;
+            // The scanned suffix is only ASCII, so these are UTF-8 boundaries.
+            let candidate = value[index..end].trim_end_matches('-').to_ascii_uppercase();
+            if UserSid::new(candidate).is_ok() {
+                return true;
+            }
+        }
+    }
+    false
+}
 fn displayable(value: &str) -> bool {
-    !value.is_empty()&&value.chars().all(|c|!c.is_control()&&!matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+    !value.is_empty()&&!contains_sid_token(value)&&value.chars().all(|c|!c.is_control()&&!matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
 }
 pub fn package_publisher_displayable(value: &str) -> bool {
     displayable(value) && value.encode_utf16().count() <= MAX_PACKAGE_PUBLISHER_UNITS
@@ -224,6 +246,21 @@ impl PackageMetadata {
                 .publisher
                 .as_deref()
                 .is_some_and(|v| !package_publisher_displayable(v))
+        {
+            return Err(DomainError::InvalidMetadata);
+        }
+        Ok(())
+    }
+    pub fn validate_owner(&self, owner: &UserSid) -> Result<(), DomainError> {
+        self.validate()?;
+        let sid = owner.as_str().to_ascii_lowercase();
+        if [
+            &self.identity.full_name,
+            &self.identity.family_name,
+            &self.identity.name,
+        ]
+        .into_iter()
+        .any(|value| value.to_ascii_lowercase().contains(&sid))
         {
             return Err(DomainError::InvalidMetadata);
         }
@@ -299,6 +336,10 @@ impl PackageObservation {
         }
         Ok(())
     }
+    pub fn validate_owner(&self, owner: &UserSid) -> Result<(), DomainError> {
+        self.validate()?;
+        self.metadata.validate_owner(owner)
+    }
     pub fn retained_text_bytes(&self) -> usize {
         self.metadata.text_bytes()
             + self
@@ -359,6 +400,7 @@ impl PackageScanSummary {
             || self.owner.is_none()
             || !matches!((self.started_at,self.finished_at),(Some(a),Some(b)) if a<=b)
             || self.examined > MAX_PACKAGE_EXAMINED
+            || (self.status != PackageScanStatus::Complete && self.examined == 0)
             || self
                 .emitted
                 .checked_add(self.duplicates)
@@ -367,7 +409,10 @@ impl PackageScanSummary {
                 != Some(self.examined)
             || self.unknown_fields > self.emitted * 11
             || self.status == PackageScanStatus::Complete
-                && (self.skipped != 0 || self.conflicting_observations != 0 || self.issues != 0)
+                && (self.skipped != 0
+                    || self.conflicting_observations != 0
+                    || self.issues != 0
+                    || self.unknown_fields != 0)
         {
             return Err(DomainError::InvalidMetadata);
         }
@@ -381,6 +426,11 @@ pub struct PackageScanResult {
 impl PackageScanResult {
     pub fn validate_usable(&self) -> Result<(), DomainError> {
         self.summary.validate_usable()?;
+        let owner = self
+            .summary
+            .owner
+            .as_ref()
+            .ok_or(DomainError::InvalidMetadata)?;
         if self.observations.len() != self.summary.emitted as usize {
             return Err(DomainError::InvalidMetadata);
         }
@@ -388,7 +438,7 @@ impl PackageScanResult {
         let mut text = 0usize;
         let mut unknown = 0u32;
         for row in &self.observations {
-            row.validate()?;
+            row.validate_owner(owner)?;
             if !keys.insert(row.metadata.identity.logical_full_name()) {
                 return Err(DomainError::InvalidMetadata);
             }

@@ -18,6 +18,7 @@ use crate::{
     history_state::{HistoryCompletion, HistoryRequest},
     inventory::{CommitRequest, CommitResult, query::IndexedApplication},
     local_rules::{RuleCompletion, RuleEvaluationState, RuleFailure, RuleJob},
+    packages::{PackageStorageCompletion, PackageStorageJob},
     portable::{PortableStorageCompletion, PortableStorageJob},
     quarantine::{QuarantineStorageCompletion, QuarantineStorageJob},
     review::{ReviewCompletion, ReviewRequest},
@@ -140,6 +141,7 @@ enum Request {
     Review(ReviewRequest),
     History(HistoryRequest),
     Evidence(Box<EvidenceStorageJob>),
+    Packages(Box<PackageStorageJob>),
     Portable(Box<PortableStorageJob>),
     Quarantine(Box<QuarantineStorageJob>),
 }
@@ -154,6 +156,7 @@ enum InFlight {
     Review(u64),
     History(HistoryRequest),
     Evidence(EvidenceStorageKind),
+    Packages(u64),
     Portable(u64),
     Quarantine(u64),
 }
@@ -169,6 +172,7 @@ impl Request {
             Self::Review(request) => InFlight::Review(request.sequence),
             Self::History(request) => InFlight::History(*request),
             Self::Evidence(request) => InFlight::Evidence(request.kind()),
+            Self::Packages(request) => InFlight::Packages(request.generation),
             Self::Portable(request) => InFlight::Portable(request.generation),
             Self::Quarantine(request) => InFlight::Quarantine(request.generation),
         }
@@ -193,6 +197,7 @@ enum Outcome {
     Review(Box<ReviewCompletion>),
     History(Box<HistoryCompletion>),
     Evidence(Box<EvidenceStorageCompletion>),
+    Packages(Box<PackageStorageCompletion>),
     Portable(Box<PortableStorageCompletion>),
     Quarantine(Box<QuarantineStorageCompletion>),
 }
@@ -263,6 +268,9 @@ impl Worker {
                         }),
                         Request::Quarantine(request) => {
                             Outcome::Quarantine(Box::new(request.run(opened)))
+                        }
+                        Request::Packages(request) => {
+                            Outcome::Packages(Box::new(request.run(opened)))
                         }
                         Request::Portable(request) => {
                             Outcome::Portable(Box::new(request.run(opened)))
@@ -353,6 +361,8 @@ pub(super) struct StorageState {
     pub history_result: Option<HistoryCompletion>,
     evidence_queued: Option<Box<EvidenceStorageJob>>,
     pub evidence_result: Option<EvidenceStorageCompletion>,
+    packages_queued: Option<Box<PackageStorageJob>>,
+    pub packages_result: Option<PackageStorageCompletion>,
     portable_queued: Option<Box<PortableStorageJob>>,
     pub portable_result: Option<PortableStorageCompletion>,
     quarantine_queued: Option<Box<QuarantineStorageJob>>,
@@ -387,6 +397,8 @@ impl StorageState {
             history_result: None,
             evidence_queued: None,
             evidence_result: None,
+            packages_queued: None,
+            packages_result: None,
             portable_queued: None,
             portable_result: None,
             quarantine_queued: None,
@@ -524,6 +536,15 @@ impl StorageState {
         self.pump();
     }
 
+    pub fn queue_packages(&mut self, job: PackageStorageJob) {
+        if self.packages_queued.is_some() || matches!(self.in_flight, Some(InFlight::Packages(_))) {
+            self.packages_result = Some(PackageStorageCompletion::failed(job.generation));
+            return;
+        }
+        self.packages_queued = Some(Box::new(job));
+        self.pump();
+    }
+
     pub fn queue_portable(&mut self, job: PortableStorageJob) {
         if self.portable_queued.is_some() || matches!(self.in_flight, Some(InFlight::Portable(_))) {
             self.portable_result = Some(PortableStorageCompletion::failed(
@@ -633,6 +654,7 @@ impl StorageState {
             Outcome::Review(result) => self.review_result = Some(*result),
             Outcome::History(result) => self.history_result = Some(*result),
             Outcome::Evidence(result) => self.evidence_result = Some(*result),
+            Outcome::Packages(result) => self.packages_result = Some(*result),
             Outcome::Portable(result) => self.portable_result = Some(*result),
             Outcome::Quarantine(result) => self.quarantine_result = Some(*result),
             Outcome::Saved { generation, result } => {
@@ -671,6 +693,8 @@ impl StorageState {
             Request::Evidence(request)
         } else if let Some(request) = self.quarantine_queued.take() {
             Request::Quarantine(request)
+        } else if let Some(request) = self.packages_queued.take() {
+            Request::Packages(request)
         } else if let Some(request) = self.portable_queued.take() {
             Request::Portable(request)
         } else if let Some(request) = self.history_queued.take() {
@@ -750,6 +774,17 @@ impl StorageState {
             });
         if let Some(kind) = pending_evidence {
             self.evidence_result = Some(kind.failed());
+        }
+        let pending_packages =
+            self.packages_queued
+                .take()
+                .map(|job| job.generation)
+                .or(match in_flight {
+                    Some(InFlight::Packages(generation)) => Some(generation),
+                    _ => None,
+                });
+        if let Some(generation) = pending_packages {
+            self.packages_result = Some(PackageStorageCompletion::failed(generation));
         }
         let pending_portable =
             self.portable_queued

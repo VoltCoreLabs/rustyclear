@@ -1,3 +1,4 @@
+mod packages_flow;
 mod portable_flow;
 mod quarantine_flow;
 use std::time::{Duration, Instant};
@@ -89,6 +90,7 @@ actions!(
 pub(super) enum Page {
     Overview,
     Programs,
+    Packages,
     Portable,
     Quarantine,
     History,
@@ -120,6 +122,12 @@ pub(super) enum Command {
         crate::quarantine::RecordStamp,
         crate::quarantine::CopyCheckMode,
     ),
+    PackagesReload(u64),
+    PackagesConsent(u64),
+    PackagesStart(u64),
+    PackagesBack(u64),
+    PackagesCancel(u64),
+    PackagesFilter(u64, crate::packages::PackageFilter),
     PortableChoose(u64, rustyclear_domain::PortableTargetKind),
     PortableCatalog(u64),
     PortableTogglePe(u64),
@@ -297,6 +305,15 @@ pub(super) struct Desktop {
     pub quarantine_quota_focus: [FocusHandle; 5],
     pub quarantine_save_focus: FocusHandle,
     pub settings_quarantine_focus: FocusHandle,
+    pub packages: crate::packages::PackageState,
+    pub packages_search: Entity<SearchInput>,
+    _packages_search: Subscription,
+    pub packages_focus: FocusHandle,
+    pub packages_reload_focus: FocusHandle,
+    pub packages_scan_focus: FocusHandle,
+    pub packages_back_focus: FocusHandle,
+    pub packages_list_focus: FocusHandle,
+    pub packages_filter_focus: [FocusHandle; 6],
     pub portable: crate::portable::PortableState,
     pub portable_focus: FocusHandle,
     pub portable_choose_focus: [FocusHandle; 2],
@@ -415,6 +432,21 @@ impl Desktop {
                 this.inventory.set_text(event.query.to_string());
                 this.queue_query(window, cx);
                 cx.notify();
+            },
+        );
+        let packages_search = cx.new(|cx| {
+            let mut input = SearchInput::new(search_palette, cx);
+            input.set_clipboard_writes_enabled(false, cx);
+            input
+        });
+        let packages_search_subscription = cx.subscribe_in(
+            &packages_search,
+            window,
+            |this, _, event: &SearchChanged, _, cx| {
+                if this.page == Page::Packages {
+                    this.packages.set_query(event.query.to_string());
+                    cx.notify();
+                }
             },
         );
         let mut desktop = Self {
@@ -549,6 +581,17 @@ impl Desktop {
             }),
             quarantine_save_focus: cx.focus_handle().tab_index(16).tab_stop(true),
             settings_quarantine_focus: cx.focus_handle().tab_index(20).tab_stop(true),
+            packages: crate::packages::PackageState::default(),
+            packages_search,
+            _packages_search: packages_search_subscription,
+            packages_focus: cx.focus_handle().tab_index(-5).tab_stop(true),
+            packages_reload_focus: cx.focus_handle().tab_index(5).tab_stop(true),
+            packages_scan_focus: cx.focus_handle().tab_index(6).tab_stop(true),
+            packages_back_focus: cx.focus_handle().tab_index(5).tab_stop(true),
+            packages_list_focus: cx.focus_handle().tab_index(15).tab_stop(true),
+            packages_filter_focus: std::array::from_fn(|i| {
+                cx.focus_handle().tab_index(9 + i as isize).tab_stop(true)
+            }),
             portable: crate::portable::PortableState::default(),
             portable_focus: cx.focus_handle().tab_index(-4).tab_stop(true),
             portable_choose_focus: std::array::from_fn(|i| {
@@ -610,6 +653,7 @@ impl Desktop {
             };
             view.update(cx, |this, cx| {
                 this.quarantine.leave();
+                this.packages.leave();
                 this.portable.leave();
                 this.loaded_scope.leave();
                 this.helper_diagnostics.leave();
@@ -646,6 +690,7 @@ impl Desktop {
                     && !this.storage.layout_saving()
                     && this.inventory.phase != ScanPhase::Saving
                     && !this.quarantine.writing()
+                    && !this.packages.writing()
                     && !this.portable.writing()
                 {
                     return true;
@@ -676,6 +721,8 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         self.quarantine.leave();
+        self.packages.leave();
+        self.packages_search.update(cx, |input, cx| input.clear(cx));
         self.portable.leave();
         self.rules.leave();
         self.evidence.leave();
@@ -699,6 +746,10 @@ impl Desktop {
             if let Some(job) = self.quarantine.enter() {
                 self.queue_quarantine(job, window, cx);
             }
+        } else if page == Page::Packages {
+            if let Some(job) = self.packages.enter() {
+                self.queue_packages(job, window, cx);
+            }
         } else if page == Page::Portable {
             if let Some(job) = self.portable.enter() {
                 self.queue_portable(job, window, cx);
@@ -718,6 +769,26 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.page == Page::Packages
+            && !matches!(
+                command,
+                Command::Open(_)
+                    | Command::SetTheme(_)
+                    | Command::SetSidebarPreference(_)
+                    | Command::ToggleSidebarCompact
+                    | Command::ToggleSidebarGroup(_)
+                    | Command::RetryShellSave
+                    | Command::Refresh
+                    | Command::PackagesReload(_)
+                    | Command::PackagesConsent(_)
+                    | Command::PackagesStart(_)
+                    | Command::PackagesBack(_)
+                    | Command::PackagesCancel(_)
+                    | Command::PackagesFilter(_, _)
+            )
+        {
+            return;
+        }
         // The quarantine catalogue never grants a hidden inventory or cleanup
         // control authority; its verification and policy commands are local.
         if self.page == Page::Quarantine
@@ -920,6 +991,11 @@ impl Desktop {
                     if let Some(job) = self.quarantine.refresh(self.quarantine.generation()) {
                         window.focus(&self.quarantine_back_focus);
                         self.queue_quarantine(job, window, cx);
+                    }
+                } else if self.page == Page::Packages {
+                    if let Some(job) = self.packages.load(self.packages.generation()) {
+                        window.focus(&self.packages_focus);
+                        self.queue_packages(job, window, cx);
                     }
                 } else if self.page == Page::Portable {
                     if let Some(job) = self.portable.catalog(self.portable.generation()) {
@@ -1341,6 +1417,39 @@ impl Desktop {
             Command::QuarantineStartVerify(generation, stamp, mode) => {
                 self.quarantine_start_verify(generation, stamp, mode, window, cx)
             }
+            Command::PackagesReload(generation) => {
+                if self.page == Page::Packages
+                    && let Some(job) = self.packages.load(generation)
+                {
+                    window.focus(&self.packages_focus);
+                    self.queue_packages(job, window, cx);
+                }
+            }
+            Command::PackagesConsent(generation) => {
+                if self.page == Page::Packages
+                    && self.native_scan_available()
+                    && self.packages.consent(generation)
+                {
+                    window.focus(&self.packages_back_focus)
+                }
+            }
+            Command::PackagesStart(generation) => self.packages_start(generation, window, cx),
+            Command::PackagesBack(generation) => {
+                if self.page == Page::Packages && self.packages.back(generation) {
+                    self.packages_focus_current(window)
+                }
+            }
+            Command::PackagesCancel(generation) => {
+                if self.page == Page::Packages && self.packages.generation() == generation {
+                    self.packages.cancel(generation);
+                    window.focus(&self.packages_focus)
+                }
+            }
+            Command::PackagesFilter(generation, filter) => {
+                if self.page == Page::Packages {
+                    self.packages.set_filter(generation, filter)
+                }
+            }
             Command::PortableChoose(generation, kind) => {
                 self.portable_choose(generation, kind, window, cx)
             }
@@ -1544,6 +1653,7 @@ impl Desktop {
             if !self.sidebar_groups[applications]
                 && ((self.page != Page::Overview && self.overview_focus.is_focused(window))
                     || (self.page != Page::Programs && self.programs_focus.is_focused(window))
+                    || (self.page != Page::Packages && self.packages_focus.is_focused(window))
                     || (self.page != Page::Portable && self.portable_focus.is_focused(window)))
             {
                 window.focus(&self.sidebar_group_focus[applications]);
@@ -2812,6 +2922,7 @@ impl Desktop {
                     this.accept_review_result(window, cx);
                     this.accept_history_result(window, cx);
                     this.accept_evidence_storage(window, cx);
+                    this.accept_packages_storage(window, cx);
                     this.accept_portable_storage(window, cx);
                     this.accept_quarantine_storage(window, cx);
                     let busy = this.storage.busy();
@@ -2824,6 +2935,7 @@ impl Desktop {
                         && !this.storage.layout_saving()
                         && this.inventory.phase != ScanPhase::Saving
                         && !this.quarantine.writing()
+                        && !this.packages.writing()
                         && !this.portable.writing()
                         && !matches!(this.storage.theme, ThemeState::Error(_))
                         && !matches!(this.storage.layout, LayoutState::Error(_))
@@ -3534,6 +3646,8 @@ impl Render for Desktop {
         if self.search_palette != palette {
             self.search_palette = palette;
             self.search
+                .update(cx, |search, cx| search.set_palette(palette, cx));
+            self.packages_search
                 .update(cx, |search, cx| search.set_palette(palette, cx));
         }
         views::render(self, window, cx)

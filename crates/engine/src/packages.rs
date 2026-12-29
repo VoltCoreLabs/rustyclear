@@ -32,6 +32,12 @@ pub fn normalize_package_scan(native: PackageNativeScan) -> Result<PackageScanRe
         issues: native.issues,
         unknown_fields: 0,
     };
+    if summary.status.usable()
+        && summary.status != PackageScanStatus::Complete
+        && summary.examined == 0
+    {
+        summary.status = PackageScanStatus::Unavailable;
+    }
     // Failed/cancelled/owner-lost material is not a new catalogue. Native has
     // discarded all rows and marks them in the skipped count.
     if !summary.status.usable() {
@@ -46,10 +52,11 @@ pub fn normalize_package_scan(native: PackageNativeScan) -> Result<PackageScanRe
     if native.observations.len() as u32 + summary.skipped != summary.examined {
         return Err(DomainError::InvalidMetadata);
     }
+    let owner = summary.owner.as_ref().ok_or(DomainError::InvalidMetadata)?;
     let mut groups = BTreeMap::<String, Group>::new();
     let mut retained_text = 0usize;
     for observation in native.observations {
-        observation.validate()?;
+        observation.validate_owner(owner)?;
         retained_text = retained_text
             .checked_add(observation.retained_text_bytes())
             .ok_or(DomainError::InvalidMetadata)?;
@@ -99,4 +106,147 @@ pub fn normalize_package_scan(native: PackageNativeScan) -> Result<PackageScanRe
     };
     result.validate_usable()?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustyclear_domain::*;
+
+    fn observation(name: &str, version: u16) -> PackageObservation {
+        PackageObservation {
+            metadata: PackageMetadata {
+                identity: PackageIdentity {
+                    full_name: format!("{name}_{version}.0.0.0_x64__0123456789abc"),
+                    family_name: format!("{name}_0123456789abc"),
+                    name: name.into(),
+                },
+                version: Some(PackageVersion {
+                    major: version,
+                    minor: 0,
+                    build: 0,
+                    revision: 0,
+                }),
+                architecture: PackageArchitecture::X64,
+                publisher: Some("CN=Fixture".into()),
+                framework: Some(false),
+                resource: Some(false),
+                bundle: Some(false),
+                optional: Some(false),
+                development: Some(false),
+                signature: PackageSignatureKind::Store,
+                status_ok: Some(true),
+                location: PackageLocationStatus::ReportedAtScan,
+            },
+            install_location: Some(
+                WindowsText::new(r"C:\Fixture\Package".encode_utf16().collect())
+                    .expect("synthetic API text"),
+            ),
+        }
+    }
+    #[test]
+    fn exact_package_instance_grouping_retains_only_nonconflicting_actual_rows() {
+        let owner = UserSid::new("S-1-5-21-1-2-3-1001".into()).expect("synthetic owner");
+        let time = |value| TimestampMs::new(value).expect("time");
+        let old = observation("Fixture.App", 1);
+        let case = observation("fixture.app", 1);
+        let newer = observation("Fixture.App", 2);
+        let conflict = observation("Fixture.Other", 1);
+        let mut other = conflict.clone();
+        other.metadata.publisher = Some("CN=DifferentCaseSensitivePublisher".into());
+        let result = normalize_package_scan(PackageNativeScan {
+            owner: Some(owner.clone()),
+            started_at: Some(time(10)),
+            finished_at: Some(time(11)),
+            status: PackageScanStatus::Complete,
+            examined: 5,
+            skipped: 0,
+            issues: 0,
+            observations: vec![old.clone(), case, newer.clone(), conflict, other],
+        })
+        .expect("actual synthetic normalization");
+        assert_eq!(result.summary.status, PackageScanStatus::Partial);
+        assert_eq!(
+            (
+                result.summary.emitted,
+                result.summary.duplicates,
+                result.summary.conflicting_observations
+            ),
+            (2, 1, 2)
+        );
+        assert!(result.observations.iter().any(|row| row == &old));
+        assert!(result.observations.iter().any(|row| row == &newer));
+        assert_eq!(old.metadata.protection(), Protection::Unknown);
+        let mut protected = old.clone();
+        protected.metadata.framework = Some(true);
+        assert_eq!(protected.metadata.protection(), Protection::Protected);
+        assert!(observation("Fixture.xn--Alias", 1).validate().is_err());
+        let mut invalid = old.clone();
+        invalid.metadata.architecture = PackageArchitecture::Arm64;
+        assert!(invalid.validate().is_err());
+        let mut invalid = old.clone();
+        invalid.metadata.identity.family_name = "Different_0123456789abc".into();
+        assert!(invalid.validate().is_err());
+        assert!(!package_publisher_displayable("CN=S-1-5-21-1-2-3-1001"));
+        assert!(!package_location_displayable(
+            &WindowsText::new(r"C:\Fixture\S-1-5-21-1-2-3-1001".encode_utf16().collect())
+                .expect("synthetic SID path")
+        ));
+        let embedded = observation("S-1-5-21-1-2-3-1001", 1);
+        assert!(embedded.validate_owner(&owner).is_err());
+        let empty_complete = normalize_package_scan(PackageNativeScan {
+            owner: Some(owner.clone()),
+            started_at: Some(time(10)),
+            finished_at: Some(time(11)),
+            status: PackageScanStatus::Complete,
+            examined: 0,
+            skipped: 0,
+            issues: 0,
+            observations: vec![],
+        })
+        .expect("actual exhausted empty enumeration");
+        assert!(empty_complete.summary.status.usable());
+        let empty_incomplete = normalize_package_scan(PackageNativeScan {
+            owner: Some(owner.clone()),
+            started_at: Some(time(10)),
+            finished_at: Some(time(11)),
+            status: PackageScanStatus::Truncated,
+            examined: 0,
+            skipped: 0,
+            issues: 1,
+            observations: vec![],
+        })
+        .expect("no actual observation");
+        assert_eq!(
+            empty_incomplete.summary.status,
+            PackageScanStatus::Unavailable
+        );
+        let mut omitted = old.clone();
+        omitted.metadata.publisher = None;
+        assert!(
+            normalize_package_scan(PackageNativeScan {
+                owner: Some(owner.clone()),
+                started_at: Some(time(10)),
+                finished_at: Some(time(11)),
+                status: PackageScanStatus::Complete,
+                examined: 1,
+                skipped: 0,
+                issues: 0,
+                observations: vec![omitted]
+            })
+            .is_err()
+        );
+        let cancelled = normalize_package_scan(PackageNativeScan {
+            owner: Some(owner),
+            started_at: Some(time(10)),
+            finished_at: Some(time(11)),
+            status: PackageScanStatus::Cancelled,
+            examined: 1,
+            skipped: 1,
+            issues: 0,
+            observations: vec![],
+        })
+        .expect("actual cancelled outcome");
+        assert!(!cancelled.summary.status.usable() && cancelled.observations.is_empty());
+    }
 }

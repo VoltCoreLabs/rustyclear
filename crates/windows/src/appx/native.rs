@@ -165,12 +165,17 @@ impl Scan<'_> {
             build: v.Build,
             revision: v.Revision,
         });
-        let architecture = self
-            .optional(|| id.Architecture())?
-            .map_or(Arch::Unknown, architecture);
-        if architecture == Arch::Unknown {
-            self.issue();
-        }
+        let architecture = match self.optional(|| id.Architecture())? {
+            Some(value) => {
+                let value = architecture(value);
+                if value == Arch::Unknown {
+                    self.issue();
+                }
+                value
+            }
+            // optional() already counted the unavailable native reply.
+            None => Arch::Unknown,
+        };
         let publisher = match self.optional(|| id.Publisher())? {
             Some(raw) => {
                 let value = publisher(&raw, owner);
@@ -186,12 +191,17 @@ impl Scan<'_> {
         let bundle = self.optional(|| package.IsBundle())?;
         let optional = self.optional(|| package.IsOptional())?;
         let development = self.optional(|| package.IsDevelopmentMode())?;
-        let signature = self
-            .optional(|| package.SignatureKind())?
-            .map_or(Signature::Unknown, signature);
-        if signature == Signature::Unknown {
-            self.issue();
-        }
+        let signature = match self.optional(|| package.SignatureKind())? {
+            Some(value) => {
+                let value = signature(value);
+                if value == Signature::Unknown {
+                    self.issue();
+                }
+                value
+            }
+            // optional() already counted the unavailable native reply.
+            None => Signature::Unknown,
+        };
         // Only a deployment-reported status, not an Authenticode/content or
         // installed-healthy proof. No fallback to a manifest/content read.
         let status_ok = match self.optional(|| package.Status())? {
@@ -233,7 +243,9 @@ impl Scan<'_> {
         // Independently validate the real identity compared to actually
         // returned version/architecture/bundle flags. Never reconstruct any
         // missing field or silently accept contradictory native observations.
-        if row.validate().is_err() {
+        // Also refuse an owner SID embedded in any technical identity field;
+        // optional publisher/location were independently privacy-filtered.
+        if row.validate_owner(owner).is_err() {
             self.issue();
             return Ok(None);
         }
@@ -326,6 +338,16 @@ impl Scan<'_> {
         // discards all rather than performing more provider work.
         if self.budget.cancel.load(Ordering::Acquire) {
             status = Status::Cancelled;
+        }
+        if status.usable()
+            && (self.result.owner.is_none()
+                || (status == Status::Truncated && self.result.examined == 0))
+        {
+            // Before an actual owner or any examined item, truncation does
+            // not establish traversal evidence. Preserve the prior catalogue;
+            // no late token query. Truly exhausted empty Complete stays valid.
+            self.issue();
+            status = Status::Unavailable;
         }
         if status.usable() {
             let owner = current_package_owner();
@@ -497,4 +519,37 @@ pub(super) fn discover(cancel: &AtomicBool) -> PackageNativeScan {
     // scan() owns all COM/WinRT interfaces in this apartment stack scope.
     drop(apartment);
     scan.finish(status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn synthetic_exact_package_identity_syntax_and_family_proof() {
+        // Fabricated identifiers only; the Win32 calls validate syntax and
+        // derive family text from the literal full name, never query packages.
+        let cancel = AtomicBool::new(false);
+        let budget = Budget {
+            cancel: &cancel,
+            started: Instant::now(),
+        };
+        let mut identity = PackageIdentity {
+            name: "Contoso.Fixture".into(),
+            full_name: "Contoso.Fixture_1.2.3.4_x64__8wekyb3d8bbwe".into(),
+            family_name: "Contoso.Fixture_8wekyb3d8bbwe".into(),
+        };
+        assert!(identity.validate().is_ok());
+        assert!(verify_identity(&identity, &budget).is_ok_and(|valid| valid));
+        identity.family_name = "Other.Fixture_8wekyb3d8bbwe".into();
+        assert!(identity.validate().is_err());
+        assert!(verify_identity(&identity, &budget).is_ok_and(|valid| !valid));
+        assert!(ascii_identity(&[65, 0, 66], 3, 50).is_none());
+        assert!(ascii_identity(&[65, 0xd800, 66], 3, 50).is_none());
+        cancel.store(true, Ordering::Release);
+        assert!(matches!(
+            verify_identity(&identity, &budget),
+            Err(Status::Cancelled)
+        ));
+    }
 }
