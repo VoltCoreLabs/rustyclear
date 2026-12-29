@@ -1,3 +1,4 @@
+mod history;
 mod overview;
 mod settings;
 
@@ -7,6 +8,7 @@ use rustyclear_ui::{
     theme::{ColorRole, Palette, Radius, Spacing, TextStyle, geometry},
 };
 
+pub(super) use history::history;
 pub(super) use overview::overview;
 pub(super) use settings::settings;
 
@@ -83,4 +85,37 @@ fn banner(
                 .child(TextStyle::BodyEmphasis.apply(div().child(title)))
                 .child(TextStyle::Body.apply(div().child(detail.into()))),
         )
+}
+
+fn storage_panel(storage: &crate::storage_worker::StorageState, palette: Palette) -> Div {
+    use crate::storage_worker::ReadState;
+    let mut result =
+        panel(palette).child(TextStyle::SectionTitle.apply(div().child("Локальное хранилище")));
+    result = match &storage.read {
+        ReadState::Loading => result.child(
+            TextStyle::Body.apply(
+                div()
+                    .text_color(palette.color(ColorRole::TextSecondary))
+                    .child("Открываем SQLite и читаем сохранённые данные."),
+            ),
+        ),
+        ReadState::Ready => result.child(fact("Состояние", "Готово", palette)),
+        ReadState::Error(error) => result.child(banner(
+            "Хранилище недоступно",
+            error.clone(),
+            IconName::Warning,
+            ColorRole::Warning,
+            ColorRole::WarningSoft,
+            palette,
+        )),
+    };
+    if let Some(snapshot) = &storage.snapshot {
+        let label = if matches!(storage.read, ReadState::Ready) {
+            "Версия схемы SQLite"
+        } else {
+            "Версия схемы · последняя успешная загрузка"
+        };
+        result = result.child(fact(label, snapshot.schema_version.to_string(), palette));
+    }
+    result
 }

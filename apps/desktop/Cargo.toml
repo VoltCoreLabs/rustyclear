@@ -13,3 +13,5 @@ path = "src/main.rs"
 gpui.workspace = true
 rustyclear-ui.workspace = true
 rustyclear-windows.workspace = true
+rustyclear-domain.workspace = true
+rustyclear-storage.workspace = true

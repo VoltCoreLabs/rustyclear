@@ -1,0 +1,371 @@
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rustyclear_domain::{
+    ActualChange, KnownChange, OperationHeader, OperationId, OperationStatus, PlanAction, PlanMode,
+    StepDisposition, StepIntent, StepOutcome, TimestampMs,
+};
+
+use crate::{
+    Store,
+    application::read_plan,
+    codec::{decode, encode},
+    error::{StorageError, sql},
+};
+
+impl Store {
+    /// Record the initial state against an exact, previously persisted plan.
+    /// This does not start a system operation or authorize any later effect.
+    pub fn begin_operation(&mut self, header: &OperationHeader) -> Result<(), StorageError> {
+        header
+            .validate()
+            .map_err(|_| StorageError::InvalidRecord("operation"))?;
+        if header.status() != OperationStatus::Pending {
+            return Err(StorageError::InvalidRecord("initial status"));
+        }
+        let txn = sql(
+            "operation_begin",
+            self.connection
+                .transaction_with_behavior(TransactionBehavior::Immediate),
+        )?;
+        let plan = read_plan(&txn, header.plan_id(), header.plan_revision())?
+            .ok_or(StorageError::NotFound("plan"))?;
+        if OperationHeader::new(header.id(), &plan, header.created_at())
+            .map_err(|_| StorageError::InvalidRecord("operation plan"))?
+            != *header
+        {
+            return Err(StorageError::Conflict("operation plan"));
+        }
+        let id = header.id().to_string();
+        let duplicate: bool = sql("operation_unique", txn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operations WHERE id=?1 OR (plan_id=?2 AND plan_revision=?3))",
+            params![&id, header.plan_id().to_string(), header.plan_revision().get()], |row| row.get(0),
+        ))?;
+        if duplicate {
+            return Err(StorageError::Conflict("operation/revision"));
+        }
+        sql("operation_insert", txn.execute(
+            "INSERT INTO operations(id,plan_id,plan_revision,application_id,created_at,updated_at,record) VALUES(?1,?2,?3,?4,?5,?5,?6)",
+            params![&id, header.plan_id().to_string(), header.plan_revision().get(), header.application_id().to_string(), header.created_at().get(), encode(header)?],
+        ))?;
+        audit(&txn, &id, None, 1, header.created_at())?;
+        sql("operation_commit", txn.commit())
+    }
+
+    /// Commit a durable step intent before any future external effect.
+    /// The caller still needs a separate real security/confirmation engine.
+    pub fn record_intent(&mut self, intent: &StepIntent) -> Result<(), StorageError> {
+        intent
+            .validate()
+            .map_err(|_| StorageError::InvalidRecord("intent"))?;
+        let txn = sql(
+            "intent_begin",
+            self.connection
+                .transaction_with_behavior(TransactionBehavior::Immediate),
+        )?;
+        let (header, effective_time) = operation(&txn, intent.key.operation_id)?;
+        let plan = read_plan(&txn, header.plan_id(), header.plan_revision())?
+            .ok_or(StorageError::CorruptDatabase)?;
+        let step = plan
+            .steps()
+            .get(intent.key.step_index as usize)
+            .ok_or(StorageError::InvalidRecord("step index"))?;
+        if step.index != intent.key.step_index
+            || !phase_allows(header.status(), step.action)
+            || intent.recorded_at < effective_time
+            || intent.recorded_at >= plan.expires_at()
+        {
+            return Err(StorageError::Conflict("intent precondition"));
+        }
+        let id = header.id().to_string();
+        let (count, unresolved): (u32, u32) = sql("intent_order", txn.query_row(
+            "SELECT COUNT(*),COUNT(CASE WHEN outcome IS NULL OR reconciliation=1 THEN 1 END) FROM steps WHERE operation_id=?1",
+            params![&id], |row| Ok((row.get(0)?, row.get(1)?)),
+        ))?;
+        if count != intent.key.step_index || unresolved != 0 {
+            return Err(StorageError::Conflict("step order/reconciliation"));
+        }
+        sql("intent_insert", txn.execute(
+            "INSERT INTO steps(operation_id,step_index,intent,reconciliation) VALUES(?1,?2,?3,1)",
+            params![&id, intent.key.step_index, encode(intent)?],
+        ))?;
+        mark_time(&txn, &id, intent.recorded_at)?;
+        audit(
+            &txn,
+            &id,
+            Some(intent.key.step_index),
+            2,
+            intent.recorded_at,
+        )?;
+        sql("intent_commit", txn.commit())
+    }
+
+    /// Record an outcome exactly once. Unknown changes remain visible as
+    /// reconciliation-required; this store never retries or replays them.
+    pub fn record_outcome(&mut self, outcome: &StepOutcome) -> Result<(), StorageError> {
+        let txn = sql(
+            "outcome_begin",
+            self.connection
+                .transaction_with_behavior(TransactionBehavior::Immediate),
+        )?;
+        let (header, effective_time) = operation(&txn, outcome.key.operation_id)?;
+        if header.status().is_terminal()
+            || header.status() == OperationStatus::Pending
+            || outcome.recorded_at < effective_time
+        {
+            return Err(StorageError::Conflict("outcome status/time"));
+        }
+        let id = header.id().to_string();
+        let row: Option<(Vec<u8>, Option<Vec<u8>>)> = sql(
+            "intent_lookup",
+            txn.query_row(
+                "SELECT intent,outcome FROM steps WHERE operation_id=?1 AND step_index=?2",
+                params![&id, outcome.key.step_index],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional(),
+        )?;
+        let (raw_intent, prior) = row.ok_or(StorageError::NotFound("intent"))?;
+        if prior.is_some() {
+            return Err(StorageError::Conflict("outcome already recorded"));
+        }
+        let intent: StepIntent = decode(&raw_intent)?;
+        outcome
+            .validate_against(&intent)
+            .map_err(|_| StorageError::InvalidRecord("outcome"))?;
+        let plan = read_plan(&txn, header.plan_id(), header.plan_revision())?
+            .ok_or(StorageError::CorruptDatabase)?;
+        let step = plan
+            .steps()
+            .get(outcome.key.step_index as usize)
+            .ok_or(StorageError::CorruptDatabase)?;
+        if !phase_allows(header.status(), step.action) {
+            return Err(StorageError::Conflict("outcome phase"));
+        }
+        let read_only = plan.mode() == PlanMode::DryRun
+            || matches!(step.action, PlanAction::Review | PlanAction::Verify);
+        if read_only
+            && matches!(
+                outcome.disposition,
+                StepDisposition::Completed {
+                    change: KnownChange::Changed
+                } | StepDisposition::Failed {
+                    change: ActualChange::Changed,
+                    ..
+                } | StepDisposition::Cancelled {
+                    change: ActualChange::Changed
+                } | StepDisposition::RebootRequired { .. }
+            )
+        {
+            return Err(StorageError::Conflict("read-only outcome"));
+        }
+        let count = sql("outcome_record", txn.execute(
+            "UPDATE steps SET outcome=?3,reconciliation=?4 WHERE operation_id=?1 AND step_index=?2 AND outcome IS NULL",
+            params![&id, outcome.key.step_index, encode(outcome)?, outcome.disposition.requires_reconciliation()],
+        ))?;
+        if count != 1 {
+            return Err(StorageError::Conflict("outcome"));
+        }
+        mark_time(&txn, &id, outcome.recorded_at)?;
+        audit(
+            &txn,
+            &id,
+            Some(outcome.key.step_index),
+            3,
+            outcome.recorded_at,
+        )?;
+        sql("outcome_commit", txn.commit())
+    }
+
+    /// Append a legal phase transition. A missing or ambiguous outcome blocks
+    /// progression, except a recorded reboot-required state remains suspended.
+    pub fn transition_operation(
+        &mut self,
+        id: OperationId,
+        next: OperationStatus,
+        at: TimestampMs,
+    ) -> Result<(), StorageError> {
+        let txn = sql(
+            "transition_begin",
+            self.connection
+                .transaction_with_behavior(TransactionBehavior::Immediate),
+        )?;
+        let (mut header, effective_time) = operation(&txn, id)?;
+        if at < effective_time {
+            return Err(StorageError::Conflict("transition time"));
+        }
+        let plan = read_plan(&txn, header.plan_id(), header.plan_revision())?
+            .ok_or(StorageError::CorruptDatabase)?;
+        if plan.mode() == PlanMode::DryRun
+            && matches!(
+                next,
+                OperationStatus::BackingUp
+                    | OperationStatus::Uninstalling
+                    | OperationStatus::Cleaning
+                    | OperationStatus::RebootRequired
+            )
+        {
+            return Err(StorageError::Conflict("dry-run phase"));
+        }
+        let (count, missing, unresolved): (u32, u32, u32) = sql("transition_steps", txn.query_row(
+            "SELECT COUNT(*),COUNT(CASE WHEN outcome IS NULL THEN 1 END),COUNT(CASE WHEN outcome IS NULL OR reconciliation=1 THEN 1 END) FROM steps WHERE operation_id=?1",
+            params![id.to_string()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ))?;
+        if missing != 0 {
+            return Err(StorageError::Conflict("unresolved intent"));
+        }
+        if unresolved != 0 || next == OperationStatus::RebootRequired {
+            if next != OperationStatus::RebootRequired || unresolved != 1 || count == 0 {
+                return Err(StorageError::Conflict("reconciliation required"));
+            }
+            let (intent, outcome): (Vec<u8>, Vec<u8>) = sql("reboot_outcome", txn.query_row(
+                "SELECT intent,outcome FROM steps WHERE operation_id=?1 AND step_index=?2 AND reconciliation=1",
+                params![id.to_string(), count-1], |row| Ok((row.get(0)?,row.get(1)?)),
+            ))?;
+            let intent: StepIntent = decode(&intent)?;
+            let outcome: StepOutcome = decode(&outcome)?;
+            outcome
+                .validate_against(&intent)
+                .map_err(|_| StorageError::CorruptDatabase)?;
+            if intent.key.operation_id != id
+                || intent.key.step_index != count - 1
+                || plan.steps().get((count - 1) as usize).is_none()
+                || !matches!(outcome.disposition, StepDisposition::RebootRequired { .. })
+            {
+                return Err(StorageError::Conflict("reboot not recorded"));
+            }
+        }
+        if next == OperationStatus::Completed {
+            if count as usize != plan.steps().len() {
+                return Err(StorageError::Conflict("incomplete plan"));
+            }
+            // Only completed outcomes can support the Completed claim. Do not
+            // reinterpret a failed or skipped item as success.
+            let mut statement = sql(
+                "completion_steps",
+                txn.prepare(
+                    "SELECT step_index,intent,outcome FROM steps WHERE operation_id=?1 ORDER BY step_index",
+                ),
+            )?;
+            let rows = sql(
+                "completion_query",
+                statement.query_map(params![id.to_string()], |row| {
+                    Ok((
+                        row.get::<_, u32>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                    ))
+                }),
+            )?;
+            for (ordinal, row) in rows.enumerate() {
+                let (index, intent, outcome) = sql("completion_row", row)?;
+                let intent: StepIntent = decode(&intent)?;
+                let outcome: StepOutcome = decode(&outcome)?;
+                if index as usize != ordinal
+                    || intent.key.operation_id != id
+                    || intent.key.step_index != index
+                    || plan
+                        .steps()
+                        .get(ordinal)
+                        .is_none_or(|step| step.index != index)
+                {
+                    return Err(StorageError::CorruptDatabase);
+                }
+                outcome
+                    .validate_against(&intent)
+                    .map_err(|_| StorageError::CorruptDatabase)?;
+                if !matches!(outcome.disposition, StepDisposition::Completed { .. }) {
+                    return Err(StorageError::Conflict("non-successful step"));
+                }
+            }
+        }
+        header
+            .transition(next, at)
+            .map_err(|_| StorageError::Conflict("invalid transition"))?;
+        sql(
+            "transition_record",
+            txn.execute(
+                "UPDATE operations SET updated_at=?2,record=?3 WHERE id=?1",
+                params![id.to_string(), at.get(), encode(&header)?],
+            ),
+        )?;
+        audit(&txn, &id.to_string(), None, 4, at)?;
+        sql("transition_commit", txn.commit())
+    }
+}
+
+fn phase_allows(status: OperationStatus, action: PlanAction) -> bool {
+    use OperationStatus as S;
+    use PlanAction as A;
+    matches!(
+        (status, action),
+        (
+            S::Preparing | S::Scanning | S::AwaitingConfirmation,
+            A::Review
+        ) | (S::BackingUp, A::BackUp)
+            | (S::Uninstalling, A::CloseProcesses | A::Uninstall)
+            | (S::Cleaning, A::Clean)
+            | (S::Verifying, A::Verify)
+    )
+}
+
+pub(crate) fn operation(
+    connection: &rusqlite::Connection,
+    id: OperationId,
+) -> Result<(OperationHeader, TimestampMs), StorageError> {
+    let row: Option<(String, u32, String, i64, i64, Vec<u8>)> = sql("operation_load",
+        connection.query_row(
+            "SELECT plan_id,plan_revision,application_id,created_at,updated_at,record FROM operations WHERE id=?1",
+            params![id.to_string()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+        ).optional())?;
+    let (plan, revision, owner, created, updated, bytes) =
+        row.ok_or(StorageError::NotFound("operation"))?;
+    let header: OperationHeader = decode(&bytes)?;
+    header
+        .validate()
+        .map_err(|_| StorageError::CorruptDatabase)?;
+    let updated = TimestampMs::new(updated).map_err(|_| StorageError::CorruptDatabase)?;
+    if header.id() != id
+        || header.plan_id().to_string() != plan
+        || header.plan_revision().get() != revision
+        || header.application_id().to_string() != owner
+        || header.created_at().get() != created
+        || header.updated_at() > updated
+    {
+        return Err(StorageError::CorruptDatabase);
+    }
+    Ok((header, updated))
+}
+
+fn mark_time(
+    txn: &rusqlite::Transaction<'_>,
+    id: &str,
+    at: TimestampMs,
+) -> Result<(), StorageError> {
+    let count = sql(
+        "operation_time",
+        txn.execute(
+            "UPDATE operations SET updated_at=?2 WHERE id=?1",
+            params![id, at.get()],
+        ),
+    )?;
+    if count != 1 {
+        return Err(StorageError::CorruptDatabase);
+    }
+    Ok(())
+}
+
+fn audit(
+    txn: &rusqlite::Transaction<'_>,
+    id: &str,
+    index: Option<u32>,
+    event: u8,
+    at: TimestampMs,
+) -> Result<(), StorageError> {
+    sql(
+        "audit_append",
+        txn.execute(
+            "INSERT INTO audit(operation_id,step_index,event,recorded_at) VALUES(?1,?2,?3,?4)",
+            params![id, index, event, at.get()],
+        ),
+    )?;
+    Ok(())
+}

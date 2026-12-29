@@ -1,7 +1,14 @@
-//! Read-only Windows adapters. The platform layer does not own UI or launch operations.
+//! Windows adapters. The platform layer does not own UI or execute removal plans.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod data_path;
 mod host;
+mod storage_guard;
 
 pub use host::{Architecture, HostError, HostStatus, probe_host};
+
+pub use data_path::{DataPathError, current_user_local_app_data};
+pub use storage_guard::{
+    guard_local_storage_dir, guard_regular_storage_file, publish_new_storage_db,
+};

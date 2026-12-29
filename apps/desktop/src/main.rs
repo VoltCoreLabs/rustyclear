@@ -1,6 +1,7 @@
 mod app;
 mod navigation;
 mod screens;
+mod storage_worker;
 mod views;
 
 use std::{cell::Cell, process::ExitCode, rc::Rc};

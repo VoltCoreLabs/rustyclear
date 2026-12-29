@@ -1,0 +1,30 @@
+//! Persistent, platform-independent records. These describe observations and plans;
+//! they never authorize or execute a system change.
+mod application;
+mod candidate;
+mod error;
+mod id;
+mod operation;
+mod plan;
+mod quarantine;
+mod windows_text;
+
+pub use application::*;
+pub use candidate::*;
+pub use error::*;
+pub use id::*;
+pub use operation::*;
+pub use plan::*;
+pub use quarantine::*;
+pub use windows_text::*;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
