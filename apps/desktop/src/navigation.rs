@@ -54,6 +54,12 @@ const PORTABLE: Item = Item::new(
     IconName::Portable,
     Some(Page::Portable),
 );
+const QUARANTINE: Item = Item::new(
+    "quarantine",
+    "Карантин",
+    IconName::Quarantine,
+    Some(Page::Quarantine),
+);
 const HISTORY: Item = Item::new("history", "История", IconName::History, Some(Page::History));
 const SETTINGS: Item = Item::new(
     "settings",
@@ -100,7 +106,7 @@ const GROUPS: &[(SidebarGroup, &[Item])] = &[
         &[
             Item::new("monitoring", "Мониторинг", IconName::Monitoring, None),
             Item::new("snapshots", "Снимки", IconName::Snapshots, None),
-            Item::new("quarantine", "Карантин", IconName::Quarantine, None),
+            QUARANTINE,
             HISTORY,
         ],
     ),
@@ -128,6 +134,7 @@ pub(super) fn render(
         list.child(active_row(OVERVIEW, desktop, palette, true, cx))
             .child(active_row(PROGRAMS, desktop, palette, true, cx))
             .child(active_row(PORTABLE, desktop, palette, true, cx))
+            .child(active_row(QUARANTINE, desktop, palette, true, cx))
             .child(active_row(HISTORY, desktop, palette, true, cx))
     } else {
         list.children(GROUPS.iter().map(|(group, items)| {
@@ -216,6 +223,7 @@ fn active_row(
     let (page, focus) = match item.page {
         Some(Page::Programs) => (Page::Programs, &desktop.programs_focus),
         Some(Page::Portable) => (Page::Portable, &desktop.portable_focus),
+        Some(Page::Quarantine) => (Page::Quarantine, &desktop.quarantine_focus),
         Some(Page::History) => (Page::History, &desktop.history_focus),
         Some(Page::Settings) => (Page::Settings, &desktop.settings_focus),
         _ => (Page::Overview, &desktop.overview_focus),

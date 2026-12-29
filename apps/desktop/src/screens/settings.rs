@@ -96,6 +96,10 @@ pub(crate) fn settings(desktop: &Desktop, palette: Palette, cx: &Context<Desktop
                 let open=button("settings-local-rules","Открыть локальные правила",ButtonVariant::Secondary,if enabled{ButtonState::Enabled}else{ButtonState::Disabled},palette);
                 if enabled{control(open,&desktop.settings_rules_focus,Command::OpenRulesSettings,cx)}else{open}
             }))
+        .child(panel(palette)
+            .child(TextStyle::SectionTitle.apply(div().child("Карантин")))
+            .child(TextStyle::Body.apply(div().whitespace_normal().child("Срок и квота относятся только к будущим резервным копиям. Изменение настроек не удаляет файлы или прежние записи.")))
+            .child(control(button("settings-quarantine","Открыть политику и каталог карантина",ButtonVariant::Secondary,ButtonState::Enabled,palette),&desktop.settings_quarantine_focus,Command::Open(crate::app::Page::Quarantine),cx)))
         .child(storage_panel(&desktop.storage, palette))
         .child(
             panel(palette)

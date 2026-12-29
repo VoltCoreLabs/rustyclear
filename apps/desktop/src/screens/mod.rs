@@ -5,6 +5,7 @@ mod local_rules;
 mod overview;
 mod portable;
 mod programs;
+mod quarantine;
 mod review;
 mod settings;
 
@@ -20,6 +21,7 @@ pub(super) use local_rules::rules_screen;
 pub(super) use overview::overview;
 pub(super) use portable::portable;
 pub(super) use programs::programs;
+pub(super) use quarantine::quarantine;
 pub(super) use settings::settings;
 
 fn page_layout() -> Div {

@@ -12,6 +12,7 @@ mod local_rules;
 mod navigation;
 mod portable;
 mod program_menu;
+mod quarantine;
 mod review;
 mod screens;
 mod shell;
@@ -70,6 +71,10 @@ fn run_desktop(
                 KeyBinding::new("up", ListPrevious, Some("RustyClearEvidenceList")),
                 KeyBinding::new("enter", ListOpen, Some("RustyClearEvidenceList")),
                 KeyBinding::new("escape", CloseDetails, Some("RustyClearEvidence")),
+                KeyBinding::new("escape", CloseDetails, Some("RustyClearQuarantine")),
+                KeyBinding::new("down", ListNext, Some("RustyClearQuarantineList")),
+                KeyBinding::new("up", ListPrevious, Some("RustyClearQuarantineList")),
+                KeyBinding::new("enter", ListOpen, Some("RustyClearQuarantineList")),
                 KeyBinding::new("escape", CloseDetails, Some("RustyClearPortable")),
                 KeyBinding::new("down", ListNext, Some("RustyClearPortableList")),
                 KeyBinding::new("up", ListPrevious, Some("RustyClearPortableList")),

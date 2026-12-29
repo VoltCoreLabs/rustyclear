@@ -1,4 +1,5 @@
 mod portable_flow;
+mod quarantine_flow;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -89,6 +90,7 @@ pub(super) enum Page {
     Overview,
     Programs,
     Portable,
+    Quarantine,
     History,
     Settings,
 }
@@ -96,6 +98,17 @@ pub(super) enum Page {
 #[derive(Clone, Copy)]
 pub(super) enum Command {
     Open(Page),
+    QuarantineRefresh(u64),
+    QuarantineBack(u64),
+    QuarantineCancel(u64),
+    QuarantineEditPolicy(u64),
+    QuarantineRetention(u64, rustyclear_domain::QuarantineRetention),
+    QuarantineQuota(u64, rustyclear_domain::QuarantineQuota),
+    QuarantinePageMove(u64, bool),
+    QuarantineShowGaps(u64),
+    QuarantineSavePolicy(u64),
+    QuarantineReviewVerify(u64, crate::quarantine::RecordStamp),
+    QuarantineStartVerify(u64, crate::quarantine::RecordStamp),
     PortableChoose(u64, rustyclear_domain::PortableTargetKind),
     PortableCatalog(u64),
     PortableTogglePe(u64),
@@ -256,6 +269,20 @@ pub(super) struct Desktop {
     search_palette: Palette,
     inspector_overlay: bool,
     pub programs_focus: FocusHandle,
+    pub quarantine: crate::quarantine::QuarantineState,
+    pub quarantine_focus: FocusHandle,
+    pub quarantine_refresh_focus: FocusHandle,
+    pub quarantine_list_focus: FocusHandle,
+    pub quarantine_page_prev_focus: FocusHandle,
+    pub quarantine_page_next_focus: FocusHandle,
+    pub quarantine_back_focus: FocusHandle,
+    pub quarantine_verify_focus: FocusHandle,
+    pub quarantine_policy_focus: FocusHandle,
+    pub quarantine_gap_focus: FocusHandle,
+    pub quarantine_retention_focus: [FocusHandle; 5],
+    pub quarantine_quota_focus: [FocusHandle; 5],
+    pub quarantine_save_focus: FocusHandle,
+    pub settings_quarantine_focus: FocusHandle,
     pub portable: crate::portable::PortableState,
     pub portable_focus: FocusHandle,
     pub portable_choose_focus: [FocusHandle; 2],
@@ -487,6 +514,24 @@ impl Desktop {
             inspector_overlay: window.viewport_size().width
                 < gpui::px(rustyclear_ui::theme::geometry::INSPECTOR_OVERLAY_THRESHOLD),
             programs_focus: cx.focus_handle().tab_index(-5).tab_stop(true),
+            quarantine: crate::quarantine::QuarantineState::default(),
+            quarantine_focus: cx.focus_handle().tab_index(-3).tab_stop(true),
+            quarantine_refresh_focus: cx.focus_handle().tab_index(5).tab_stop(true),
+            quarantine_policy_focus: cx.focus_handle().tab_index(6).tab_stop(true),
+            quarantine_list_focus: cx.focus_handle().tab_index(10).tab_stop(true),
+            quarantine_gap_focus: cx.focus_handle().tab_index(9).tab_stop(true),
+            quarantine_page_prev_focus: cx.focus_handle().tab_index(7).tab_stop(true),
+            quarantine_page_next_focus: cx.focus_handle().tab_index(8).tab_stop(true),
+            quarantine_back_focus: cx.focus_handle().tab_index(5).tab_stop(true),
+            quarantine_verify_focus: cx.focus_handle().tab_index(6).tab_stop(true),
+            quarantine_retention_focus: std::array::from_fn(|i| {
+                cx.focus_handle().tab_index(6 + i as isize).tab_stop(true)
+            }),
+            quarantine_quota_focus: std::array::from_fn(|i| {
+                cx.focus_handle().tab_index(11 + i as isize).tab_stop(true)
+            }),
+            quarantine_save_focus: cx.focus_handle().tab_index(16).tab_stop(true),
+            settings_quarantine_focus: cx.focus_handle().tab_index(20).tab_stop(true),
             portable: crate::portable::PortableState::default(),
             portable_focus: cx.focus_handle().tab_index(-4).tab_stop(true),
             portable_choose_focus: std::array::from_fn(|i| {
@@ -547,6 +592,7 @@ impl Desktop {
                 return true;
             };
             view.update(cx, |this, cx| {
+                this.quarantine.leave();
                 this.portable.leave();
                 this.loaded_scope.leave();
                 this.helper_diagnostics.leave();
@@ -582,6 +628,7 @@ impl Desktop {
                     && !this.storage.saving()
                     && !this.storage.layout_saving()
                     && this.inventory.phase != ScanPhase::Saving
+                    && !this.quarantine.writing()
                     && !this.portable.writing()
                 {
                     return true;
@@ -610,6 +657,33 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The quarantine catalogue never grants a hidden inventory or cleanup
+        // control authority; its verification and policy commands are local.
+        if self.page == Page::Quarantine
+            && !matches!(
+                command,
+                Command::Open(_)
+                    | Command::SetTheme(_)
+                    | Command::SetSidebarPreference(_)
+                    | Command::ToggleSidebarCompact
+                    | Command::ToggleSidebarGroup(_)
+                    | Command::RetryShellSave
+                    | Command::Refresh
+                    | Command::QuarantineRefresh(_)
+                    | Command::QuarantinePageMove(_, _)
+                    | Command::QuarantineShowGaps(_)
+                    | Command::QuarantineBack(_)
+                    | Command::QuarantineCancel(_)
+                    | Command::QuarantineEditPolicy(_)
+                    | Command::QuarantineRetention(_, _)
+                    | Command::QuarantineQuota(_, _)
+                    | Command::QuarantineSavePolicy(_)
+                    | Command::QuarantineReviewVerify(_, _)
+                    | Command::QuarantineStartVerify(_, _)
+            )
+        {
+            return;
+        }
         // A hidden installed-inventory control cannot launch an action from
         // the independent manually-added Portable route.
         if self.page == Page::Portable
@@ -745,6 +819,7 @@ impl Desktop {
         }
         match command {
             Command::Open(page) => {
+                self.quarantine.leave();
                 self.portable.leave();
                 self.rules.leave();
                 self.evidence.leave();
@@ -764,7 +839,11 @@ impl Desktop {
                 self.history_copy_focus.clear();
                 self.storage.cancel_history();
                 self.page = page;
-                if page == Page::Portable {
+                if page == Page::Quarantine {
+                    if let Some(job) = self.quarantine.enter() {
+                        self.queue_quarantine(job, window, cx);
+                    }
+                } else if page == Page::Portable {
                     if let Some(job) = self.portable.enter() {
                         self.queue_portable(job, window, cx);
                     }
@@ -805,6 +884,11 @@ impl Desktop {
                         }
                     } else {
                         self.start_inventory(window, cx);
+                    }
+                } else if self.page == Page::Quarantine {
+                    if let Some(job) = self.quarantine.refresh(self.quarantine.generation()) {
+                        window.focus(&self.quarantine_back_focus);
+                        self.queue_quarantine(job, window, cx);
                     }
                 } else if self.page == Page::Portable {
                     if let Some(job) = self.portable.catalog(self.portable.generation()) {
@@ -1133,6 +1217,71 @@ impl Desktop {
                     self.queue_rule(job, window, cx);
                 }
             }
+            Command::QuarantineRefresh(generation) => {
+                if self.page == Page::Quarantine
+                    && let Some(job) = self.quarantine.refresh(generation)
+                {
+                    window.focus(&self.quarantine_back_focus);
+                    self.queue_quarantine(job, window, cx);
+                }
+            }
+            Command::QuarantinePageMove(generation, next) => {
+                if self.page == Page::Quarantine
+                    && let Some(job) = self.quarantine.page_move(generation, next)
+                {
+                    window.focus(&self.quarantine_back_focus);
+                    self.queue_quarantine(job, window, cx);
+                }
+            }
+            Command::QuarantineShowGaps(generation) => {
+                if self.page == Page::Quarantine && self.quarantine.show_gaps(generation) {
+                    window.focus(&self.quarantine_back_focus);
+                }
+            }
+            Command::QuarantineBack(generation) => {
+                if self.page == Page::Quarantine && self.quarantine.back(generation) {
+                    self.quarantine_focus_current(window);
+                }
+            }
+            Command::QuarantineCancel(generation) => {
+                if self.page == Page::Quarantine {
+                    self.quarantine.cancel(generation);
+                    window.focus(&self.quarantine_focus);
+                }
+            }
+            Command::QuarantineEditPolicy(generation) => {
+                if self.page == Page::Quarantine && self.quarantine.edit_policy(generation) {
+                    window.focus(&self.quarantine_back_focus);
+                }
+            }
+            Command::QuarantineRetention(generation, retention) => {
+                if self.page == Page::Quarantine {
+                    self.quarantine.select_retention(generation, retention);
+                }
+            }
+            Command::QuarantineQuota(generation, quota) => {
+                if self.page == Page::Quarantine {
+                    self.quarantine.select_quota(generation, quota);
+                }
+            }
+            Command::QuarantineSavePolicy(generation) => {
+                if self.page == Page::Quarantine
+                    && window.is_window_active()
+                    && let Some(job) = self.quarantine.save_policy(generation)
+                {
+                    window.focus(&self.quarantine_back_focus);
+                    self.queue_quarantine(job, window, cx);
+                }
+            }
+            Command::QuarantineReviewVerify(generation, stamp) => {
+                if self.page == Page::Quarantine && self.quarantine.review_verify(generation, stamp)
+                {
+                    window.focus(&self.quarantine_back_focus);
+                }
+            }
+            Command::QuarantineStartVerify(generation, stamp) => {
+                self.quarantine_start_verify(generation, stamp, window, cx)
+            }
             Command::PortableChoose(generation, kind) => {
                 self.portable_choose(generation, kind, window, cx)
             }
@@ -1340,8 +1489,8 @@ impl Desktop {
             {
                 window.focus(&self.sidebar_group_focus[applications]);
             } else if !self.sidebar_groups[tools]
-                && self.page != Page::History
-                && self.history_focus.is_focused(window)
+                && ((self.page != Page::History && self.history_focus.is_focused(window))
+                    || (self.page != Page::Quarantine && self.quarantine_focus.is_focused(window)))
             {
                 window.focus(&self.sidebar_group_focus[tools]);
             }
@@ -2605,6 +2754,7 @@ impl Desktop {
                     this.accept_history_result(window, cx);
                     this.accept_evidence_storage(window, cx);
                     this.accept_portable_storage(window, cx);
+                    this.accept_quarantine_storage(window, cx);
                     let busy = this.storage.busy();
                     if !busy {
                         this.storage.polling = false;
@@ -2614,6 +2764,7 @@ impl Desktop {
                         && !this.storage.saving()
                         && !this.storage.layout_saving()
                         && this.inventory.phase != ScanPhase::Saving
+                        && !this.quarantine.writing()
                         && !this.portable.writing()
                         && !matches!(this.storage.theme, ThemeState::Error(_))
                         && !matches!(this.storage.layout, LayoutState::Error(_))

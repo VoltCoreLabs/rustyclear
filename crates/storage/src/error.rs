@@ -38,6 +38,8 @@ pub enum StorageError {
     PortableStale,
     #[error("Запрос Portable отменён")]
     PortableCancelled,
+    #[error("Запрос карантина отменён")]
+    QuarantineCancelled,
 }
 
 pub(crate) fn io<T>(stage: &'static str, result: std::io::Result<T>) -> Result<T, StorageError> {

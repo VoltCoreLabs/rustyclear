@@ -17,6 +17,8 @@ mod msi;
 #[cfg(windows)]
 pub(crate) mod portable;
 #[cfg(windows)]
+pub(crate) mod quarantine;
+#[cfg(windows)]
 mod registry;
 #[cfg(windows)]
 mod relative;

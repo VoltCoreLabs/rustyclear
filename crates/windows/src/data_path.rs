@@ -55,6 +55,15 @@ pub(crate) struct ReviewFolders {
 pub(crate) fn review_folders() -> Result<ReviewFolders, DataPathError> {
     native::review_folders()
 }
+/// Fixed current-user Profile/LocalAppData metadata for the existing vault.
+/// DONT_VERIFY only; a redirected or nonordinary physical base is refused by
+/// the vault adapter, never queried for contents.
+#[cfg(windows)]
+pub(crate) fn quarantine_base_unverified(
+    checkpoint: &mut impl FnMut() -> bool,
+) -> Result<(PathBuf, PathBuf), DataPathError> {
+    native::quarantine_base_unverified(checkpoint)
+}
 /// Fixed portable exclusion/own-profile roots from Known Folder metadata only.
 /// No directory creation, existence probe or remote/redirected folder traversal.
 #[cfg(windows)]
@@ -154,6 +163,22 @@ mod native {
         known_folder(&FOLDERID_LocalAppData)
     }
 
+    pub(super) fn quarantine_base_unverified(
+        checkpoint: &mut impl FnMut() -> bool,
+    ) -> Result<(PathBuf, PathBuf), DataPathError> {
+        if !checkpoint() {
+            return Err(DataPathError::InvalidResponse);
+        }
+        let profile = unverified_path(&FOLDERID_Profile)?;
+        if !checkpoint() {
+            return Err(DataPathError::InvalidResponse);
+        }
+        let local = unverified_path(&FOLDERID_LocalAppData)?;
+        if !checkpoint() {
+            return Err(DataPathError::InvalidResponse);
+        }
+        Ok((profile, local))
+    }
     pub(super) fn program_files_x64_unverified() -> Result<PathBuf, DataPathError> {
         unverified_path(&FOLDERID_ProgramFilesX64)
     }

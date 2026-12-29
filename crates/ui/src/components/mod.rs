@@ -18,6 +18,7 @@ pub mod navigation;
 pub mod plan_review;
 pub mod portable_catalog;
 pub mod programs;
+pub mod quarantine;
 pub mod search;
 
 pub use history_detail::{

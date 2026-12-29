@@ -8,8 +8,9 @@ use windows::{
         Security::{
             ACL,
             Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
-            DACL_SECURITY_INFORMATION, GetSecurityDescriptorLength, IsValidAcl,
-            IsValidSecurityDescriptor, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+            DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl, GetSecurityDescriptorLength,
+            IsValidAcl, IsValidSecurityDescriptor, OWNER_SECURITY_INFORMATION,
+            PSECURITY_DESCRIPTOR, PSID, SE_DACL_PRESENT, SE_DACL_PROTECTED,
         },
     },
     core::HRESULT,
@@ -82,6 +83,14 @@ fn inspect_dacl_with_policy(
     writer: impl Fn(&UserSid) -> bool,
     ignore_inherit_only: bool,
 ) -> Result<(), FileSecurityError> {
+    inspect_dacl_with_mask(bytes, writer, ignore_inherit_only, MUTATING_MASK)
+}
+fn inspect_dacl_with_mask(
+    bytes: &[u8],
+    allowed: impl Fn(&UserSid) -> bool,
+    ignore_inherit_only: bool,
+    deny_mask: u32,
+) -> Result<(), FileSecurityError> {
     if bytes.len() < 8 || !matches!(bytes[0], 2 | 4) {
         return Err(FileSecurityError::UnsafeAcl);
     }
@@ -110,11 +119,11 @@ fn inspect_dacl_with_policy(
             return Err(FileSecurityError::UnsafeAcl);
         }
         let sid = crate::token_sid::decode_sid(&ace[8..]).ok_or(FileSecurityError::UnsafeAcl)?;
-        // Conservatively reject broad mutating allows even if another deny ACE
-        // appears to offset them. No attempt to claim effective access rights.
+        // Conservatively reject the configured kind of unrelated allow even
+        // if another deny ACE seems to offset it. No effective-access claim.
         if header[0] == 0
-            && mask & MUTATING_MASK != 0
-            && !writer(&sid)
+            && mask & deny_mask != 0
+            && !allowed(&sid)
             && !(ignore_inherit_only && header[1] & 8 != 0)
         {
             return Err(FileSecurityError::UnsafeAcl);
@@ -129,6 +138,15 @@ fn check_with_policy(
     owner_allowed: impl Fn(&UserSid) -> bool,
     writer: impl Fn(&UserSid) -> bool,
     ignore_inherit_only: bool,
+) -> Result<UserSid, FileSecurityError> {
+    check_with_descriptor_policy(handle, owner_allowed, writer, ignore_inherit_only, false)
+}
+fn check_with_descriptor_policy(
+    handle: HANDLE,
+    owner_allowed: impl Fn(&UserSid) -> bool,
+    allowed: impl Fn(&UserSid) -> bool,
+    ignore_inherit_only: bool,
+    confidential: bool,
 ) -> Result<UserSid, FileSecurityError> {
     let mut descriptor = Descriptor(PSECURITY_DESCRIPTOR::default());
     let mut owner = PSID::default();
@@ -180,8 +198,44 @@ fn check_with_policy(
     if !unsafe { IsValidAcl(dacl) }.as_bool() {
         return Err(FileSecurityError::UnsafeAcl);
     }
-    inspect_dacl_with_policy(&bytes[offset..offset + size], writer, ignore_inherit_only)?;
+    let ace_bytes = &bytes[offset..offset + size];
+    if confidential {
+        let mut control = 0u16;
+        let mut revision = 0u32;
+        // SAFETY: already validated owned security descriptor, initialized
+        // scalar outputs. Protected DACL is an observed prerequisite, never
+        // modify the ACL or request WRITE_DAC/WRITE_OWNER.
+        unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) }
+            .map_err(|_| FileSecurityError::UnsafeAcl)?;
+        let required = SE_DACL_PRESENT.0 | SE_DACL_PROTECTED.0;
+        if revision != 1 || control & required != required {
+            return Err(FileSecurityError::UnsafeAcl);
+        }
+        // Reject any unrelated allow, not merely mutating privileges; even
+        // inherit-only foreign grants are refused. No effective-access/crypto
+        // or protection from same-SID/admin processes is claimed.
+        inspect_dacl_with_mask(ace_bytes, allowed, false, KNOWN_FILE_RIGHTS)?;
+    } else {
+        inspect_dacl_with_policy(ace_bytes, allowed, ignore_inherit_only)?;
+    }
     Ok(actual_owner)
+}
+
+/// Only for the existing fixed per-user quarantine vault/payload. Exact
+/// owner, protected DACL, and no unrelated read/list/execute/write grant.
+/// This observes confidentiality metadata; it never creates/repairs ACLs.
+pub(crate) fn check_quarantine_confidential(
+    handle: HANDLE,
+    expected_owner: &UserSid,
+) -> Result<(), FileSecurityError> {
+    check_with_descriptor_policy(
+        handle,
+        |sid| sid == expected_owner,
+        |sid| trusted_writer(sid, expected_owner),
+        false,
+        true,
+    )
+    .map(|_| ())
 }
 
 pub(super) fn check(handle: HANDLE, expected_owner: &UserSid) -> Result<(), FileSecurityError> {
@@ -261,6 +315,32 @@ mod tests {
         bytes.extend(mask.to_le_bytes());
         bytes.extend(sid);
         bytes
+    }
+    #[test]
+    fn quarantine_rejects_unrelated_read_grant_not_only_write() {
+        let owner = UserSid::new("S-1-5-21-1".into()).expect("synthetic owner");
+        let foreign = [1, 2, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 2, 0, 0, 0];
+        let read = acl(0, 0x8000_0000, &foreign);
+        assert!(inspect_dacl_with_policy(&read, |sid| trusted_writer(sid, &owner), false).is_ok());
+        assert!(
+            inspect_dacl_with_mask(
+                &read,
+                |sid| trusted_writer(sid, &owner),
+                false,
+                KNOWN_FILE_RIGHTS
+            )
+            .is_err()
+        );
+        let system = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+        assert!(
+            inspect_dacl_with_mask(
+                &acl(0, 1, &system),
+                |sid| trusted_writer(sid, &owner),
+                false,
+                KNOWN_FILE_RIGHTS
+            )
+            .is_ok()
+        );
     }
     #[test]
     fn protected_install_does_not_trust_current_user_or_nonprivileged_writer() {

@@ -33,6 +33,7 @@ pub(super) fn render(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
             }
             Page::Programs => screens::programs(desktop, window, palette, cx),
             Page::Portable => screens::portable(desktop, palette, cx),
+            Page::Quarantine => screens::quarantine(desktop, palette, cx),
             Page::History => screens::history(desktop, palette, cx),
             Page::Settings => screens::settings(desktop, palette, cx),
         }
@@ -90,6 +91,7 @@ pub(super) fn render(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                                 !rules_active
                                     && desktop.page != Page::Programs
                                     && desktop.page != Page::Portable
+                                    && desktop.page != Page::Quarantine
                                     && (desktop.page != Page::History
                                         || desktop.history.detail_id.is_some()),
                                 |this| this.overflow_y_scroll(),
@@ -104,6 +106,7 @@ pub(super) fn render(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                                 rules_active
                                     || desktop.page == Page::Programs
                                     || desktop.page == Page::Portable
+                                    || desktop.page == Page::Quarantine
                                     || (desktop.page == Page::History
                                         && desktop.history.detail_id.is_none()),
                                 |this| this.flex().flex_col().overflow_hidden(),
