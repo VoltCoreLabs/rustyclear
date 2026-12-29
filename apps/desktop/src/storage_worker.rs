@@ -18,6 +18,7 @@ use crate::{
     history_state::{HistoryCompletion, HistoryRequest},
     inventory::{CommitRequest, CommitResult, query::IndexedApplication},
     local_rules::{RuleCompletion, RuleEvaluationState, RuleFailure, RuleJob},
+    portable::{PortableStorageCompletion, PortableStorageJob},
     review::{ReviewCompletion, ReviewRequest},
 };
 use rustyclear_domain::ThemePreference;
@@ -138,6 +139,7 @@ enum Request {
     Review(ReviewRequest),
     History(HistoryRequest),
     Evidence(Box<EvidenceStorageJob>),
+    Portable(Box<PortableStorageJob>),
 }
 
 #[derive(Clone, Copy)]
@@ -150,6 +152,7 @@ enum InFlight {
     Review(u64),
     History(HistoryRequest),
     Evidence(EvidenceStorageKind),
+    Portable(u64),
 }
 
 impl Request {
@@ -163,6 +166,7 @@ impl Request {
             Self::Review(request) => InFlight::Review(request.sequence),
             Self::History(request) => InFlight::History(*request),
             Self::Evidence(request) => InFlight::Evidence(request.kind()),
+            Self::Portable(request) => InFlight::Portable(request.generation),
         }
     }
 }
@@ -185,6 +189,7 @@ enum Outcome {
     Review(Box<ReviewCompletion>),
     History(Box<HistoryCompletion>),
     Evidence(Box<EvidenceStorageCompletion>),
+    Portable(Box<PortableStorageCompletion>),
 }
 
 struct Worker {
@@ -251,6 +256,9 @@ impl Worker {
                                     .map_err(|error| error.to_string())
                             }),
                         }),
+                        Request::Portable(request) => {
+                            Outcome::Portable(Box::new(request.run(opened)))
+                        }
                         Request::Evidence(request) => {
                             Outcome::Evidence(Box::new(request.run(opened)))
                         }
@@ -337,6 +345,8 @@ pub(super) struct StorageState {
     pub history_result: Option<HistoryCompletion>,
     evidence_queued: Option<Box<EvidenceStorageJob>>,
     pub evidence_result: Option<EvidenceStorageCompletion>,
+    portable_queued: Option<Box<PortableStorageJob>>,
+    pub portable_result: Option<PortableStorageCompletion>,
     refresh_queued: bool,
     desired_theme: Option<Request>,
     theme_generation: u64,
@@ -367,6 +377,8 @@ impl StorageState {
             history_result: None,
             evidence_queued: None,
             evidence_result: None,
+            portable_queued: None,
+            portable_result: None,
             refresh_queued: false,
             desired_theme: None,
             theme_generation: 0,
@@ -500,6 +512,18 @@ impl StorageState {
         self.pump();
     }
 
+    pub fn queue_portable(&mut self, job: PortableStorageJob) {
+        if self.portable_queued.is_some() || matches!(self.in_flight, Some(InFlight::Portable(_))) {
+            self.portable_result = Some(PortableStorageCompletion::failed(
+                job.generation,
+                WORKER_ERROR,
+            ));
+            return;
+        }
+        self.portable_queued = Some(Box::new(job));
+        self.pump();
+    }
+
     pub fn busy(&self) -> bool {
         self.in_flight.is_some()
     }
@@ -583,6 +607,7 @@ impl StorageState {
             Outcome::Review(result) => self.review_result = Some(*result),
             Outcome::History(result) => self.history_result = Some(*result),
             Outcome::Evidence(result) => self.evidence_result = Some(*result),
+            Outcome::Portable(result) => self.portable_result = Some(*result),
             Outcome::Saved { generation, result } => {
                 if generation != self.theme_generation {
                     return;
@@ -617,6 +642,8 @@ impl StorageState {
             Request::Review(request)
         } else if let Some(request) = self.evidence_queued.take() {
             Request::Evidence(request)
+        } else if let Some(request) = self.portable_queued.take() {
+            Request::Portable(request)
         } else if let Some(request) = self.history_queued.take() {
             Request::History(request)
         } else if std::mem::take(&mut self.refresh_queued) {
@@ -694,6 +721,18 @@ impl StorageState {
             });
         if let Some(kind) = pending_evidence {
             self.evidence_result = Some(kind.failed());
+        }
+        let pending_portable =
+            self.portable_queued
+                .take()
+                .map(|job| job.generation)
+                .or(match in_flight {
+                    Some(InFlight::Portable(generation)) => Some(generation),
+                    _ => None,
+                });
+        if let Some(generation) = pending_portable {
+            self.portable_result =
+                Some(PortableStorageCompletion::failed(generation, WORKER_ERROR));
         }
         self.refresh_queued = false;
         self.desired_theme = None;

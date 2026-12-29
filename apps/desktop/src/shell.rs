@@ -16,7 +16,7 @@ use rustyclear_windows::window_geometry::{
 
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 
-fn own_hwnd(window: &Window) -> Option<NonZeroIsize> {
+pub(crate) fn own_hwnd(window: &Window) -> Option<NonZeroIsize> {
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
         RawWindowHandle::Win32(handle) => Some(handle.hwnd),
         _ => None,

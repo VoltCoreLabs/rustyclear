@@ -1,6 +1,7 @@
 //! Documented user-mode NtCreateFile existing-only, single relative component
-//! opens. Metadata by default; only the private exact consented .lnk proof
-//! capability reads bounded data, never unrelated content. No create, overwrite,
+//! opens. Metadata by default; only private exact consented .lnk proof and
+//! Portable EXE header capabilities read bounded data, never unrelated content.
+//! No create, overwrite,
 //! delete, write, execute, DOS descendant fallback or raw persistence. Directory
 //! list access follows observed type/identity. Known recall/offline flags are
 //! rejected; this is not an absolute guarantee against filesystem virtualization.
@@ -81,6 +82,7 @@ enum Access {
     Traverse,
     List,
     ShortcutRead,
+    PortableHeaderRead,
 }
 fn open_native(
     parent: HANDLE,
@@ -123,9 +125,10 @@ fn open_native(
             Access::Traverse => FILE_TRAVERSE,
             Access::List => FILE_TRAVERSE | FILE_LIST_DIRECTORY,
             Access::ShortcutRead => 0x1, // FILE_READ_DATA on independently observed .lnk
+            Access::PortableHeaderRead => 0x1, // exact separately consented EXE header
         };
     let sharing = match access {
-        Access::ShortcutRead => 0x1,
+        Access::ShortcutRead | Access::PortableHeaderRead => 0x1,
         _ => SHARE_READ_WRITE_NO_DELETE,
     };
     // SAFETY: documented NtCreateFile existing-only, type-neutral FILE_OPEN_REPARSE_POINT,
@@ -396,6 +399,131 @@ pub(super) fn observed_child(
     Some(list)
 }
 
+/// Portable: exact user-selected one literal file leaf, metadata-only,
+/// beneath its retained already qualified parent. Never enumerate siblings.
+pub(super) fn portable_file(
+    parent: &HeldPath,
+    path: &Path,
+    mut checkpoint: impl FnMut() -> bool,
+) -> Option<HeldPath> {
+    if !checkpoint() || path.parent()? != parent.path.as_path() {
+        return None;
+    }
+    let name: Vec<_> = path.file_name()?.encode_wide().collect();
+    open_relative(
+        parent,
+        &name,
+        path.to_path_buf(),
+        false,
+        Access::Metadata,
+        false,
+        None,
+    )
+}
+/// Portable: LIST rights only on the already selected directory, after its
+/// physical identity and current-owner ACL passed. No child directory listing.
+pub(super) fn portable_list(
+    parent: &HeldPath,
+    selected: &HeldPath,
+    expected: Stamp,
+    mut checkpoint: impl FnMut() -> bool,
+) -> Option<HeldPath> {
+    if !checkpoint()
+        || expected.attributes & 4 != 0
+        || selected.path.parent()? != parent.path.as_path()
+        || recheck(selected, true)? != expected
+    {
+        return None;
+    }
+    let name: Vec<_> = selected.path.file_name()?.encode_wide().collect();
+    let list = open_relative(
+        parent,
+        &name,
+        selected.path.clone(),
+        true,
+        Access::List,
+        false,
+        Some(expected.identity.file_id),
+    )?;
+    (recheck(&list, true)? == expected).then_some(list)
+}
+/// Portable: one already enumerated immediate child metadata handle only.
+pub(super) fn portable_child(
+    parent: &HeldPath,
+    name: &[u16],
+    path: PathBuf,
+    directory: bool,
+    expected: [u8; 16],
+    mut checkpoint: impl FnMut() -> bool,
+) -> Option<HeldPath> {
+    if !checkpoint() || path.parent()? != parent.path.as_path() {
+        return None;
+    }
+    open_relative(
+        parent,
+        name,
+        path,
+        directory,
+        Access::Metadata,
+        false,
+        Some(expected),
+    )
+}
+/// Exact selected, separately consented ordinary EXE header read. No general
+/// File handle escapes; no arbitrary payload, resource, signature or loader.
+pub(super) fn portable_header(
+    parent: &HeldPath,
+    selected: &HeldPath,
+    expected: Stamp,
+    owner: &rustyclear_domain::UserSid,
+    mut checkpoint: impl FnMut() -> bool,
+) -> Option<Result<rustyclear_domain::Architecture, crate::metadata::MetadataError>> {
+    if !checkpoint()
+        || expected.links != 1
+        || expected.logical == 0
+        || expected.logical > 512 * 1024 * 1024
+        || expected.attributes & 4 != 0
+        || selected.path.parent()? != parent.path.as_path()
+        || recheck(selected, false)? != expected
+        || !selected
+            .path
+            .extension()
+            .and_then(|part| part.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        return None;
+    }
+    let name: Vec<_> = selected.path.file_name()?.encode_wide().collect();
+    let mut entry = open_relative(
+        parent,
+        &name,
+        selected.path.clone(),
+        false,
+        Access::PortableHeaderRead,
+        false,
+        Some(expected.identity.file_id),
+    )?;
+    if !checkpoint() || recheck(&entry, false)? != expected {
+        return None;
+    }
+    if crate::security::acl::selected_candidate_owner(
+        HANDLE(entry.file.as_raw_handle()),
+        Some(owner),
+    )
+    .as_ref()
+        != Ok(owner)
+        || !checkpoint()
+        || recheck(&entry, false)? != expected
+    {
+        return None;
+    }
+    let result = crate::metadata::inspect_portable_header(&mut entry.file, expected.logical);
+    if !checkpoint() || recheck(&entry, false)? != expected || recheck(selected, false)? != expected
+    {
+        return None;
+    }
+    Some(result)
+}
 /// Exact independently declared file under the already held selected root.
 /// Metadata-only single relative opens, no parent listing or sibling probes.
 /// The final 128-bit FileID must match the current F03 executable hint.

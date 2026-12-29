@@ -55,6 +55,21 @@ pub(crate) struct ReviewFolders {
 pub(crate) fn review_folders() -> Result<ReviewFolders, DataPathError> {
     native::review_folders()
 }
+/// Fixed portable exclusion/own-profile roots from Known Folder metadata only.
+/// No directory creation, existence probe or remote/redirected folder traversal.
+#[cfg(windows)]
+pub(crate) struct PortableFolders {
+    pub review: ReviewFolders,
+    pub profiles: PathBuf,
+    pub low: PathBuf,
+    pub blocked: Vec<PathBuf>,
+}
+#[cfg(windows)]
+pub(crate) fn portable_folders(
+    checkpoint: &mut impl FnMut() -> bool,
+) -> Result<PortableFolders, DataPathError> {
+    native::portable_folders(checkpoint)
+}
 #[cfg(windows)]
 pub(crate) struct SupplementalFolder {
     pub path: PathBuf,
@@ -86,17 +101,20 @@ pub(crate) fn program_files_x64_unverified() -> Result<PathBuf, DataPathError> {
 }
 #[cfg(windows)]
 mod native {
-    use super::{DataPathError, PathBuf, ReviewFolders, SupplementalFolder};
+    use super::{DataPathError, PathBuf, PortableFolders, ReviewFolders, SupplementalFolder};
     use std::{ffi::OsString, os::windows::ffi::OsStringExt};
     use windows::Win32::{
         Foundation::HANDLE,
         System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
         UI::Shell::{
-            FOLDERID_CommonStartMenu, FOLDERID_Desktop, FOLDERID_LocalAppData,
-            FOLDERID_LocalAppDataLow, FOLDERID_Profile, FOLDERID_ProgramData,
-            FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX64, FOLDERID_ProgramFilesX86,
-            FOLDERID_Public, FOLDERID_PublicDesktop, FOLDERID_RoamingAppData, FOLDERID_StartMenu,
-            FOLDERID_Windows, KF_FLAG_DONT_VERIFY,
+            FOLDERID_CommonStartMenu, FOLDERID_Contacts, FOLDERID_Desktop, FOLDERID_Documents,
+            FOLDERID_Downloads, FOLDERID_Favorites, FOLDERID_Links, FOLDERID_LocalAppData,
+            FOLDERID_LocalAppDataLow, FOLDERID_Music, FOLDERID_OneDrive, FOLDERID_Pictures,
+            FOLDERID_Profile, FOLDERID_ProgramData, FOLDERID_ProgramFiles,
+            FOLDERID_ProgramFilesX64, FOLDERID_ProgramFilesX86, FOLDERID_Public,
+            FOLDERID_PublicDesktop, FOLDERID_RoamingAppData, FOLDERID_SavedGames,
+            FOLDERID_StartMenu, FOLDERID_UserProfiles, FOLDERID_Videos, FOLDERID_Windows,
+            KF_FLAG_DONT_VERIFY,
         },
     };
     use windows::core::{GUID, HRESULT, PWSTR};
@@ -178,6 +196,66 @@ mod native {
         })
     }
 
+    pub(super) fn portable_folders(
+        checkpoint: &mut impl FnMut() -> bool,
+    ) -> Result<PortableFolders, DataPathError> {
+        let mut query = |id: &GUID| {
+            if !checkpoint() {
+                return Err(DataPathError::InvalidResponse);
+            }
+            let result = unverified_path(id);
+            if !checkpoint() {
+                return Err(DataPathError::InvalidResponse);
+            }
+            result
+        };
+        let review = ReviewFolders {
+            profile: query(&FOLDERID_Profile)?,
+            local: query(&FOLDERID_LocalAppData)?,
+            roaming: query(&FOLDERID_RoamingAppData)?,
+            protected: vec![
+                query(&FOLDERID_Windows)?,
+                query(&FOLDERID_ProgramFiles)?,
+                query(&FOLDERID_ProgramFilesX86)?,
+                query(&FOLDERID_ProgramData)?,
+            ],
+        };
+        let profiles = query(&FOLDERID_UserProfiles)?;
+        let low = query(&FOLDERID_LocalAppDataLow)?;
+        let mut blocked = Vec::new();
+        // These are exclusion names only, never opened as personal sources.
+        // Query fixed DONT_VERIFY metadata even when redirected/network paths
+        // exist; the portable policy compares strings and never browses them.
+        for id in [
+            &FOLDERID_Public,
+            &FOLDERID_ProgramFilesX64,
+            &FOLDERID_Desktop,
+            &FOLDERID_Documents,
+            &FOLDERID_Downloads,
+            &FOLDERID_Pictures,
+            &FOLDERID_Music,
+            &FOLDERID_Videos,
+            &FOLDERID_SavedGames,
+            &FOLDERID_Contacts,
+            &FOLDERID_Favorites,
+            &FOLDERID_Links,
+            &FOLDERID_StartMenu,
+            &FOLDERID_CommonStartMenu,
+        ] {
+            blocked.push(query(id)?);
+        }
+        // OneDrive is optional on supported Windows. Its ordinary namespace
+        // is independently denied even when not registered.
+        if let Ok(path) = query(&FOLDERID_OneDrive) {
+            blocked.push(path);
+        }
+        Ok(PortableFolders {
+            review,
+            profiles,
+            low,
+            blocked,
+        })
+    }
     pub(super) fn supplemental_folders() -> [Result<SupplementalFolder, DataPathError>; 4] {
         use rustyclear_domain::EvidenceShortcutSource as S;
         [

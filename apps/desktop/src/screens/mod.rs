@@ -3,6 +3,7 @@ mod history;
 mod loaded_scope;
 mod local_rules;
 mod overview;
+mod portable;
 mod programs;
 mod review;
 mod settings;
@@ -17,6 +18,7 @@ pub(super) use history::history;
 pub(super) use loaded_scope::loaded_scope;
 pub(super) use local_rules::rules_screen;
 pub(super) use overview::overview;
+pub(super) use portable::portable;
 pub(super) use programs::programs;
 pub(super) use settings::settings;
 

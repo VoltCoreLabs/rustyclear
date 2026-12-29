@@ -8,6 +8,7 @@ pub mod evidence;
 pub mod helper;
 mod host;
 pub mod metadata;
+pub mod portable;
 mod query_clipboard;
 pub mod security;
 mod storage_guard;

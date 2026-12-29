@@ -54,7 +54,7 @@ struct Pe<'a, R> {
     executable: bool,
 }
 impl<'a, R: Read + Seek> Pe<'a, R> {
-    fn open(file: &'a mut R, len: u64) -> Result<Self, E> {
+    fn open(file: &'a mut R, len: u64, read_certificate: bool) -> Result<Self, E> {
         if len > 512 * 1024 * 1024 {
             return Err(E::Limit);
         }
@@ -112,7 +112,7 @@ impl<'a, R: Read + Seek> Pe<'a, R> {
             }
         };
         let resource = directory(2)?;
-        let signature = if directories <= 4 {
+        let signature = if !read_certificate || directories <= 4 {
             EmbeddedSignature::Unknown
         } else {
             match directory(4)? {
@@ -478,24 +478,37 @@ pub(super) fn read_pe_icon<R: Read + Seek>(
     len: u64,
     index: i32,
 ) -> Result<Option<Pixels>, E> {
-    Pe::open(file, len)?.icon(index)
+    Pe::open(file, len, true)?.icon(index)
 }
 #[cfg(windows)]
 pub(super) fn read_executable_header<R: Read + Seek>(
     file: &mut R,
     len: u64,
 ) -> Result<(Architecture, EmbeddedSignature), E> {
-    let pe = Pe::open(file, len)?;
+    let pe = Pe::open(file, len, true)?;
     if !pe.executable {
         return Err(E::MalformedPe);
     }
     Ok((pe.architecture, pe.signature))
 }
+/// Explicit Portable architecture-only header inspection. No certificate bytes,
+/// resources, version, icon or executable mapping; prior PE callers unchanged.
+#[cfg(windows)]
+pub(super) fn read_portable_architecture<R: Read + Seek>(
+    file: &mut R,
+    len: u64,
+) -> Result<Architecture, E> {
+    let pe = Pe::open(file, len, false)?;
+    if !pe.executable {
+        return Err(E::MalformedPe);
+    }
+    Ok(pe.architecture)
+}
 pub(super) fn read_pe<R: Read + Seek>(
     file: &mut R,
     len: u64,
 ) -> Result<(Architecture, EmbeddedSignature, Option<String>), E> {
-    let mut pe = Pe::open(file, len)?;
+    let mut pe = Pe::open(file, len, true)?;
     if !pe.executable {
         return Err(E::MalformedPe);
     }
@@ -533,6 +546,51 @@ pub(super) fn read_ico<R: Read + Seek>(file: &mut R, len: u64) -> Result<Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn portable_architecture_reads_no_certificate_payload() {
+        struct HeaderOnly(Cursor<Vec<u8>>);
+        impl Read for HeaderOnly {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0.position().saturating_add(buf.len() as u64) > 280 {
+                    return Err(std::io::Error::other("fixture non-header read"));
+                }
+                self.0.read(buf)
+            }
+        }
+        impl Seek for HeaderOnly {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                let offset = self.0.seek(pos)?;
+                if offset > 280 {
+                    return Err(std::io::Error::other("fixture non-header seek"));
+                }
+                Ok(offset)
+            }
+        }
+        let mut bytes = vec![0u8; 512];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[60..64].copy_from_slice(&64u32.to_le_bytes());
+        bytes[64..68].copy_from_slice(b"PE\0\0");
+        bytes[68..70].copy_from_slice(&0x8664u16.to_le_bytes());
+        bytes[70..72].copy_from_slice(&1u16.to_le_bytes());
+        bytes[84..86].copy_from_slice(&152u16.to_le_bytes());
+        bytes[86..88].copy_from_slice(&2u16.to_le_bytes());
+        bytes[88..90].copy_from_slice(&0x20bu16.to_le_bytes());
+        bytes[104..108].copy_from_slice(&0x1000u32.to_le_bytes());
+        bytes[196..200].copy_from_slice(&5u32.to_le_bytes());
+        bytes[232..236].copy_from_slice(&400u32.to_le_bytes());
+        bytes[236..240].copy_from_slice(&8u32.to_le_bytes());
+        bytes[252..256].copy_from_slice(&0x1000u32.to_le_bytes());
+        bytes[256..260].copy_from_slice(&64u32.to_le_bytes());
+        bytes[260..264].copy_from_slice(&320u32.to_le_bytes());
+        bytes[276..280].copy_from_slice(&0x20000020u32.to_le_bytes());
+        let len = bytes.len() as u64;
+        assert_eq!(
+            read_portable_architecture(&mut HeaderOnly(Cursor::new(bytes.clone())), len),
+            Ok(Architecture::X64)
+        );
+        assert!(read_executable_header(&mut HeaderOnly(Cursor::new(bytes)), len).is_err());
+    }
     #[test]
     fn synthetic_ico_decodes_exact_bgra_and_rejects_mismatched_dimensions() {
         use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};

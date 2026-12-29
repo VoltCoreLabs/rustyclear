@@ -27,6 +27,15 @@ pub(crate) fn inspect_executable_header(
 ) -> Result<(Architecture, EmbeddedSignature), MetadataError> {
     pe::read_executable_header(file, len)
 }
+/// Only used with the independently qualified exact selected Portable EXE,
+/// after the user separately enables its bounded header inspection.
+#[cfg(windows)]
+pub(crate) fn inspect_portable_header(
+    file: &mut std::fs::File,
+    len: u64,
+) -> Result<Architecture, MetadataError> {
+    pe::read_portable_architecture(file, len)
+}
 #[cfg(windows)]
 pub(crate) fn verify_held_executable_signature(
     file: &std::fs::File,

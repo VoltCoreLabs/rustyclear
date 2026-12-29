@@ -129,7 +129,7 @@ fn record<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
         shortcut_proof: None,
     })
 }
-fn next_entries(
+pub(super) fn next_entries(
     dir: &HeldPath,
     first: bool,
     words: &mut [u64],

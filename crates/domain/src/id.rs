@@ -60,6 +60,7 @@ id!(ObjectId);
 id!(CandidateId);
 id!(EvidenceScanId);
 id!(RuleId);
+id!(PortableEntryId);
 id!(QuarantineId);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

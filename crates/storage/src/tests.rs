@@ -1959,7 +1959,7 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
         schema::configure(&connection).expect("fixture config");
         connection
             .execute_batch(
-                "DROP TABLE evidence_msi_service_relations; DROP TABLE evidence_msi_service_nodes; DROP TABLE evidence_msi_service_scan_modes; DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes;
+                "DROP TABLE portable_entries; DROP TABLE evidence_msi_service_relations; DROP TABLE evidence_msi_service_nodes; DROP TABLE evidence_msi_service_scan_modes; DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes;
              DROP TABLE evidence_object_origins;
              DROP TABLE evidence_origin_coverage; DROP TABLE evidence_scan_modes;
              DROP INDEX evidence_scan_history;
@@ -2191,7 +2191,7 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
     {
         let connection = Connection::open(&path).expect("isolated v8 fixture");
         schema::configure(&connection).expect("fixture config");
-        connection.execute_batch("DROP TABLE evidence_msi_service_relations; DROP TABLE evidence_msi_service_nodes; DROP TABLE evidence_msi_service_scan_modes; DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes; DROP TABLE evidence_object_origins; DROP TABLE evidence_origin_coverage; DROP TABLE evidence_scan_modes; PRAGMA user_version=8;").expect("construct v8 fixture");
+        connection.execute_batch("DROP TABLE portable_entries; DROP TABLE evidence_msi_service_relations; DROP TABLE evidence_msi_service_nodes; DROP TABLE evidence_msi_service_scan_modes; DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes; DROP TABLE evidence_object_origins; DROP TABLE evidence_origin_coverage; DROP TABLE evidence_scan_modes; PRAGMA user_version=8;").expect("construct v8 fixture");
     }
     let mut db = store(&dir).expect("migrate v8 with real graph");
     let legacy_graph = db
@@ -2669,7 +2669,7 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
     {
         let connection = Connection::open(&path).expect("isolated v9 fixture");
         schema::configure(&connection).expect("fixture config");
-        connection.execute_batch("DROP TABLE evidence_msi_service_relations; DROP TABLE evidence_msi_service_nodes; DROP TABLE evidence_msi_service_scan_modes; DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes; PRAGMA user_version=9;").expect("construct v9 file fixture");
+        connection.execute_batch("DROP TABLE portable_entries; DROP TABLE evidence_msi_service_relations; DROP TABLE evidence_msi_service_nodes; DROP TABLE evidence_msi_service_scan_modes; DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes; PRAGMA user_version=9;").expect("construct v9 file fixture");
     }
     let mut db = store(&dir).expect("migrate v9 graph to v10");
     let legacy_file = db
@@ -2836,7 +2836,7 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
     {
         let connection = Connection::open(&path).expect("isolated v10 fixture");
         schema::configure(&connection).expect("fixture config");
-        connection.execute_batch("DROP TABLE evidence_msi_service_relations; DROP TABLE evidence_msi_service_nodes; DROP TABLE evidence_msi_service_scan_modes; DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; PRAGMA user_version=10;").expect("construct v10 fixture");
+        connection.execute_batch("DROP TABLE portable_entries; DROP TABLE evidence_msi_service_relations; DROP TABLE evidence_msi_service_nodes; DROP TABLE evidence_msi_service_scan_modes; DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; PRAGMA user_version=10;").expect("construct v10 fixture");
     }
     let mut db = store(&dir).expect("migrate v10 graph to v11");
     let old = db
@@ -3313,7 +3313,7 @@ fn v11_msi_components_bind_current_primary_and_distinct_registered_clients() {
         let connection = rusqlite::Connection::open(dir.path().join("state.sqlite3"))
             .expect("isolated v11 fixture");
         schema::configure(&connection).expect("fixture config");
-        connection.execute_batch("DROP TABLE evidence_msi_service_relations; DROP TABLE evidence_msi_service_nodes; DROP TABLE evidence_msi_service_scan_modes; DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; PRAGMA user_version=11;").expect("construct v11 fixture");
+        connection.execute_batch("DROP TABLE portable_entries; DROP TABLE evidence_msi_service_relations; DROP TABLE evidence_msi_service_nodes; DROP TABLE evidence_msi_service_scan_modes; DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; PRAGMA user_version=11;").expect("construct v11 fixture");
     }
     let mut db = store(&dir).expect("v11 graph migrates to v12");
     let previous = db
@@ -3487,7 +3487,7 @@ fn v11_msi_components_bind_current_primary_and_distinct_registered_clients() {
         let connection = rusqlite::Connection::open(dir.path().join("state.sqlite3"))
             .expect("isolated v12 fixture");
         schema::configure(&connection).expect("fixture config");
-        connection.execute_batch("DROP TABLE evidence_msi_service_relations; DROP TABLE evidence_msi_service_nodes; DROP TABLE evidence_msi_service_scan_modes; DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; PRAGMA user_version=12;").expect("construct exact v12 fixture");
+        connection.execute_batch("DROP TABLE portable_entries; DROP TABLE evidence_msi_service_relations; DROP TABLE evidence_msi_service_nodes; DROP TABLE evidence_msi_service_scan_modes; DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; PRAGMA user_version=12;").expect("construct exact v12 fixture");
     }
     let mut db = store(&dir).expect("v12 graph to v13");
     assert!(db.rule_evaluation(id).expect("legacy").is_none());
@@ -3772,7 +3772,7 @@ fn v11_msi_components_bind_current_primary_and_distinct_registered_clients() {
         let connection = rusqlite::Connection::open(dir.path().join("state.sqlite3"))
             .expect("isolated v13 fixture");
         schema::configure(&connection).expect("fixture config");
-        connection.execute_batch("DROP TABLE evidence_msi_service_relations; DROP TABLE evidence_msi_service_nodes; DROP TABLE evidence_msi_service_scan_modes; PRAGMA user_version=13;").expect("exact v13 fixture");
+        connection.execute_batch("DROP TABLE portable_entries; DROP TABLE evidence_msi_service_relations; DROP TABLE evidence_msi_service_nodes; DROP TABLE evidence_msi_service_scan_modes; PRAGMA user_version=13;").expect("exact v13 fixture");
     }
     let mut db = store(&dir).expect("v13 nonempty rule and graph to v14");
     let historical = db
@@ -3965,4 +3965,220 @@ fn v11_msi_components_bind_current_primary_and_distinct_registered_clients() {
     assert_eq!(page.rows.len(), 2);
     assert_eq!(page.rows[1].candidate.ownership, Ownership::Unknown);
     assert!(db.snapshot().expect("metadata only").history.is_empty());
+    drop(db);
+    {
+        let conn = rusqlite::Connection::open(dir.path().join("state.sqlite3"))
+            .expect("isolated v14 fixture");
+        schema::configure(&conn).expect("fixture config");
+        conn.execute_batch("DROP TABLE portable_entries; PRAGMA user_version=14;")
+            .expect("construct exact nonempty v14");
+    }
+    let db = store(&dir).expect("v14 to v15 with no invented portable records");
+    assert!(
+        db.portable_catalog()
+            .expect("fresh manual catalogue")
+            .is_empty()
+    );
+    assert!(
+        db.evidence_scan_page(service_id, 0, 2)
+            .expect("old service graph")
+            .header
+            .msi_services
+            .expect("preserved service evidence")
+            == service
+    );
+    assert_eq!(
+        db.rule_detail(rule_id)
+            .expect("preserved rule history")
+            .generation,
+        6
+    );
+    assert!(db.snapshot().expect("metadata only").history.is_empty());
+}
+
+#[test]
+fn portable_catalogue_is_manual_cas_metadata_only_with_stale_physical_identity() {
+    use crate::PortableRefreshResult;
+    use rustyclear_domain::*;
+    use std::sync::atomic::AtomicBool;
+    let dir = fixture();
+    let mut db = store(&dir).expect("portable local fixture");
+    let text =
+        |value: &str| WindowsText::new(value.encode_utf16().collect()).expect("synthetic path");
+    let folder = PortableObservation {
+        selection: PortableSelection {
+            kind: PortableTargetKind::Folder,
+            path: text(r"D:\Portable\Fixture"),
+            inspect_pe: false,
+        },
+        identity: FileIdentity {
+            volume_serial: 3,
+            file_id: [1; 16],
+        },
+        last_write: 7,
+        observed_at: time(1000),
+        coverage: PortableCoverage {
+            status: PortableCoverageStatus::Partial,
+            entries_seen: 3,
+            files: 1,
+            directories: 1,
+            skipped: 1,
+            unique_files: 1,
+            hardlinked_entries: 1,
+            unknown_size_files: 1,
+            issues: 1,
+            logical_bytes: 128,
+            allocated_bytes: 4096,
+        },
+        pe: PortablePeStatus::NotRequested,
+    };
+    let entry = db
+        .add_portable_observation_at(&folder, time(1001))
+        .expect("explicit folder preview saved");
+    assert_eq!(entry.revision, 1);
+    assert!(
+        db.add_portable_observation_at(&folder, time(1001)).is_err(),
+        "same physical reference is not duplicated"
+    );
+    let mut alias = folder.clone();
+    alias.selection.path = text(r"d:\portable\fixture");
+    alias.identity.file_id = [9; 16];
+    assert!(
+        db.add_portable_observation_at(&alias, time(1001)).is_err(),
+        "case alias conflicting identity cannot silently remap"
+    );
+    alias.selection.path = text(r"D:\Portable\Other");
+    alias.identity = folder.identity;
+    assert!(
+        db.add_portable_observation_at(&alias, time(1001)).is_err(),
+        "physical identity at another path not merged"
+    );
+    alias.identity.file_id = [9; 16];
+    assert!(matches!(
+        db.add_portable_observation_at(&alias, time(301001)),
+        Err(StorageError::PortableStale)
+    ));
+    assert!(matches!(
+        db.add_portable_observation(&alias, std::time::Instant::now(), &AtomicBool::new(true)),
+        Err(StorageError::PortableCancelled)
+    ));
+    assert!(matches!(
+        db.add_portable_observation(&alias, std::time::Instant::now(), &AtomicBool::new(false)),
+        Err(StorageError::PortableStale)
+    ));
+    let exe = PortableObservation {
+        selection: PortableSelection {
+            kind: PortableTargetKind::Executable,
+            path: text(r"D:\Portable\Fixture\agent.exe"),
+            inspect_pe: false,
+        },
+        identity: FileIdentity {
+            volume_serial: 3,
+            file_id: [2; 16],
+        },
+        last_write: 8,
+        observed_at: time(1002),
+        coverage: PortableCoverage {
+            status: PortableCoverageStatus::Complete,
+            entries_seen: 1,
+            files: 1,
+            directories: 0,
+            skipped: 0,
+            unique_files: 1,
+            hardlinked_entries: 0,
+            unknown_size_files: 0,
+            issues: 0,
+            logical_bytes: 256,
+            allocated_bytes: 4096,
+        },
+        pe: PortablePeStatus::NotRequested,
+    };
+    let executable = db
+        .add_portable_observation_at(&exe, time(1003))
+        .expect("separate user-added exact exe");
+    let mut renewed = exe.clone();
+    renewed.selection.inspect_pe = true;
+    renewed.pe = PortablePeStatus::Observed(Architecture::X64);
+    renewed.observed_at = time(1004);
+    let current = db
+        .refresh_portable_entry_at(
+            executable.id,
+            1,
+            PortableRefreshResult::Observed(renewed.clone()),
+            time(1004),
+        )
+        .expect("explicit new PE consent same identity");
+    assert_eq!(current.revision, 2);
+    assert!(current.observation == renewed);
+    let stale = db
+        .refresh_portable_entry_at(
+            executable.id,
+            2,
+            PortableRefreshResult::Failed {
+                reason: PortableObserveError::Changed,
+                checked_at: time(1005),
+            },
+            time(1005),
+        )
+        .expect("actual changed check keeps old metadata");
+    assert_eq!(stale.latest_failure, Some(PortableObserveError::Changed));
+    assert!(stale.observation == renewed);
+    renewed.identity.file_id = [3; 16];
+    renewed.observed_at = time(1006);
+    assert!(matches!(
+        db.refresh_portable_entry_at(
+            executable.id,
+            3,
+            PortableRefreshResult::Observed(renewed.clone()),
+            time(1006)
+        ),
+        Err(StorageError::PortableStale)
+    ));
+    assert!(matches!(
+        db.refresh_portable_entry_at(
+            executable.id,
+            2,
+            PortableRefreshResult::Failed {
+                reason: PortableObserveError::Missing,
+                checked_at: time(1006)
+            },
+            time(1006)
+        ),
+        Err(StorageError::PortableStale)
+    ));
+    renewed.identity = exe.identity;
+    renewed.selection.inspect_pe = false;
+    renewed.pe = PortablePeStatus::NotRequested;
+    renewed.observed_at = time(1007);
+    let current = db
+        .refresh_portable_entry_at(
+            executable.id,
+            3,
+            PortableRefreshResult::Observed(renewed.clone()),
+            time(1007),
+        )
+        .expect("same identity verified; PE off this read");
+    assert_eq!((current.revision, current.latest_failure), (4, None));
+    assert!(current.observation == renewed);
+    assert!(
+        db.forget_portable(executable.id, 3, &AtomicBool::new(false))
+            .is_err()
+    );
+    assert!(matches!(
+        db.forget_portable(executable.id, 4, &AtomicBool::new(true)),
+        Err(StorageError::PortableCancelled)
+    ));
+    db.forget_portable(executable.id, 4, &AtomicBool::new(false))
+        .expect("forget DB row only");
+    drop(db);
+    let db = store(&dir).expect("reopen manual catalogue");
+    let actual = db.portable_catalog().expect("catalogue");
+    assert_eq!(actual.len(), 1);
+    assert!(actual[0] == entry);
+    assert!(db.snapshot().expect("no operations").history.is_empty());
+    let applications: i64 = db
+        .connection
+        .query_row("SELECT COUNT(*) FROM applications", [], |row| row.get(0))
+        .expect("installed inventory");
+    assert_eq!(applications, 0);
 }

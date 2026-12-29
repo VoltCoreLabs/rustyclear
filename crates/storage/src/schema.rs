@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior, limits::Limit};
 use crate::error::{StorageError, sql};
 
 pub(crate) const APPLICATION_ID: u32 = 0x52535443;
-pub(crate) const SCHEMA_VERSION: u32 = 14;
+pub(crate) const SCHEMA_VERSION: u32 = 15;
 pub(crate) const MAX_DATABASE_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const MAX_RECORD_BYTES: usize = 2 * 1024 * 1024;
 
@@ -311,6 +311,14 @@ const SCHEMA_V14: &[(&str, &str, &str)] = &[
     ),
 ];
 
+// Separate manual local observations. No installed Application/Plan FK or
+// automatic authority, alias or inventory scan source.
+const SCHEMA_V15: &[(&str, &str, &str)] = &[(
+    "table",
+    "portable_entries",
+    "CREATE TABLE portable_entries (id TEXT PRIMARY KEY NOT NULL CHECK(typeof(id)='text' AND length(id)=36), revision INTEGER NOT NULL CHECK(typeof(revision)='integer' AND revision BETWEEN 1 AND 4294967295), path_key BLOB NOT NULL UNIQUE CHECK(typeof(path_key)='blob' AND length(path_key) BETWEEN 8 AND 8192 AND length(path_key)%2=0), identity_key BLOB NOT NULL UNIQUE CHECK(typeof(identity_key)='blob' AND length(identity_key)=24), record BLOB NOT NULL CHECK(typeof(record)='blob' AND length(record) BETWEEN 1 AND 65536))",
+)];
+
 pub(crate) fn configure(connection: &Connection) -> Result<(), StorageError> {
     sql(
         "busy_timeout",
@@ -601,6 +609,11 @@ pub(crate) fn initialize(connection: &mut Connection, created: bool) -> Result<(
                 return Err(StorageError::CorruptDatabase);
             }
         }
+        if version < 15 {
+            for (_, _, definition) in SCHEMA_V15 {
+                sql("migration_v15", txn.execute_batch(definition))?;
+            }
+        }
         sql(
             "migration_version",
             txn.pragma_update(None, "user_version", SCHEMA_VERSION),
@@ -746,6 +759,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
     let msi_registry = if version >= 12 { SCHEMA_V12 } else { &[] };
     let rules = if version >= 13 { SCHEMA_V13 } else { &[] };
     let services = if version >= 14 { SCHEMA_V14 } else { &[] };
+    let portable = if version >= 15 { SCHEMA_V15 } else { &[] };
     let mut statement = sql(
         "schema_read",
         connection.prepare(
@@ -780,6 +794,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
             .chain(msi_registry.iter())
             .chain(rules.iter())
             .chain(services.iter())
+            .chain(portable.iter())
             .any(|(expected_kind, expected_name, expected_definition)| {
                 kind == *expected_kind
                     && name == *expected_name
@@ -805,6 +820,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
             + msi_registry.len()
             + rules.len()
             + services.len()
+            + portable.len()
     {
         return Err(StorageError::CorruptDatabase);
     }
