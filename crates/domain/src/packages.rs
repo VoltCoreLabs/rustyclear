@@ -266,6 +266,18 @@ impl PackageMetadata {
         self.validate()?;
         self.identity.validate_owner(owner)
     }
+    /// Conservative eligibility for the separately consented family-data
+    /// metadata observation. Saved API flags must actually be known; this is
+    /// not trusted signature evidence or authority to read a directory.
+    pub fn family_data_eligible(&self) -> bool {
+        self.framework == Some(false)
+            && self.resource == Some(false)
+            && self.bundle == Some(false)
+            && !matches!(
+                self.signature,
+                PackageSignatureKind::Unknown | PackageSignatureKind::System
+            )
+    }
     pub fn protection(&self) -> Protection {
         if self.framework == Some(true)
             || self.resource == Some(true)

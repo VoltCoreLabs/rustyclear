@@ -46,6 +46,8 @@ pub enum StorageError {
     PackageStale,
     #[error("Сохранение каталога пакетов отменено")]
     PackageCancelled,
+    #[error("Выбранная регистрация не подходит для проверки данных семейства")]
+    PackageDataIneligible,
 }
 
 pub(crate) fn io<T>(stage: &'static str, result: std::io::Result<T>) -> Result<T, StorageError> {

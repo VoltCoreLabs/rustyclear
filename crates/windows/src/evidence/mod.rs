@@ -15,6 +15,8 @@ mod limits;
 #[cfg(windows)]
 mod msi;
 #[cfg(windows)]
+pub(crate) mod package_data;
+#[cfg(windows)]
 pub(crate) mod portable;
 #[cfg(windows)]
 pub(crate) mod quarantine;

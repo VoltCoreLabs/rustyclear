@@ -1,11 +1,16 @@
-//! Explicit, read-only current-user registered-package inventory. This is not
-//! package acquisition provenance, executable/ownership evidence or deployment
-//! authority. No all-user, staged/provisioned, filesystem or mutation APIs.
-use rustyclear_domain::{PackageDependencyNative, PackageIdentity, PackageNativeScan, UserSid};
+//! Explicit current-user registered-package inventory and separately selected
+//! family-data metadata. Not package acquisition provenance, executable or
+//! ownership evidence. No all-user, staged/provisioned or deployment actions.
+use rustyclear_domain::{
+    PackageDataNative, PackageDataScope, PackageDependencyNative, PackageIdentity,
+    PackageNativeScan, UserSid,
+};
 use std::{fmt, sync::atomic::AtomicBool};
 
 #[cfg(windows)]
 mod dependencies;
+#[cfg(windows)]
+pub(crate) use dependencies::observe_data_head;
 #[cfg(windows)]
 mod native;
 
@@ -91,5 +96,36 @@ pub fn inspect_package_dependencies(
         first_duplicates: 0,
         second_duplicates: 0,
         related: Vec::new(),
+    }
+}
+
+/// Explicit current owner, Store-bound selected package family and selected
+/// nonempty fixed category subset. Immediate qualified metadata only, never
+/// contents, recursive traversal, cleanup or ownership/reclaim authority.
+#[cfg(windows)]
+pub fn inspect_package_family_data(
+    owner: &UserSid,
+    identity: &PackageIdentity,
+    scope: PackageDataScope,
+    cancel: &AtomicBool,
+) -> PackageDataNative {
+    crate::evidence::package_data::inspect(owner, identity, scope, cancel)
+}
+#[cfg(not(windows))]
+pub fn inspect_package_family_data(
+    _: &UserSid,
+    _: &PackageIdentity,
+    scope: PackageDataScope,
+    _: &AtomicBool,
+) -> PackageDataNative {
+    PackageDataNative {
+        owner: None,
+        head: None,
+        head_flags: None,
+        scope,
+        started_at: None,
+        finished_at: None,
+        status: rustyclear_domain::PackageDataStatus::Unsupported,
+        categories: None,
     }
 }

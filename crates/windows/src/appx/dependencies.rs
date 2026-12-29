@@ -1,10 +1,11 @@
 //! The documented unpackaged-desktop current-user package information API.
-//! Exactly BASIC HEAD|DIRECT of a Store-bound selected package; no additional
-//! package queries, graph expansion, manifest, paths, or deployment action.
+//! Exactly BASIC HEAD|DIRECT of a Store-bound selected package, plus private
+//! BASIC HEAD-only reproof for family-data metadata. No additional queries,
+//! graph expansion, manifest, paths or deployment action.
 use super::{PackageError, current_package_owner};
 use rustyclear_domain::{
-    MAX_PACKAGE_DEPENDENCY_ROWS, PackageDependencyNative, PackageDependencyStatus as Status,
-    PackageIdentity, TimestampMs, UserSid,
+    MAX_PACKAGE_DEPENDENCY_ROWS, PackageDataStatus, PackageDependencyNative,
+    PackageDependencyStatus as Status, PackageIdentity, TimestampMs, UserSid,
 };
 use std::{
     collections::BTreeMap,
@@ -17,7 +18,9 @@ use windows::{
         Storage::Packaging::Appx::{
             _PACKAGE_INFO_REFERENCE, ClosePackageInfo, GetPackageInfo, OpenPackageInfoByFullName,
             PACKAGE_FILTER_DIRECT, PACKAGE_FILTER_HEAD, PACKAGE_INFO, PACKAGE_INFORMATION_BASIC,
-            PACKAGE_PROPERTY_DYNAMIC, PACKAGE_PROPERTY_HOSTRUNTIME,
+            PACKAGE_PROPERTY_DEVELOPMENT_MODE, PACKAGE_PROPERTY_DYNAMIC,
+            PACKAGE_PROPERTY_HOSTRUNTIME, PACKAGE_PROPERTY_IS_IN_RELATED_SET,
+            PACKAGE_PROPERTY_OPTIONAL, PACKAGE_PROPERTY_STATIC,
         },
     },
     core::{PCWSTR, PWSTR},
@@ -28,15 +31,31 @@ const MAX_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 const FILTER: u32 = PACKAGE_INFORMATION_BASIC | PACKAGE_FILTER_HEAD | PACKAGE_FILTER_DIRECT;
 const QA_PROFILE: &str = "RUSTYCLEAR_QA_PROFILE";
 
+#[derive(Clone, Copy)]
+enum InfoKind {
+    Direct,
+    Head,
+}
+impl InfoKind {
+    fn flags(self) -> u32 {
+        match self {
+            Self::Direct => FILTER,
+            Self::Head => PACKAGE_INFORMATION_BASIC | PACKAGE_FILTER_HEAD,
+        }
+    }
+}
 struct Budget<'a> {
     cancel: &'a AtomicBool,
     started: Instant,
+    outer_deadline: Option<Instant>,
 }
 impl Budget<'_> {
     fn check(&self) -> Result<(), Status> {
         if self.cancel.load(Ordering::Acquire) {
             Err(Status::Cancelled)
-        } else if self.started.elapsed() >= MAX_WORK {
+        } else if self.started.elapsed() >= MAX_WORK
+            || self.outer_deadline.is_some_and(|end| Instant::now() >= end)
+        {
             Err(Status::Limit)
         } else {
             Ok(())
@@ -154,15 +173,16 @@ struct Buffer {
     count: u32,
 }
 impl Buffer {
-    fn fetch(reference: &Reference, budget: &Budget<'_>) -> Result<Self, Status> {
+    fn fetch(reference: &Reference, kind: InfoKind, budget: &Budget<'_>) -> Result<Self, Status> {
         if align_of::<usize>() < align_of::<PACKAGE_INFO>() {
             return Err(Status::Unsupported);
         }
         let mut bytes = 0u32;
         // SAFETY: actual live package reference, no output buffer in this
         // bounded size probe; request only documented BASIC HEAD|DIRECT.
-        let code = budget
-            .call(|| unsafe { GetPackageInfo(reference.0, FILTER, &mut bytes, None, None) })?;
+        let code = budget.call(|| unsafe {
+            GetPackageInfo(reference.0, kind.flags(), &mut bytes, None, None)
+        })?;
         if code != ERROR_INSUFFICIENT_BUFFER {
             return Err(if code == ERROR_SUCCESS {
                 Status::InvalidMetadata
@@ -187,7 +207,7 @@ impl Buffer {
         let code = budget.call(|| unsafe {
             GetPackageInfo(
                 reference.0,
-                FILTER,
+                kind.flags(),
                 &mut written,
                 Some(words.as_mut_ptr().cast()),
                 Some(&mut count),
@@ -366,7 +386,7 @@ fn sample(
     // If the successful Open crossed a stop checkpoint, the answer's RAII
     // guard is dropped automatically on this worker before any read.
     let reference = budget.call(|| Reference::open(full_name, first))??;
-    let result = Buffer::fetch(&reference, budget)
+    let result = Buffer::fetch(&reference, InfoKind::Direct, budget)
         .and_then(|buffer| buffer.parse(expected, owner, counts, budget));
     // Close always; a failure to close a successful sample is not a positive
     // report. Mandatory cleanup is separate from the cooperative work bound.
@@ -445,6 +465,7 @@ pub(super) fn inspect(
     let budget = Budget {
         cancel,
         started: Instant::now(),
+        outer_deadline: None,
     };
     let mut status = if let Err(stopped) = budget.check() {
         stopped
@@ -487,6 +508,88 @@ pub(super) fn inspect(
     report
 }
 
+// D has only this closed HEAD-only reproof; no direct/other package metadata
+// from the dependency adapter and no fresh signature claim. Basic HEAD must
+// return exactly one actual selected identity and its exact allowed flags.
+const DATA_HEAD_FLAGS: u32 = PACKAGE_PROPERTY_OPTIONAL
+    | PACKAGE_PROPERTY_DEVELOPMENT_MODE
+    | PACKAGE_PROPERTY_IS_IN_RELATED_SET
+    | PACKAGE_PROPERTY_STATIC;
+fn data_status(status: Status) -> PackageDataStatus {
+    match status {
+        Status::Cancelled => PackageDataStatus::Cancelled,
+        Status::Unavailable => PackageDataStatus::Unavailable,
+        Status::Unsupported => PackageDataStatus::Unsupported,
+        Status::OwnerChanged => PackageDataStatus::OwnerChanged,
+        Status::Changed => PackageDataStatus::Changed,
+        Status::Limit => PackageDataStatus::Limit,
+        Status::NotRegistered => PackageDataStatus::NotRegistered,
+        Status::InvalidMetadata | Status::Complete => PackageDataStatus::InvalidMetadata,
+    }
+}
+/// Private F08 D binding. Exact selected current-user HEAD, same actual owner
+/// before/after, outer cooperative deadline shared with physical observation.
+/// No path pointer or related identity is ever examined in HEAD mode.
+pub(crate) fn observe_data_head(
+    owner: &UserSid,
+    expected: &PackageIdentity,
+    cancel: &AtomicBool,
+    deadline: Instant,
+    first: bool,
+) -> Result<(PackageIdentity, u32), PackageDataStatus> {
+    let budget = Budget {
+        cancel,
+        started: Instant::now(),
+        outer_deadline: Some(deadline),
+    };
+    budget.check().map_err(data_status)?;
+    if std::env::var_os(QA_PROFILE).is_some() {
+        return Err(PackageDataStatus::Unavailable);
+    }
+    if expected.validate_owner(owner).is_err() {
+        return Err(PackageDataStatus::InvalidMetadata);
+    }
+    check_owner(owner, first, &budget).map_err(data_status)?;
+    let name: Vec<u16> = expected.full_name.encode_utf16().chain([0]).collect();
+    let reference = match budget
+        .call(|| Reference::open(&name, first))
+        .map_err(data_status)?
+    {
+        Ok(reference) => reference,
+        Err(Status::NotRegistered) => {
+            check_owner(owner, false, &budget).map_err(data_status)?;
+            return Err(PackageDataStatus::NotRegistered);
+        }
+        Err(status) => return Err(data_status(status)),
+    };
+    let result = (|| {
+        let buffer = Buffer::fetch(&reference, InfoKind::Head, &budget).map_err(data_status)?;
+        let _ = buffer.header_bytes().map_err(data_status)?;
+        if buffer.count != 1 {
+            return Err(PackageDataStatus::InvalidMetadata);
+        }
+        // SAFETY: exactly one aligned initialized actual header was checked;
+        // copy just the numeric property bits. No path or other pointer access.
+        let flags = unsafe { (*buffer.words.as_ptr().cast::<PACKAGE_INFO>()).flags };
+        if flags & !DATA_HEAD_FLAGS != 0 {
+            return Err(PackageDataStatus::ProtectedOrUnknown);
+        }
+        let sample = buffer
+            .parse(expected, owner, &mut Counts::default(), &budget)
+            .map_err(data_status)?;
+        if !sample.peers.is_empty() || sample.head.family_name != expected.family_name {
+            // Physical family path is the exact consented literal spelling,
+            // never a case-fold-equivalent or derived filesystem fallback.
+            return Err(PackageDataStatus::Changed);
+        }
+        Ok((sample.head, flags))
+    })();
+    let closed = reference.close();
+    let result = result?;
+    closed.map_err(data_status)?;
+    check_owner(owner, false, &budget).map_err(data_status)?;
+    Ok(result)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -545,6 +648,7 @@ mod tests {
         let budget = Budget {
             cancel: &cancel,
             started: Instant::now(),
+            outer_deadline: None,
         };
         let good = fixture(&[head.clone(), peer.clone(), peer.clone()]);
         let mut counts = Counts::default();

@@ -131,6 +131,19 @@ pub(super) enum Command {
     PackagesDependencyLoad(u64, rustyclear_domain::PackageDependencyTarget),
     PackagesDependencyReview(u64, rustyclear_domain::PackageDependencyTarget),
     PackagesDependencyStart(u64, rustyclear_domain::PackageDependencyTarget),
+    PackagesFamilyOpen(u64, rustyclear_domain::PackageDataTarget),
+    PackagesFamilyLoad(u64, rustyclear_domain::PackageDataTarget),
+    PackagesFamilyReview(u64, rustyclear_domain::PackageDataTarget),
+    PackagesFamilyToggle(
+        u64,
+        rustyclear_domain::PackageDataTarget,
+        rustyclear_domain::PackageDataCategory,
+    ),
+    PackagesFamilyStart(
+        u64,
+        rustyclear_domain::PackageDataTarget,
+        rustyclear_domain::PackageDataScope,
+    ),
     PortableChoose(u64, rustyclear_domain::PortableTargetKind),
     PortableCatalog(u64),
     PortableTogglePe(u64),
@@ -319,6 +332,11 @@ pub(super) struct Desktop {
     pub package_dependency_load_focus: FocusHandle,
     pub package_dependency_review_focus: FocusHandle,
     pub package_dependency_start_focus: FocusHandle,
+    pub package_family_open_focus: FocusHandle,
+    pub package_family_load_focus: FocusHandle,
+    pub package_family_review_focus: FocusHandle,
+    pub package_family_start_focus: FocusHandle,
+    pub package_family_category_focus: [FocusHandle; 4],
     pub packages_filter_focus: [FocusHandle; 6],
     pub portable: crate::portable::PortableState,
     pub portable_focus: FocusHandle,
@@ -598,6 +616,13 @@ impl Desktop {
             package_dependency_load_focus: cx.focus_handle().tab_index(6).tab_stop(true),
             package_dependency_review_focus: cx.focus_handle().tab_index(7).tab_stop(true),
             package_dependency_start_focus: cx.focus_handle().tab_index(6).tab_stop(true),
+            package_family_open_focus: cx.focus_handle().tab_index(8).tab_stop(true),
+            package_family_load_focus: cx.focus_handle().tab_index(6).tab_stop(true),
+            package_family_review_focus: cx.focus_handle().tab_index(7).tab_stop(true),
+            package_family_start_focus: cx.focus_handle().tab_index(10).tab_stop(true),
+            package_family_category_focus: std::array::from_fn(|i| {
+                cx.focus_handle().tab_index(6 + i as isize).tab_stop(true)
+            }),
             packages_filter_focus: std::array::from_fn(|i| {
                 cx.focus_handle().tab_index(9 + i as isize).tab_stop(true)
             }),
@@ -797,6 +822,11 @@ impl Desktop {
                     | Command::PackagesDependencyLoad(_, _)
                     | Command::PackagesDependencyReview(_, _)
                     | Command::PackagesDependencyStart(_, _)
+                    | Command::PackagesFamilyOpen(_, _)
+                    | Command::PackagesFamilyLoad(_, _)
+                    | Command::PackagesFamilyReview(_, _)
+                    | Command::PackagesFamilyToggle(_, _, _)
+                    | Command::PackagesFamilyStart(_, _, _)
             )
         {
             return;
@@ -1478,6 +1508,47 @@ impl Desktop {
                     && self.native_scan_available()
                     && window.is_window_active()
                     && let Some(job) = self.packages.dependency_start(generation, target)
+                {
+                    window.focus(&self.packages_back_focus);
+                    self.queue_packages(job, window, cx);
+                }
+            }
+            Command::PackagesFamilyOpen(generation, target) => {
+                if self.page == Page::Packages
+                    && let Some(job) = self.packages.family_data_open(generation, target)
+                {
+                    window.focus(&self.packages_back_focus);
+                    self.queue_packages(job, window, cx);
+                }
+            }
+            Command::PackagesFamilyLoad(generation, target) => {
+                if self.page == Page::Packages
+                    && let Some(job) = self.packages.family_data_load(generation, target)
+                {
+                    window.focus(&self.packages_back_focus);
+                    self.queue_packages(job, window, cx);
+                }
+            }
+            Command::PackagesFamilyReview(generation, target) => {
+                if self.page == Page::Packages
+                    && self.native_scan_available()
+                    && window.is_window_active()
+                    && self.packages.family_data_review(generation, target)
+                {
+                    window.focus(&self.packages_back_focus);
+                }
+            }
+            Command::PackagesFamilyToggle(generation, target, category) => {
+                if self.page == Page::Packages {
+                    self.packages
+                        .family_data_toggle(generation, target, category);
+                }
+            }
+            Command::PackagesFamilyStart(generation, target, scope) => {
+                if self.page == Page::Packages
+                    && self.native_scan_available()
+                    && window.is_window_active()
+                    && let Some(job) = self.packages.family_data_start(generation, target, scope)
                 {
                     window.focus(&self.packages_back_focus);
                     self.queue_packages(job, window, cx);
