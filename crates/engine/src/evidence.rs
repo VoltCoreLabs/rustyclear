@@ -1,13 +1,14 @@
 //! Selected-app evidence acquisition and conservative graph projection.
 //! No operation, mutation, backup or authorization is created by this module.
 use rustyclear_domain::{
-    Candidate, CandidateId, Confidence, DataCategory, EvidenceCoverage, EvidenceDeclaredRoot,
+    ApplicationScope, Candidate, CandidateId, Confidence, DataCategory, EvidenceDeclaredRoot,
     EvidenceFactReason, EvidenceGraphRow, EvidenceNativeEvent, EvidenceNativeObject,
-    EvidenceObjectKind, EvidenceOwnerEdge, EvidenceRelationship, EvidenceScanResult,
-    EvidenceScanScope, EvidenceSourceKind, IdentityKey, MAX_EVIDENCE_OBJECTS, ObjectId,
-    ObjectLocation, ObjectRef, Ownership, Protection, RestoreCapability, TimestampMs,
+    EvidenceObjectKind, EvidenceOrigin, EvidenceOwnerEdge, EvidenceProgress, EvidenceRelationship,
+    EvidenceScanMode, EvidenceScanResult, EvidenceScanScope, EvidenceSourceKind, IdentityKey,
+    MAX_EVIDENCE_OBJECTS, ObjectId, ObjectLocation, ObjectRef, Ownership, Protection, RegistryHive,
+    RegistryLinkProof, RegistryView, RestoreCapability, TimestampMs,
 };
-use rustyclear_storage::{EvidenceScanAnchor, evidence_path_contains};
+use rustyclear_storage::{EvidenceScanAnchor, evidence_app_paths_key, evidence_path_contains};
 use std::{
     ops::ControlFlow,
     sync::atomic::{AtomicBool, Ordering},
@@ -94,7 +95,7 @@ impl Deadline {
 pub fn scan_selected(
     anchor: &EvidenceScanAnchor,
     cancel: &AtomicBool,
-    mut emit: impl FnMut(EvidenceCoverage) -> ControlFlow<()>,
+    mut emit: impl FnMut(EvidenceProgress) -> ControlFlow<()>,
 ) -> Result<EvidenceScanResult, EvidenceScanError> {
     anchor
         .scope()
@@ -117,7 +118,18 @@ pub fn scan_selected(
                         coverage
                             .validate()
                             .map_err(|_| EvidenceScanError::InvalidNativeEvidence)?;
-                        if emit(coverage).is_break() {
+                        if emit(EvidenceProgress::Group(coverage)).is_break() {
+                            return Err(EvidenceScanError::Cancelled);
+                        }
+                    }
+                    EvidenceNativeEvent::OriginProgress(coverage) => {
+                        coverage
+                            .validate()
+                            .map_err(|_| EvidenceScanError::InvalidNativeEvidence)?;
+                        if !anchor.scope().mode.origins().contains(&coverage.origin) {
+                            return Err(EvidenceScanError::InvalidNativeEvidence);
+                        }
+                        if emit(EvidenceProgress::Origin(coverage)).is_break() {
                             return Err(EvidenceScanError::Cancelled);
                         }
                     }
@@ -165,9 +177,11 @@ pub fn scan_selected(
     let result = EvidenceScanResult {
         id: anchor.id(),
         application_id: anchor.scope().application.id,
+        mode: anchor.scope().mode,
         started_at,
         finished_at,
         coverage: summary.coverage,
+        origin_coverage: summary.origin_coverage,
         rows,
     };
     if result.cancelled() {
@@ -186,6 +200,13 @@ fn graph_row(
     observed
         .validate()
         .map_err(|_| EvidenceScanError::InvalidNativeEvidence)?;
+    if observed
+        .origins
+        .iter()
+        .any(|origin| !scope.mode.origins().contains(origin))
+    {
+        return Err(EvidenceScanError::InvalidNativeEvidence);
+    }
     use EvidenceFactReason as F;
     let at = observed.snapshot.observed_at;
     let mut reasons = Vec::new();
@@ -199,6 +220,16 @@ fn graph_row(
                 relationship: EvidenceRelationship::Inferred,
             });
             72
+        }
+        EvidenceSourceKind::Registration
+            if observed.registry_proof == Some(RegistryLinkProof::ExactExecutableReference) =>
+        {
+            reasons.push(F::ExactExecutableRegistryReference);
+            owners.push(EvidenceOwnerEdge {
+                application_id: scope.application.id,
+                relationship: EvidenceRelationship::Inferred,
+            });
+            78
         }
         EvidenceSourceKind::Registration => {
             reasons.push(F::ExactRegistration);
@@ -257,25 +288,56 @@ fn graph_row(
         hive, view, key, ..
     } = &observed.location
     {
-        let mut exact = false;
-        for registration in &scope.registrations {
-            if let IdentityKey::Arp {
-                hive: expected_hive,
-                view: expected_view,
-                key: expected_key,
-            } = registration
-                && hive == expected_hive
-                && view == expected_view
-                && rustyclear_windows::discovery::registry_key_order(key, expected_key)
+        if observed.registry_proof == Some(RegistryLinkProof::ExactExecutableReference) {
+            let hint = scope
+                .executable_hint
+                .as_ref()
+                .ok_or(EvidenceScanError::InvalidNativeEvidence)?;
+            let root = scope
+                .application
+                .install_location
+                .as_ref()
+                .ok_or(EvidenceScanError::InvalidScope)?;
+            let expected_hive = match &scope.application.scope {
+                ApplicationScope::Machine => RegistryHive::Machine,
+                ApplicationScope::User(sid) => RegistryHive::User(sid.clone()),
+                _ => return Err(EvidenceScanError::InvalidScope),
+            };
+            let expected_key = evidence_app_paths_key(hint)
+                .map_err(|_| EvidenceScanError::InvalidNativeEvidence)?;
+            if scope.mode != EvidenceScanMode::ExpandedRegistry
+                || observed.origins != [EvidenceOrigin::AppPaths]
+                || hive != &expected_hive
+                || *view != RegistryView::Shared
+                || !evidence_path_contains(root, &hint.path)
                     .map_err(|_| EvidenceScanError::InvalidNativeEvidence)?
-                    == std::cmp::Ordering::Equal
+                || rustyclear_windows::discovery::registry_key_order(key, &expected_key)
+                    .map_err(|_| EvidenceScanError::InvalidNativeEvidence)?
+                    != std::cmp::Ordering::Equal
             {
-                exact = true;
-                break;
+                return Err(EvidenceScanError::InvalidNativeEvidence);
             }
-        }
-        if !exact {
-            return Err(EvidenceScanError::InvalidNativeEvidence);
+        } else {
+            let mut exact = false;
+            for registration in &scope.registrations {
+                if let IdentityKey::Arp {
+                    hive: expected_hive,
+                    view: expected_view,
+                    key: expected_key,
+                } = registration
+                    && hive == expected_hive
+                    && view == expected_view
+                    && rustyclear_windows::discovery::registry_key_order(key, expected_key)
+                        .map_err(|_| EvidenceScanError::InvalidNativeEvidence)?
+                        == std::cmp::Ordering::Equal
+                {
+                    exact = true;
+                    break;
+                }
+            }
+            if !exact {
+                return Err(EvidenceScanError::InvalidNativeEvidence);
+            }
         }
     }
     let mut protection = Protection::Unknown;
@@ -317,6 +379,9 @@ fn graph_row(
         source: observed.source,
         link_count: observed.link_count,
         owners,
+        origins: observed.origins,
+        registry_proof: observed.registry_proof,
+        value_read: observed.value_read,
     };
     row.validate(scope.application.id)
         .map_err(|_| EvidenceScanError::InvalidNativeEvidence)?;
@@ -327,9 +392,8 @@ fn graph_row(
 mod tests {
     use super::*;
     use rustyclear_domain::{
-        Application, ApplicationId, ApplicationScope, Architecture, FileIdentity,
-        InstallationSource, InstallationType, ObjectSnapshot, RegistryHive, RegistryView,
-        ReviewSuggestion, SignatureStatus, WindowsText,
+        Application, ApplicationId, Architecture, FileIdentity, InstallationSource,
+        InstallationType, ObjectSnapshot, ReviewSuggestion, SignatureStatus, WindowsText,
     };
     fn text(value: &str) -> WindowsText {
         WindowsText::new(value.encode_utf16().collect()).expect("fixture text")
@@ -347,6 +411,7 @@ mod tests {
         let root = text(r"C:\Program Files\Fixture");
         let competing = text(r"C:\Program Files\Fixture\Other");
         let scope = EvidenceScanScope {
+            mode: EvidenceScanMode::Quick,
             application: Application {
                 id: selected,
                 identity: identity.clone(),
@@ -369,6 +434,7 @@ mod tests {
             },
             registrations: vec![identity],
             competing_roots: vec![competing.clone()],
+            executable_hint: None,
         };
         let roots = vec![EvidenceDeclaredRoot {
             application_id: other,
@@ -393,6 +459,9 @@ mod tests {
                     content_sha256: None,
                 },
                 link_count: Some(links),
+                origins: vec![EvidenceOrigin::InstallTree],
+                registry_proof: None,
+                value_read: None,
             };
         let parent = graph_row(
             &scope,

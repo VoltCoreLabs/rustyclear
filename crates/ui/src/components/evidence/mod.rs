@@ -7,8 +7,8 @@ mod details;
 mod table;
 
 pub use coverage::{
-    EvidenceCoverageRow, EvidenceCoverageStatus, EvidenceScanState, evidence_coverage,
-    evidence_scan_status,
+    EvidenceCoverageRow, EvidenceCoverageStatus, EvidenceOriginReason, EvidenceScanState,
+    evidence_coverage, evidence_scan_status,
 };
 pub use details::{
     EVIDENCE_FACT_LIMIT, EVIDENCE_OWNER_LIMIT, EvidenceDetailsData, EvidenceFact,

@@ -5,8 +5,9 @@ use super::limits::{Scan, observed_now};
 use crate::discovery::{SelectedArp, open_selected_arp, registry_key_order, selected_msi_snapshot};
 use rustyclear_domain::{
     EvidenceCoverageStatus as Status, EvidenceNativeEvent, EvidenceNativeObject,
-    EvidenceObjectKind as Kind, EvidenceScanScope, EvidenceSourceKind as Source, IdentityKey,
-    ObjectLocation, ObjectSnapshot, RegistryValueName, WindowsText,
+    EvidenceObjectKind as Kind, EvidenceOrigin as Origin, EvidenceOriginReason as Reason,
+    EvidenceScanScope, EvidenceSourceKind as Source, EvidenceValueRead, IdentityKey,
+    ObjectLocation, ObjectSnapshot, RegistryLinkProof, RegistryValueName, WindowsText,
 };
 use std::{cmp::Ordering, collections::HashSet, ops::ControlFlow};
 use windows::{
@@ -22,15 +23,16 @@ const MAX_VALUES_PER_KEY: u32 = 512;
 
 pub(super) struct RegistrationResult {
     pub status: Status,
+    pub reason: Reason,
     pub root_confirmed: bool,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Stamp {
+pub(super) struct Stamp {
     subkeys: u32,
     values: u32,
     last_write: u64,
 }
-fn stamp(key: HKEY) -> Option<Stamp> {
+pub(super) fn stamp(key: HKEY) -> Option<Stamp> {
     let mut time = FILETIME::default();
     let mut subkeys = 0;
     let mut values = 0;
@@ -57,7 +59,7 @@ fn stamp(key: HKEY) -> Option<Stamp> {
         last_write: (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime),
     })
 }
-fn snapshot(bytes: Option<u64>) -> Option<ObjectSnapshot> {
+pub(super) fn snapshot(bytes: Option<u64>) -> Option<ObjectSnapshot> {
     Some(ObjectSnapshot {
         observed_at: observed_now()?,
         logical_bytes: bytes,
@@ -129,6 +131,18 @@ fn value_metadata(
     };
     Ok(Some((value, kind.0, bytes)))
 }
+fn read_locator<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
+    selected: &SelectedArp,
+    scan: &mut Scan<'_, F>,
+) -> Result<Option<WindowsText>, ()> {
+    let cancel = scan.cancel();
+    let deadline = scan.native_deadline();
+    selected.install_location(
+        cancel,
+        deadline,
+        scan.proof_tally(Origin::ExactRegistration),
+    )
+}
 fn scan_key<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
     identity: &IdentityKey,
     selected: &SelectedArp,
@@ -144,7 +158,7 @@ fn scan_key<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
     let handle = selected.handle().ok_or(())?;
     let before = stamp(handle).ok_or(())?;
     let location = if read_location {
-        selected.install_location(scan.cancel(), scan.native_deadline())?
+        read_locator(selected, scan)?
     } else {
         None
     };
@@ -162,6 +176,9 @@ fn scan_key<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
         },
         snapshot: key_snapshot,
         link_count: None,
+        origins: vec![Origin::ExactRegistration],
+        registry_proof: Some(RegistryLinkProof::SelectedRegistration),
+        value_read: None,
     });
     // Child subkeys aren't recursively inspected in this explicit direct-value
     // source. Record the omission rather than claiming the whole subtree.
@@ -214,6 +231,9 @@ fn scan_key<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
             },
             snapshot,
             link_count: None,
+            origins: vec![Origin::ExactRegistration],
+            registry_proof: Some(RegistryLinkProof::SelectedRegistration),
+            value_read: Some(EvidenceValueRead::MetadataOnly),
         }) {
             break;
         }
@@ -224,10 +244,7 @@ fn scan_key<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
     let stable = scan.binding_checkpoint()
         && selected.still_ordinary(scan.cancel(), scan.native_deadline())
         && stamp(handle) == Some(before)
-        && (!read_location
-            || selected
-                .install_location(scan.cancel(), scan.native_deadline())
-                .is_ok_and(|value| value == location))
+        && (!read_location || read_locator(selected, scan).is_ok_and(|value| value == location))
         && stamp(handle) == Some(before)
         && scan.binding_checkpoint();
     if !stable {
@@ -288,6 +305,7 @@ pub(super) fn scan<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
             scan.issue(SOURCE);
             return RegistrationResult {
                 status: Status::Unavailable,
+                reason: Reason::ScopeUnavailable,
                 root_confirmed: false,
             };
         }
@@ -346,8 +364,7 @@ pub(super) fn scan<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
                 selected.still_ordinary(scan.cancel(), scan.native_deadline())
                     && selected.handle().and_then(stamp) == Some(*before)
                     && (!read_location
-                        || selected
-                            .install_location(scan.cancel(), scan.native_deadline())
+                        || read_locator(selected, scan)
                             .is_ok_and(|location| location == primary_record.location))
                     && selected.handle().and_then(stamp) == Some(*before)
             }
@@ -372,31 +389,43 @@ pub(super) fn scan<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
         } else {
             Status::Complete
         },
+        reason: if arp_count == 0 {
+            Reason::NoExactAnchor
+        } else if limited {
+            Reason::Limit
+        } else {
+            Reason::Completed
+        },
         root_confirmed: all_current && primary_matches && primary_stable,
     }
 }
 
 /// Recheck the exact selected current registration/location immediately before and
 /// after the tree walk; this does not prove atomic registry/filesystem state.
-fn verify_root_with(
+fn verify_root_with<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
     scope: &EvidenceScanScope,
-    cancel: &std::sync::atomic::AtomicBool,
-    deadline: std::time::Instant,
-    mut checkpoint: impl FnMut() -> bool,
+    scan: &mut Scan<'_, F>,
+    final_check: bool,
 ) -> bool {
     let Some(hint) = scope.application.install_location.as_ref() else {
         return false;
     };
     let mut matched_primary = false;
     for identity in &scope.registrations {
-        if !checkpoint() {
+        if !(if final_check {
+            scan.binding_checkpoint()
+        } else {
+            scan.checkpoint()
+        }) {
             return false;
         }
+        let cancel = scan.cancel();
+        let deadline = scan.native_deadline();
         let result = match identity {
             IdentityKey::Arp { .. } => {
                 open_selected_arp(identity, cancel, deadline).and_then(|key| {
                     let before = stamp(key.handle().ok_or(())?).ok_or(())?;
-                    let location = key.install_location(cancel, deadline)?;
+                    let location = read_locator(&key, scan)?;
                     if !key.still_ordinary(cancel, deadline)
                         || stamp(key.handle().ok_or(())?) != Some(before)
                     {
@@ -420,21 +449,22 @@ fn verify_root_with(
             }
         }
     }
-    matched_primary && checkpoint()
+    matched_primary
+        && if final_check {
+            scan.binding_checkpoint()
+        } else {
+            scan.checkpoint()
+        }
 }
 pub(super) fn verify_root<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
     scope: &EvidenceScanScope,
     scan: &mut Scan<'_, F>,
 ) -> bool {
-    let cancel = scan.cancel();
-    let deadline = scan.native_deadline();
-    verify_root_with(scope, cancel, deadline, || scan.checkpoint())
+    verify_root_with(scope, scan, false)
 }
 pub(super) fn verify_root_final<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
     scope: &EvidenceScanScope,
     scan: &mut Scan<'_, F>,
 ) -> bool {
-    let cancel = scan.cancel();
-    let deadline = scan.native_deadline();
-    verify_root_with(scope, cancel, deadline, || scan.binding_checkpoint())
+    verify_root_with(scope, scan, true)
 }

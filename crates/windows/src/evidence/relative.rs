@@ -358,3 +358,55 @@ pub(super) fn observed_child(
     }
     Some(list)
 }
+
+/// Exact independently declared file under the already held selected root.
+/// Metadata-only single relative opens, no parent listing or sibling probes.
+/// The final 128-bit FileID must match the current F03 executable hint.
+pub(super) fn exact_reference_chain(
+    root: &HeldPath,
+    reference: &Path,
+    expected: FileIdentity,
+    mut allowed: impl FnMut(&Path, &[u16]) -> bool,
+    mut checkpoint: impl FnMut() -> bool,
+) -> Option<Vec<HeldPath>> {
+    use super::scope::wide;
+    let (_, root_prefixes) = qualified_prefixes(&root.path).ok()?;
+    let (_, prefixes) = qualified_prefixes(reference).ok()?;
+    let count = root_prefixes.len();
+    if prefixes.len() <= count
+        || wide(prefixes.get(count - 1)?) != wide(&root.path)
+        || id(root).volume_serial != expected.volume_serial
+    {
+        return None;
+    }
+    let mut held = Vec::with_capacity(prefixes.len() - count);
+    for (index, prefix) in prefixes.iter().enumerate().skip(count) {
+        if !checkpoint() {
+            return None;
+        }
+        let name: Vec<u16> = prefix.file_name()?.encode_wide().collect();
+        if !proper_component(&name) || !allowed(prefix, &name) {
+            return None;
+        }
+        let parent = held.last().unwrap_or(root);
+        let directory = index + 1 < prefixes.len();
+        let child = open_relative(
+            parent,
+            &name,
+            prefix.clone(),
+            directory,
+            if directory {
+                Access::Traverse
+            } else {
+                Access::Metadata
+            },
+            false,
+            (!directory).then_some(expected.file_id),
+        )?;
+        if !directory && (id(&child) != expected || stamp(&child, false)?.links != 1) {
+            return None;
+        }
+        held.push(child);
+    }
+    Some(held)
+}

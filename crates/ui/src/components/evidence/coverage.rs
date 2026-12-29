@@ -33,6 +33,47 @@ impl EvidenceCoverageStatus {
     }
 }
 
+/// Closed, redacted outcome supplied by the actual origin probe. This is not
+/// inferred from empty/zero counters or a generic unavailable status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvidenceOriginReason {
+    Completed,
+    NoMatchingReference,
+    NoExactAnchor,
+    ScopeUnavailable,
+    ReferenceMismatch,
+    AccessDenied,
+    Changed,
+    Limit,
+    Unsupported,
+    Invalidated,
+    Cancelled,
+    NotRequested,
+}
+
+impl EvidenceOriginReason {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Completed => "Проверка выбранного источника завершена.",
+            Self::NoMatchingReference => {
+                "Совпадающая точная ссылка в проверенной области не найдена. Это не отсутствие иных объектов или ссылок."
+            }
+            Self::NoExactAnchor => {
+                "Нет подтверждённой точной привязки для чтения. Полный поиск в источнике не выполнялся."
+            }
+            Self::ScopeUnavailable => "Не удалось подтвердить допустимую область чтения.",
+            Self::ReferenceMismatch => "Проверяемая ссылка не совпала с подтверждённой привязкой.",
+            Self::AccessDenied => "Не получен доступ к обязательной части проверки.",
+            Self::Changed => "Сведения изменились во время проверки.",
+            Self::Limit => "Достигнут установленный предел проверки.",
+            Self::Unsupported => "Этот способ проверки недоступен в текущей среде.",
+            Self::Invalidated => "Привязка утратила актуальность. Результат не подтверждён.",
+            Self::Cancelled => "Проверка отменена.",
+            Self::NotRequested => "Источник не запрашивался; чтение не выполнялось.",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct EvidenceCoverageRow {
     pub source: SharedString,
@@ -41,6 +82,11 @@ pub struct EvidenceCoverageRow {
     pub emitted: u32,
     pub skipped: u32,
     pub issues: u32,
+    /// None for older aggregate coverage without an actual recorded reason.
+    pub reason: Option<EvidenceOriginReason>,
+    /// Only actual recorded proof-read counters; never raw values or contents.
+    pub raw_value_reads: Option<u32>,
+    pub raw_bytes_read: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,10 +180,10 @@ pub fn evidence_scan_status(state: EvidenceScanState, palette: Palette) -> Div {
 
 /// Actual per-source counts. NotRun is distinct from a completed empty scan.
 pub fn evidence_coverage(rows: &[EvidenceCoverageRow], palette: Palette) -> Div {
-    let limit = 16;
+    let limit = 32;
     let panel = section("Покрытие источников", palette)
         .child(TextStyle::Caption.apply(div().whitespace_normal().text_color(palette.color(C::TextSecondary)).child(
-            "Отражаются только выбранные источники. Завершение обхода не доказывает покрытие иных каталогов, реестра или профилей.",
+            "Отражаются только выбранные источники. Завершение обхода не доказывает покрытие иных каталогов, реестра или профилей. Для проверки точной ссылки могут быть прочитаны значения; отображаются только фактические счётчики, а не содержимое.",
         )));
     if rows.is_empty() {
         return panel.child(
@@ -168,16 +214,38 @@ pub fn evidence_coverage(rows: &[EvidenceCoverageRow], palette: Palette) -> Div 
                         .child(row.status.label()),
                 ),
             );
-        if row.status == EvidenceCoverageStatus::NotRun {
-            line
-        } else {
-            line.child(
+        let mut line = line;
+        if let Some(reason) = row.reason {
+            line =
+                line.child(TextStyle::Body.apply(div().whitespace_normal().child(reason.label())));
+        }
+        if row.status != EvidenceCoverageStatus::NotRun {
+            line = line.child(
                 TextStyle::Caption.apply(div().whitespace_normal().child(format!(
                     "Просмотрено: {} · принято: {} · пропущено: {} · проблем: {}",
                     row.observed, row.emitted, row.skipped, row.issues,
                 ))),
-            )
+            );
         }
+        if let Some(reads) = row.raw_value_reads {
+            line = line.child(
+                TextStyle::Caption.apply(
+                    div()
+                        .whitespace_normal()
+                        .child(format!("Прочитано значений для проверки ссылки: {reads}")),
+                ),
+            );
+        }
+        if let Some(bytes) = row.raw_bytes_read {
+            line = line.child(
+                TextStyle::Caption.apply(
+                    div()
+                        .whitespace_normal()
+                        .child(format!("Прочитано байт для проверки ссылки: {bytes}")),
+                ),
+            );
+        }
+        line
     }));
     if rows.len() > limit {
         panel.child(notice(

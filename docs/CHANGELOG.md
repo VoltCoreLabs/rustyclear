@@ -1,5 +1,12 @@
 # Изменения
 
+## 2026-12-29 — F05 C1, точная связь App Paths и v9 provenance (приёмка ожидается)
+
+- Ordinary Quick default и отдельный ExpandedRegistry consent/mode, exact selected F03 RAM executable path/FileID + current sealed registration/root validation, actual origin status/reason/counters and inferred graph. Только один proven App Paths shared hive basename leaf + literal exact DOS UTF-16 case REG_SZ Default match (optional verbatim prefix strip), positive even bounded pair key/default metadata with ≥2 actual successful proof reads, no siblings, no PATH, no arbitrary raw selected values. Остальные origins explicit unavailable/no exact anchor, Environment NotRun.
+- Private bounded exact raw reader (64KiB/value, 256 attempted payload reads/4MiB reserved per origin incl errors/retries, counters successful only), actual necessary locator/default proof only; all supported/unknown/zero bytes remain transient native RAM, no content persisted/output/execution. Actual final held root/key/bytes/EXE stamp binding loss invalidates all.
+- Additive v9 explicit legacy mode0 for prior v8 broad-only graphs, per-origin coverage and object provenance, current-mode exact Store recheck/cancel, no rewrite of v8, no fabricated origin/permission. Compact v8→v9/paired graph/false completion/wrong scope/read-page/no operation fixtures, private raw container tests and UI generation tests written; own source fmt/diff, new Windows CI/native runtime not yet confirmed.
+- C1 additional Registry origins require exact anchors from C2/D and separate Environment permission; actual C2/D and full F05 acceptance remain open.
+
 ## 2026-12-29 — F05 A+B, выбранное приложение и immutable evidence graph v8 (приёмка ожидается)
 
 - Ordinary UI «Связанные объекты» после актуального exact current sealed preview, отдельное описание области/локального хранения и явный Start; off-UI bounded native scan, actual source counters/status, cancellation/generation, read-only virtual rows/details/graph and file totals, Ready после точного metadata commit ack.

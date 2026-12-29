@@ -250,6 +250,19 @@ pub(crate) fn arp_child(identity: &IdentityKey) -> Option<&[u16]> {
     let child = wide.get(prefix_len..)?;
     (!child.is_empty() && !child.contains(&92)).then_some(child)
 }
+#[cfg(test)]
+pub(crate) fn fixture_registration_summary(
+    details: &InventoryDetails,
+    source: InventorySource,
+    key: &IdentityKey,
+) -> Result<Vec<u8>, StorageError> {
+    encode(
+        &details
+            .summary(source, key)
+            .ok_or(StorageError::InvalidRecord("fixture registration summary"))?,
+    )
+}
+
 pub fn arp_product_code(identity: &IdentityKey) -> Option<Uuid> {
     let text = String::from_utf16(arp_child(identity)?).ok()?;
     let value = text.strip_prefix('{')?.strip_suffix('}')?;

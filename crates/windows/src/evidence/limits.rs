@@ -1,8 +1,10 @@
 //! Bounded read-only observations, explicit coverage, no raw content retention.
+use crate::discovery::ProofReadTally;
 use rustyclear_domain::{
     EvidenceCoverage, EvidenceCoverageStatus as Status, EvidenceNativeEvent, EvidenceNativeObject,
-    EvidenceNativeSummary, EvidenceSourceKind as Source, MAX_EVIDENCE_OBJECTS,
-    MAX_EVIDENCE_PATH_UNITS, ObjectLocation, RegistryValueName, TimestampMs,
+    EvidenceNativeSummary, EvidenceOrigin as Origin, EvidenceOriginCoverage,
+    EvidenceOriginReason as Reason, EvidenceScanMode as Mode, EvidenceSourceKind as Source,
+    MAX_EVIDENCE_OBJECTS, MAX_EVIDENCE_PATH_UNITS, ObjectLocation, RegistryValueName, TimestampMs,
 };
 use std::{
     ops::ControlFlow,
@@ -23,7 +25,40 @@ fn fresh(source: Source) -> EvidenceCoverage {
         issues: 0,
     }
 }
-pub(super) fn unavailable() -> EvidenceNativeSummary {
+fn fresh_origin(origin: Origin, mode: Mode) -> EvidenceOriginCoverage {
+    let (status, reason) =
+        if mode == Mode::ExpandedRegistry && !origin.implemented() && origin != Origin::Environment
+        {
+            (Status::Unavailable, Reason::NoExactAnchor)
+        } else {
+            (Status::NotRun, Reason::NotRequested)
+        };
+    EvidenceOriginCoverage {
+        origin,
+        status,
+        reason,
+        observed: 0,
+        emitted: 0,
+        skipped: 0,
+        issues: 0,
+        raw_value_reads: 0,
+        raw_bytes_read: 0,
+    }
+}
+fn origins_for(
+    mode: Mode,
+    mut initial: impl FnMut(&mut EvidenceOriginCoverage),
+) -> Vec<EvidenceOriginCoverage> {
+    mode.origins()
+        .iter()
+        .map(|origin| {
+            let mut coverage = fresh_origin(*origin, mode);
+            initial(&mut coverage);
+            coverage
+        })
+        .collect()
+}
+pub(super) fn unavailable(mode: Mode) -> EvidenceNativeSummary {
     EvidenceNativeSummary {
         binding_invalidated: false,
         coverage: SOURCES
@@ -33,33 +68,67 @@ pub(super) fn unavailable() -> EvidenceNativeSummary {
                 ..fresh(source)
             })
             .to_vec(),
+        origin_coverage: origins_for(mode, |row| {
+            if row.origin.implemented() {
+                row.status = Status::Unavailable;
+                row.reason = Reason::ScopeUnavailable;
+                row.issues = (row.origin != Origin::AppPaths) as u32;
+            }
+        }),
     }
 }
-pub(super) fn expired_binding() -> EvidenceNativeSummary {
+pub(super) fn expired_binding(mode: Mode) -> EvidenceNativeSummary {
     EvidenceNativeSummary {
         binding_invalidated: true,
-        coverage: [
+        coverage: vec![
             EvidenceCoverage {
                 status: Status::Partial,
                 issues: 1,
                 ..fresh(Source::Registration)
             },
             fresh(Source::InstallTree),
-        ]
-        .to_vec(),
+        ],
+        origin_coverage: origins_for(mode, |row| {
+            if row.origin == Origin::ExactRegistration {
+                row.status = Status::Partial;
+                row.reason = Reason::Invalidated;
+                row.issues = 1;
+            }
+        }),
     }
 }
-pub(super) fn cancelled() -> EvidenceNativeSummary {
+pub(super) fn cancelled(mode: Mode) -> EvidenceNativeSummary {
     EvidenceNativeSummary {
         binding_invalidated: false,
-        coverage: [
+        coverage: vec![
             EvidenceCoverage {
                 status: Status::Cancelled,
                 ..fresh(Source::Registration)
             },
             fresh(Source::InstallTree),
-        ]
-        .to_vec(),
+        ],
+        origin_coverage: origins_for(mode, |row| {
+            if row.origin == Origin::ExactRegistration {
+                row.status = Status::Cancelled;
+                row.reason = Reason::Cancelled;
+            }
+        }),
+    }
+}
+fn origin_of(source: Source) -> Origin {
+    match source {
+        Source::Registration => Origin::ExactRegistration,
+        Source::InstallTree => Origin::InstallTree,
+    }
+}
+fn default_reason(status: Status) -> Reason {
+    match status {
+        Status::Complete => Reason::Completed,
+        Status::Partial => Reason::ScopeUnavailable,
+        Status::Unavailable => Reason::ScopeUnavailable,
+        Status::Cancelled => Reason::Cancelled,
+        Status::Truncated => Reason::Limit,
+        Status::NotRun => Reason::NotRequested,
     }
 }
 pub(super) fn observed_now() -> Option<TimestampMs> {
@@ -90,7 +159,11 @@ pub(super) struct Scan<'a, F> {
     started: Instant,
     binding_deadline: Instant,
     coverage: [EvidenceCoverage; 2],
+    origins: [EvidenceOriginCoverage; 13],
+    raw: [ProofReadTally; 13],
+    mode: Mode,
     active: Option<Source>,
+    active_origin: Option<Origin>,
     halt: Option<Status>,
     callback_stopped: bool,
     binding_invalidated: bool,
@@ -99,14 +172,23 @@ pub(super) struct Scan<'a, F> {
     pending: Vec<EvidenceNativeObject>,
 }
 impl<'a, F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>> Scan<'a, F> {
-    pub(super) fn new(cancel: &'a AtomicBool, binding_deadline: Instant, emit: F) -> Self {
+    pub(super) fn new(
+        cancel: &'a AtomicBool,
+        binding_deadline: Instant,
+        mode: Mode,
+        emit: F,
+    ) -> Self {
         Self {
             cancel,
             emit,
             started: Instant::now(),
             binding_deadline,
             coverage: SOURCES.map(fresh),
+            origins: Origin::ALL.map(|origin| fresh_origin(origin, mode)),
+            raw: std::array::from_fn(|_| ProofReadTally::default()),
+            mode,
             active: None,
+            active_origin: None,
             halt: None,
             callback_stopped: false,
             binding_invalidated: false,
@@ -117,6 +199,67 @@ impl<'a, F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>> Scan<'a, F> {
     }
     fn slot(&mut self, source: Source) -> &mut EvidenceCoverage {
         &mut self.coverage[if source == Source::Registration { 0 } else { 1 }]
+    }
+    fn origin_slot(&mut self, origin: Origin) -> &mut EvidenceOriginCoverage {
+        &mut self.origins[origin as usize - 1]
+    }
+    pub(super) fn proof_tally(&mut self, origin: Origin) -> &mut ProofReadTally {
+        &mut self.raw[origin as usize - 1]
+    }
+    fn current_origin(&self, source: Source) -> Origin {
+        self.active_origin
+            .filter(|origin| origin.source() == source)
+            .unwrap_or_else(|| origin_of(source))
+    }
+    fn origin_copy(&mut self, origin: Origin) -> EvidenceOriginCoverage {
+        let tally = &self.raw[origin as usize - 1];
+        let (reads, bytes) = (tally.reads, tally.bytes);
+        let coverage = self.origin_slot(origin);
+        coverage.raw_value_reads = reads;
+        coverage.raw_bytes_read = bytes;
+        *coverage
+    }
+    pub(super) fn begin_origin(&mut self, origin: Origin) -> bool {
+        self.active_origin = Some(origin);
+        if !self.checkpoint() {
+            return false;
+        }
+        let row = self.origin_slot(origin);
+        row.status = Status::Partial;
+        row.reason = Reason::Changed;
+        true
+    }
+    pub(super) fn end_origin(&mut self, origin: Origin, status: Status, reason: Reason) {
+        let _ = self.checkpoint();
+        self.flush();
+        let halt = self.halt;
+        let invalidated = self.binding_invalidated;
+        let row = self.origin_slot(origin);
+        row.status = match halt {
+            Some(why) => why,
+            None if status == Status::Complete
+                && (row.issues != 0 || row.observed != row.emitted || row.skipped != 0) =>
+            {
+                Status::Partial
+            }
+            None => status,
+        };
+        row.reason = if invalidated {
+            Reason::Invalidated
+        } else if row.status != status {
+            default_reason(row.status)
+        } else {
+            reason
+        };
+        if row.status == Status::Complete {
+            row.reason = Reason::Completed;
+        }
+        if row.status == Status::NotRun {
+            row.reason = Reason::NotRequested;
+        }
+        let copy = self.origin_copy(origin);
+        self.active_origin = None;
+        self.send(EvidenceNativeEvent::OriginProgress(copy));
     }
     pub(super) fn cancel(&self) -> &'a AtomicBool {
         self.cancel
@@ -207,16 +350,23 @@ impl<'a, F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>> Scan<'a, F> {
     }
     pub(super) fn begin(&mut self, source: Source) -> bool {
         self.active = Some(source);
+        self.active_origin = Some(origin_of(source));
         if !self.checkpoint() {
-            self.slot(source).status = self.halt.unwrap_or(Status::Unavailable);
+            let status = self.halt.unwrap_or(Status::Unavailable);
+            self.slot(source).status = status;
+            let origin = origin_of(source);
+            let row = self.origin_slot(origin);
+            row.status = status;
+            row.reason = default_reason(status);
             self.active = None;
+            self.active_origin = None;
             return false;
         }
         let coverage = self.slot(source);
         coverage.status = Status::Partial;
         let copy = *coverage;
         self.send(EvidenceNativeEvent::Progress(copy));
-        self.checkpoint()
+        self.begin_origin(origin_of(source))
     }
     pub(super) fn observe(&mut self, source: Source) -> bool {
         if !self.checkpoint() {
@@ -228,14 +378,21 @@ impl<'a, F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>> Scan<'a, F> {
         }
         self.total_observed += 1;
         self.slot(source).observed += 1;
+        let origin = self.current_origin(source);
+        self.origin_slot(origin).observed += 1;
         true
     }
     pub(super) fn issue(&mut self, source: Source) {
         let coverage = self.slot(source);
         coverage.issues = coverage.issues.saturating_add(1);
+        let origin = self.current_origin(source);
+        let row = self.origin_slot(origin);
+        row.issues = row.issues.saturating_add(1);
     }
     pub(super) fn skip(&mut self, source: Source) {
         self.slot(source).skipped += 1;
+        let origin = self.current_origin(source);
+        self.origin_slot(origin).skipped += 1;
         self.issue(source);
     }
     pub(super) fn truncate(&mut self, source: Source) {
@@ -267,6 +424,51 @@ impl<'a, F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>> Scan<'a, F> {
         }
         self.checkpoint()
     }
+    /// Deliver the exact AppPaths key/default pair together, while both native
+    /// proof handles are retained. The combined budget is reserved first, so
+    /// a quantity/path/cancel boundary cannot expose a dangling key row.
+    /// Returns true only if both observations reached the callback (which the
+    /// caller must then independently revalidate after return).
+    pub(super) fn push_reference_pair(
+        &mut self,
+        key: EvidenceNativeObject,
+        value: EvidenceNativeObject,
+    ) -> bool {
+        let source = Source::Registration;
+        let origin = Origin::AppPaths;
+        if !self.checkpoint() {
+            return false;
+        }
+        if key.validate().is_err()
+            || value.validate().is_err()
+            || key.origins != [origin]
+            || value.origins != [origin]
+        {
+            self.skip(source);
+            self.skip(source);
+            return false;
+        }
+        let units = path_units(&key).saturating_add(path_units(&value));
+        if self.total_path_units.saturating_add(units) > MAX_EVIDENCE_PATH_UNITS {
+            self.skip(source);
+            self.skip(source);
+            self.truncate(source);
+            return false;
+        }
+        // ExactRegistration was already flushed at its origin boundary; still
+        // preserve the batch cap if future callers have other pending records.
+        if self.pending.len() + 2 > MAX_BATCH {
+            self.flush();
+            if !self.checkpoint() {
+                return false;
+            }
+        }
+        let emitted = self.origin_slot(origin).emitted;
+        self.total_path_units += units;
+        self.pending.extend([key, value]);
+        self.flush();
+        self.origin_slot(origin).emitted == emitted + 2
+    }
     fn flush(&mut self) {
         if self.pending.is_empty() {
             return;
@@ -279,10 +481,16 @@ impl<'a, F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>> Scan<'a, F> {
         let batch = std::mem::replace(&mut self.pending, Vec::with_capacity(MAX_BATCH));
         for object in &batch {
             self.slot(object.source).emitted += 1;
+            for origin in &object.origins {
+                self.origin_slot(*origin).emitted += 1;
+            }
         }
         self.send(EvidenceNativeEvent::Batch(batch));
     }
     pub(super) fn end(&mut self, source: Source, status: Status) {
+        if let Some(origin) = self.active_origin {
+            self.end_origin(origin, status, default_reason(status));
+        }
         let _ = self.checkpoint();
         self.flush();
         let halt = self.halt;
@@ -309,8 +517,15 @@ impl<'a, F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>> Scan<'a, F> {
         if let Some(active) = self.active {
             self.end(active, Status::Partial);
         }
+        let origin_coverage = self
+            .mode
+            .origins()
+            .iter()
+            .map(|origin| self.origin_copy(*origin))
+            .collect();
         EvidenceNativeSummary {
             coverage: self.coverage.to_vec(),
+            origin_coverage,
             binding_invalidated: self.binding_invalidated,
         }
     }

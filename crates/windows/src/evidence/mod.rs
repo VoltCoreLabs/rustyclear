@@ -1,7 +1,10 @@
 //! Explicit selected-app metadata scan. No content reads except transient exact
-//! registration InstallLocation, no arbitrary roots, writes, execution or backup.
+//! registration InstallLocation / exact App Paths default proof. No arbitrary
+//! roots, writes, execution, raw retention or backup.
 use rustyclear_domain::{EvidenceNativeEvent, EvidenceNativeSummary, EvidenceScanScope};
 use std::{ops::ControlFlow, sync::atomic::AtomicBool, time::Instant};
+#[cfg(windows)]
+mod app_paths;
 #[cfg(any(windows, test))]
 mod directory;
 #[cfg(windows)]
@@ -25,27 +28,59 @@ pub fn scan_selected_app(
     binding_deadline: Instant,
     emit: impl FnMut(EvidenceNativeEvent) -> ControlFlow<()>,
 ) -> EvidenceNativeSummary {
-    use rustyclear_domain::{EvidenceCoverageStatus as Status, EvidenceSourceKind as Source};
+    use rustyclear_domain::{
+        EvidenceCoverageStatus as Status, EvidenceOrigin as Origin, EvidenceOriginReason as Reason,
+        EvidenceScanMode as Mode, EvidenceSourceKind as Source,
+    };
+    let mode = request.mode;
     if cancel.load(std::sync::atomic::Ordering::Acquire) {
-        return limits::cancelled();
+        return limits::cancelled(mode);
     }
     if Instant::now() >= binding_deadline {
-        return limits::expired_binding();
+        return limits::expired_binding(mode);
     }
     let owner = scope::verify_owner(request);
     if cancel.load(std::sync::atomic::Ordering::Acquire) {
-        return limits::cancelled();
+        return limits::cancelled(mode);
     }
     if Instant::now() >= binding_deadline {
-        return limits::expired_binding();
+        return limits::expired_binding(mode);
     }
     let Some(owner) = owner else {
-        return limits::unavailable();
+        return limits::unavailable(mode);
     };
-    let mut scan = limits::Scan::new(cancel, binding_deadline, emit);
+    let mut scan = limits::Scan::new(cancel, binding_deadline, mode, emit);
     if scan.begin(Source::Registration) {
         let registrations = registry::scan(request, &mut scan);
-        scan.end(Source::Registration, registrations.status);
+        scan.end_origin(
+            Origin::ExactRegistration,
+            registrations.status,
+            registrations.reason,
+        );
+        let group_status = if mode == Mode::ExpandedRegistry {
+            let app_status = if scan.begin_origin(Origin::AppPaths) {
+                let result = app_paths::scan(request, registrations.root_confirmed, &mut scan);
+                scan.end_origin(Origin::AppPaths, result.status, result.reason);
+                result.status
+            } else {
+                scan.end_origin(Origin::AppPaths, Status::NotRun, Reason::NotRequested);
+                Status::NotRun
+            };
+            // Other expanded registry origins are explicit unavailable/not-run;
+            // a complete proof of these exact sources is not a full registry sweep.
+            if registrations.status == Status::Truncated || app_status == Status::Truncated {
+                Status::Truncated
+            } else if registrations.status == Status::Unavailable
+                && app_status == Status::Unavailable
+            {
+                Status::Unavailable
+            } else {
+                Status::Partial
+            }
+        } else {
+            registrations.status
+        };
+        scan.end(Source::Registration, group_status);
         if scan.begin(Source::InstallTree) {
             let status = if registrations.root_confirmed {
                 files::scan(request, &owner, &mut scan)
@@ -60,14 +95,44 @@ pub fn scan_selected_app(
 }
 #[cfg(not(windows))]
 pub fn scan_selected_app(
-    _: &EvidenceScanScope,
+    request: &EvidenceScanScope,
     _: &AtomicBool,
     _: Instant,
     _: impl FnMut(EvidenceNativeEvent) -> ControlFlow<()>,
 ) -> EvidenceNativeSummary {
-    use rustyclear_domain::{EvidenceCoverage, EvidenceCoverageStatus, EvidenceSourceKind};
+    use rustyclear_domain::{
+        EvidenceCoverage, EvidenceCoverageStatus, EvidenceOrigin, EvidenceOriginCoverage,
+        EvidenceOriginReason, EvidenceSourceKind,
+    };
     EvidenceNativeSummary {
         binding_invalidated: false,
+        origin_coverage: request
+            .mode
+            .origins()
+            .iter()
+            .map(|&origin| EvidenceOriginCoverage {
+                origin,
+                status: if origin == EvidenceOrigin::Environment {
+                    EvidenceCoverageStatus::NotRun
+                } else {
+                    EvidenceCoverageStatus::Unavailable
+                },
+                reason: if origin == EvidenceOrigin::Environment {
+                    EvidenceOriginReason::NotRequested
+                } else {
+                    EvidenceOriginReason::Unsupported
+                },
+                observed: 0,
+                emitted: 0,
+                skipped: 0,
+                issues: matches!(
+                    origin,
+                    EvidenceOrigin::InstallTree | EvidenceOrigin::ExactRegistration
+                ) as u32,
+                raw_value_reads: 0,
+                raw_bytes_read: 0,
+            })
+            .collect(),
         coverage: [
             EvidenceSourceKind::Registration,
             EvidenceSourceKind::InstallTree,

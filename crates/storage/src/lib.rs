@@ -37,7 +37,7 @@ pub use shell_preferences::{ShellPreferences, SidebarPreference, WindowGeometry}
 pub use review::{
     DRY_RUN_REVIEW_WINDOW_MS, DryRunRequest, EvidencePrepareRequest, EvidenceScanAnchor,
     EvidenceScanHeader, EvidenceScanPage, PlanVersion, ReviewSeal, StoredDryRun,
-    evidence_path_contains,
+    evidence_app_paths_key, evidence_path_contains,
 };
 
 pub struct Store {
