@@ -767,15 +767,13 @@ impl Desktop {
                         && !this.storage.saving()
                         && !this.storage.layout_saving()
                         && this.inventory.phase != ScanPhase::Saving
+                        && !matches!(this.storage.theme, ThemeState::Error(_))
+                        && !matches!(this.storage.layout, LayoutState::Error(_))
+                        && this.inventory.error.is_none()
                     {
-                        if !matches!(this.storage.theme, ThemeState::Error(_))
-                            && !matches!(this.storage.layout, LayoutState::Error(_))
-                            && this.inventory.error.is_none()
-                        {
-                            this.closing_since = None;
-                            window.remove_window();
-                            return false;
-                        }
+                        this.closing_since = None;
+                        window.remove_window();
+                        return false;
                     }
                     if changed {
                         cx.notify();
