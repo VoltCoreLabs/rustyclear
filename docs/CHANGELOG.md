@@ -1,10 +1,17 @@
 # Изменения
 
-## 2026-12-29 — F03, отдельная loaded-SID область (отдельный PR, приёмка ожидается)
+## 2026-12-29 — F01-completion, оболочка и настройки (приёмка ожидается)
+
+- SQLite v5 shell_preferences: сохранённая нормальная геометрия или её точное отсутствие, signed physical origin, logical client size/DPI bounds; отдельные Auto/Wide/Compact и три группы sidebar, additive migration сохраняет v1–4. Обычный cargo run, без feature flag.
+- Startup ожидание прежнего Store actor до 2 с, собственный HWND синхронно при старте в рабочей области доступного монитора, actual DPI/frame/client revalidation и limited fallback; никогда поздний скачок после загрузки. Generation/coalescing, 400 мс debounce, сохранение последней записи, явные error/pending, без записи выдуманного startup default.
+- Sidebar 216/56 и Auto <1120, ручная настройка Wide/Compact, группы, keyboard/focus. Внутренняя Light/Dark native component gallery, synthetic-only ignored test, не экран релизного продукта.
+- Windows CI/нативный visual/monitor/DPI/UIA/VM для этого нового среза ещё не подтверждены. Scoped fmt/static/locked metadata; direct lock edge raw-window-handle 0.6.2. Не считать F01 полный DoD только по исходникам.
+
+## 2026-12-29 — F03, отдельная loaded-SID область (PR #6 принят по CI, native приёмка открыта)
 
 - Независимый экран «Другой загруженный профиль»: два явных действия (разрешить ограниченный list SID, выбрать и подтвердить чтение одного SID), отдельный typed foreign source/status/coverage, owner check, срок выбора 10 минут, bounded list 128 вариантов/4096 ключей/5 секунд. Default семь источников прежние; нет загрузки hive, повышения прав или автоматического чужого скана.
-- Читаются только восемь разрешённых регистрационных полей, без путей/uninstall/modify/URL/иконок и без MSI/PE/App Paths. В RAM сессии стабильный ordinal view ID, только внутри точного выбранного SID; нет v5, записи в SQLite, alias в обычный каталог или observation token. Нет preview/clipboard/path/удаления; UI немедленно очищает область при возврате/отмене, работник кооперативно отменяется, stale результаты отбрасываются.
-- Scoped fmt/статические проверки и компактные синтетические сценарии написаны; Windows CI/реальный экран/VM не подтверждены. PR #5 первый CI выявил отсутствие PathBuf, исправленный CI прошёл, родительский PR слит в main 475ea6d3; текущий срез отдельный и ожидает собственного CI/квалификации. Реальных чужих профилей никто не читал, полный F03 DoD не закрыт.
+- Читаются только восемь разрешённых регистрационных полей, без путей/uninstall/modify/URL/иконок и без MSI/PE/App Paths. В RAM сессии стабильный ordinal view ID, только внутри точного выбранного SID; нет миграции для чужой области или записи её данных в SQLite (v5 только настройки оболочки), alias в обычный каталог или observation token. Нет preview/clipboard/path/удаления; UI немедленно очищает область при возврате/отмене, работник кооперативно отменяется, stale результаты отбрасываются.
+- Scoped fmt/static и компактные fixtures: [Windows CI PR #6](https://github.com/VoltCoreLabs/rustyclear/actions/runs/52527955974) на 841cff5a прошёл fmt/Clippy/build/60 ordinary PASS/0 failed/4 ignored; merge main1fa03303. Реальный экран/VM и чужой live scan не подтверждены. Реальных чужих профилей никто не читал, полный F03 DoD не закрыт.
 
 ## 2026-12-29 — F03-completion, рабочий каталог (текущая cloud-реализация, приёмка ожидается)
 

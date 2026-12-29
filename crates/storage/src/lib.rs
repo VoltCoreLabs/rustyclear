@@ -10,6 +10,7 @@ mod preferences;
 mod profile;
 mod review;
 mod schema;
+mod shell_preferences;
 
 #[cfg(test)]
 mod tests;
@@ -27,6 +28,7 @@ pub use inventory::{
     RegistrationMetadata, RegistrationState, arp_product_code,
 };
 pub use preferences::{CatalogDensity, CatalogSortColumn, ProgramTablePreferences};
+pub use shell_preferences::{ShellPreferences, SidebarPreference, WindowGeometry};
 
 pub use review::{DRY_RUN_REVIEW_WINDOW_MS, DryRunRequest, PlanVersion, StoredDryRun};
 

@@ -30,4 +30,6 @@ pub enum DomainError {
     InvalidStep,
     #[error("invalid quarantine metadata")]
     InvalidQuarantine,
+    #[error("invalid persisted window geometry")]
+    InvalidWindowGeometry,
 }

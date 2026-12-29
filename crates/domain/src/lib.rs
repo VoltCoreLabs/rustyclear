@@ -8,6 +8,7 @@ mod id;
 mod operation;
 mod plan;
 mod quarantine;
+mod window_geometry;
 mod windows_text;
 
 pub use application::*;
@@ -18,6 +19,7 @@ pub use id::*;
 pub use operation::*;
 pub use plan::*;
 pub use quarantine::*;
+pub use window_geometry::WindowGeometry;
 pub use windows_text::*;
 
 use serde::{Deserialize, Serialize};

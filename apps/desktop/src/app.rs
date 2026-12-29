@@ -7,6 +7,7 @@ use gpui::{
 use rustyclear_domain::ApplicationId;
 use rustyclear_ui::{
     components::{
+        navigation::SidebarPreference,
         programs::{
             ProgramColumn, ProgramIcon, ProgramInspectorResizeEvent, ProgramMenuAction,
             ProgramResizeEvent, ProgramRowEvent,
@@ -25,9 +26,11 @@ use crate::{
         query::Filter,
     },
     loaded_scope::{LoadedScope, ScopeConfirmation},
+    navigation::SidebarGroup,
     program_menu::ProgramMenu,
     review::{ReviewContent, ReviewState},
-    storage_worker::{LayoutState, StorageState, ThemeState},
+    shell::{self, ShellView},
+    storage_worker::{LayoutState, ShellState, StorageState, ThemeState},
     views,
 };
 
@@ -86,6 +89,10 @@ pub(super) enum Command {
     ScanLoadedProfile(ScopeConfirmation),
     CancelLoadedScope,
     LeaveLoadedScope,
+    SetSidebarPreference(SidebarPreference),
+    ToggleSidebarCompact,
+    ToggleSidebarGroup(SidebarGroup),
+    RetryShellSave,
 }
 
 pub(super) struct Desktop {
@@ -97,6 +104,15 @@ pub(super) struct Desktop {
     pub probe_error: Option<String>,
     pub probing: bool,
     pub storage: StorageState,
+    pub shell: ShellView,
+    pub sidebar_preference: SidebarPreference,
+    pub sidebar_groups: [bool; 3],
+    pub sidebar_group_focus: [FocusHandle; 3],
+    pub sidebar_toggle_focus: FocusHandle,
+    pub sidebar_preference_focus: [FocusHandle; 3],
+    pub shell_retry_focus: FocusHandle,
+    effective_sidebar_compact: bool,
+    shell_save_running: bool,
     pub inventory: Inventory,
     pub loaded_scope: LoadedScope,
     pub loaded_scope_open_focus: FocusHandle,
@@ -141,10 +157,33 @@ pub(super) struct Desktop {
     _appearance: Subscription,
     _activation: Subscription,
     _table_blur: Subscription,
+    _bounds: Subscription,
 }
 
 impl Desktop {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>, has_local_font: bool) -> Self {
+    pub fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        has_local_font: bool,
+        storage: StorageState,
+        initial_theme: ThemeMode,
+        initial_shell: Option<rustyclear_storage::ShellPreferences>,
+    ) -> Self {
+        // Synchronous startup lifecycle only; normal GPUI creation remains
+        // visible and no asynchronous preference result may reposition it.
+        let restore_feedback = shell::restore_once(
+            window,
+            initial_shell.and_then(|preferences| preferences.window),
+        );
+        let shell = ShellView::new(initial_shell, shell::capture(window), restore_feedback);
+        let initial_navigation = initial_shell.unwrap_or_default();
+        let sidebar_preference = shell::ui_sidebar(initial_navigation.sidebar);
+        let effective_sidebar_compact = sidebar_preference.compact(window.viewport_size().width);
+        let bounds = cx.observe_window_bounds(window, |this, window, cx| {
+            this.capture_shell_bounds(window, cx);
+            this.sync_sidebar_focus(window);
+            this.schedule_shell_save(window, cx);
+        });
         let appearance = cx.observe_window_appearance(window, |_, _, cx| cx.notify());
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
@@ -163,7 +202,7 @@ impl Desktop {
                 cx.notify();
             }
         });
-        let search_palette = Palette::for_appearance(ThemeMode::System, window.appearance());
+        let search_palette = Palette::for_appearance(initial_theme, window.appearance());
         let search = cx.new(|cx| {
             let mut input = SearchInput::new(search_palette, cx);
             #[cfg(test)]
@@ -198,13 +237,26 @@ impl Desktop {
         );
         let mut desktop = Self {
             page: Page::Overview,
-            theme: ThemeMode::System,
+            theme: initial_theme,
             font: font_for_ui(has_local_font),
             has_local_font,
             found_host: None,
             probe_error: None,
             probing: false,
-            storage: StorageState::new(),
+            storage,
+            shell,
+            sidebar_preference,
+            sidebar_groups: initial_navigation.groups_expanded,
+            sidebar_group_focus: std::array::from_fn(|i| {
+                cx.focus_handle().tab_index([-7, -4, -3][i]).tab_stop(true)
+            }),
+            sidebar_toggle_focus: cx.focus_handle().tab_index(-8).tab_stop(true),
+            sidebar_preference_focus: std::array::from_fn(|i| {
+                cx.focus_handle().tab_index(8 + i as isize).tab_stop(true)
+            }),
+            shell_retry_focus: cx.focus_handle().tab_index(11).tab_stop(true),
+            effective_sidebar_compact,
+            shell_save_running: false,
             inventory: Inventory::new(),
             loaded_scope: LoadedScope::default(),
             loaded_scope_open_focus: cx.focus_handle().tab_index(32).tab_stop(true),
@@ -235,7 +287,7 @@ impl Desktop {
             search_palette,
             inspector_overlay: window.viewport_size().width
                 < gpui::px(rustyclear_ui::theme::geometry::INSPECTOR_OVERLAY_THRESHOLD),
-            programs_focus: cx.focus_handle().tab_index(2).tab_stop(true),
+            programs_focus: cx.focus_handle().tab_index(-5).tab_stop(true),
             table_focus,
             details_focus: cx.focus_handle().tab_index(14).tab_stop(true),
             filter_focus: std::array::from_fn(|i| {
@@ -247,9 +299,9 @@ impl Desktop {
             sort_focus: cx.focus_handle().tab_index(16).tab_stop(true),
             overview_programs_focus: cx.focus_handle().tab_index(6).tab_stop(true),
             _search: search_subscription,
-            overview_focus: cx.focus_handle().tab_index(1).tab_stop(true),
-            history_focus: cx.focus_handle().tab_index(3).tab_stop(true),
-            settings_focus: cx.focus_handle().tab_index(4).tab_stop(true),
+            overview_focus: cx.focus_handle().tab_index(-6).tab_stop(true),
+            history_focus: cx.focus_handle().tab_index(-2).tab_stop(true),
+            settings_focus: cx.focus_handle().tab_index(-1).tab_stop(true),
             refresh_focus: cx.focus_handle().tab_index(5).tab_stop(true),
             theme_focus: [
                 cx.focus_handle().tab_index(5).tab_stop(true),
@@ -260,17 +312,39 @@ impl Desktop {
             _appearance: appearance,
             _activation: activation,
             _table_blur: table_blur,
+            _bounds: bounds,
         };
         let view = cx.weak_entity();
-        // Never block the native close callback on SQLite. Briefly defer exit
-        // while a requested theme write is pending, then close after its ack.
-        window.on_window_should_close(cx, move |_, cx| {
+        // Never block the native close callback on SQLite. Flush the newest
+        // shell/theme/table writes and defer exit while acknowledgement is pending.
+        window.on_window_should_close(cx, move |window, cx| {
             let Some(view) = view.upgrade() else {
                 return true;
             };
             view.update(cx, |this, cx| {
                 this.loaded_scope.leave();
-                if !this.storage.saving()
+                // A final own-window sample includes movement immediately
+                // before closing, even while the debounce timer is pending.
+                this.capture_shell_bounds(window, cx);
+                if this.shell.dirty() {
+                    if this.shell.known {
+                        this.save_shell_now(window, cx, false);
+                    } else {
+                        // A request behind another operation is coalesced by
+                        // the same actor; never abandon dirty unknown fields.
+                        this.storage.refresh();
+                    }
+                } else if this.closing_since.is_none()
+                    && this.shell.edited
+                    && this.shell.known
+                    && matches!(this.storage.shell, ShellState::Error(_))
+                {
+                    // Retry a failed latest shell write once on explicit close.
+                    this.save_shell_now(window, cx, true);
+                }
+                this.poll_storage(window, cx);
+                if !this.shell_unconfirmed()
+                    && !this.storage.saving()
                     && !this.storage.layout_saving()
                     && this.inventory.phase != ScanPhase::Saving
                 {
@@ -288,8 +362,8 @@ impl Desktop {
             })
         });
         window.focus(&desktop.overview_focus);
+        desktop.accept_loaded_layout(window, cx);
         desktop.refresh_host(cx);
-        desktop.storage.refresh();
         desktop.poll_storage(window, cx);
         desktop
     }
@@ -318,6 +392,10 @@ impl Desktop {
                 command,
                 Command::Open(_)
                     | Command::SetTheme(_)
+                    | Command::SetSidebarPreference(_)
+                    | Command::ToggleSidebarCompact
+                    | Command::ToggleSidebarGroup(_)
+                    | Command::RetryShellSave
                     | Command::ListLoadedProfiles(_)
                     | Command::ScanLoadedProfile(_)
                     | Command::CancelLoadedScope
@@ -410,6 +488,39 @@ impl Desktop {
             }
             Command::ResetLayout => self.reset_layout(window, cx),
             Command::RetryLayoutSave => self.save_layout(window, cx),
+            Command::SetSidebarPreference(preference) => {
+                self.set_sidebar_preference(preference, window, cx)
+            }
+            Command::ToggleSidebarCompact => {
+                let selected = if self
+                    .sidebar_preference
+                    .compact(window.viewport_size().width)
+                {
+                    SidebarPreference::Wide
+                } else {
+                    SidebarPreference::Compact
+                };
+                self.set_sidebar_preference(selected, window, cx);
+            }
+            Command::ToggleSidebarGroup(group) => {
+                if !self
+                    .sidebar_preference
+                    .compact(window.viewport_size().width)
+                {
+                    let index = group.index();
+                    self.sidebar_groups[index] = !self.sidebar_groups[index];
+                    self.shell.mark_group(index, Instant::now());
+                    self.sync_sidebar_focus(window);
+                    self.schedule_shell_save(window, cx);
+                }
+            }
+            Command::RetryShellSave => {
+                if self.shell.known {
+                    self.save_shell_now(window, cx, true);
+                } else {
+                    self.storage.refresh();
+                }
+            }
             Command::EnterLoadedScope => self.enter_loaded_scope(window),
             Command::ListLoadedProfiles(generation) => {
                 self.list_loaded_profiles(generation, window, cx)
@@ -515,6 +626,123 @@ impl Desktop {
         .detach();
     }
 
+    fn set_sidebar_preference(
+        &mut self,
+        preference: SidebarPreference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sidebar_preference != preference {
+            self.sidebar_preference = preference;
+            self.shell.mark_sidebar(Instant::now());
+            self.sync_sidebar_focus(window);
+            self.schedule_shell_save(window, cx);
+        }
+    }
+
+    fn sync_sidebar_focus(&mut self, window: &mut Window) {
+        let compact = self
+            .sidebar_preference
+            .compact(window.viewport_size().width);
+        if compact
+            && compact != self.effective_sidebar_compact
+            && self
+                .sidebar_group_focus
+                .iter()
+                .any(|handle| handle.is_focused(window))
+        {
+            window.focus(&self.sidebar_toggle_focus);
+        } else if !compact {
+            // A late preference load or a rail-to-wide transition can hide
+            // an inactive route that still owns keyboard focus. The active
+            // route is always visible; move hidden route focus to its header.
+            let applications = SidebarGroup::Applications.index();
+            let tools = SidebarGroup::Tools.index();
+            if !self.sidebar_groups[applications]
+                && ((self.page != Page::Overview && self.overview_focus.is_focused(window))
+                    || (self.page != Page::Programs && self.programs_focus.is_focused(window)))
+            {
+                window.focus(&self.sidebar_group_focus[applications]);
+            } else if !self.sidebar_groups[tools]
+                && self.page != Page::History
+                && self.history_focus.is_focused(window)
+            {
+                window.focus(&self.sidebar_group_focus[tools]);
+            }
+        }
+        self.effective_sidebar_compact = compact;
+    }
+
+    fn capture_shell_bounds(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self
+            .shell
+            .record_normal(shell::capture(window), Instant::now())
+        {
+            cx.notify();
+        }
+    }
+
+    fn accept_loaded_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(loaded) = self.storage.loaded_shell.take() {
+            self.shell.merge_loaded(
+                loaded,
+                &mut self.sidebar_preference,
+                &mut self.sidebar_groups,
+            );
+            self.sync_sidebar_focus(window);
+            if self.closing_since.is_some() && self.shell.dirty() {
+                self.save_shell_now(window, cx, false);
+            } else {
+                self.schedule_shell_save(window, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn shell_unconfirmed(&self) -> bool {
+        self.shell.dirty()
+            || self.storage.shell_saving()
+            || (self.shell.edited && matches!(self.storage.shell, ShellState::Error(_)))
+    }
+
+    fn schedule_shell_save(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.shell_save_running || !self.shell.known || !self.shell.dirty() {
+            return;
+        }
+        self.shell_save_running = true;
+        let timer = cx.background_executor().clone();
+        cx.spawn_in(window, async move |view, cx| {
+            loop {
+                timer.timer(Duration::from_millis(100)).await;
+                let step = view.update_in(cx, |this, window, cx| {
+                    if this.shell.due(Instant::now()) {
+                        this.save_shell_now(window, cx, false);
+                    }
+                    let waiting = this.shell.known && this.shell.dirty();
+                    if !waiting {
+                        this.shell_save_running = false;
+                    }
+                    waiting
+                });
+                if !matches!(step, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn save_shell_now(&mut self, window: &Window, cx: &mut Context<Self>, force: bool) {
+        if let Some(preferences) =
+            self.shell
+                .take_save(self.sidebar_preference, self.sidebar_groups, force)
+        {
+            self.storage.save_shell(preferences);
+            self.poll_storage(window, cx);
+            cx.notify();
+        }
+    }
+
     fn poll_storage(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.storage.polling || !self.storage.busy() {
             return;
@@ -527,6 +755,7 @@ impl Desktop {
                 let result = view.update_in(cx, |this, window, cx| {
                     let changed = this.storage.poll(&mut this.theme);
                     this.accept_loaded_layout(window, cx);
+                    this.accept_loaded_shell(window, cx);
                     this.accept_inventory_commit(window, cx);
                     this.accept_review_result(window, cx);
                     let busy = this.storage.busy();
@@ -534,15 +763,16 @@ impl Desktop {
                         this.storage.polling = false;
                     }
                     if this.closing_since.is_some()
+                        && !this.shell_unconfirmed()
                         && !this.storage.saving()
                         && !this.storage.layout_saving()
                         && this.inventory.phase != ScanPhase::Saving
                     {
-                        this.closing_since = None;
                         if !matches!(this.storage.theme, ThemeState::Error(_))
                             && !matches!(this.storage.layout, LayoutState::Error(_))
                             && this.inventory.error.is_none()
                         {
+                            this.closing_since = None;
                             window.remove_window();
                             return false;
                         }

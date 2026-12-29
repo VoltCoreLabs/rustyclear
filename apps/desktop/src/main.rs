@@ -7,6 +7,7 @@ mod navigation;
 mod program_menu;
 mod review;
 mod screens;
+mod shell;
 mod storage_worker;
 mod views;
 
@@ -34,6 +35,10 @@ fn main() -> ExitCode {
     run_desktop()
 }
 fn run_desktop(#[cfg(test)] fixture: inventory::Catalog) -> ExitCode {
+    // The local Store actor loads preferences before any window exists. A
+    // bounded timeout falls back without ever applying geometry later.
+    let (mut storage, initial_theme) = storage_worker::StorageState::startup();
+    let initial_shell = storage.loaded_shell.take();
     let startup_failed = Rc::new(Cell::new(false));
     let report = startup_failed.clone();
     Application::new()
@@ -105,9 +110,16 @@ fn run_desktop(#[cfg(test)] fixture: inventory::Catalog) -> ExitCode {
                 }),
                 ..Default::default()
             };
-            match cx.open_window(options, |window, cx| {
-                cx.new(|cx| {
-                    let desktop = Desktop::new(window, cx, has_local_font);
+            match cx.open_window(options, move |window, cx| {
+                cx.new(move |cx| {
+                    let desktop = Desktop::new(
+                        window,
+                        cx,
+                        has_local_font,
+                        storage,
+                        initial_theme,
+                        initial_shell,
+                    );
                     #[cfg(test)]
                     {
                         let mut desktop = desktop;
