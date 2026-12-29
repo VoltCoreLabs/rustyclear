@@ -19,7 +19,11 @@ use rusqlite::{Connection, OpenFlags, params};
 use rustyclear_domain::ThemePreference;
 
 pub use error::StorageError;
-pub use history::{HistoryEntry, StorageSnapshot, UnresolvedStep};
+pub use history::{
+    HistoryApplicationName, HistoryAuditPage, HistoryCursor, HistoryDetail, HistoryEntry,
+    HistoryPage, HistoryReadStamp, HistoryScope, HistoryStep, HistoryStepPage, StorageSnapshot,
+    UnresolvedStep,
+};
 pub use inventory::{
     ArchitectureOrigin, EmbeddedSignatureState, ExecutableOrigin, InventoryCommit,
     InventoryCoverage, InventoryCoverageStatus, InventoryDetails, InventoryItem,

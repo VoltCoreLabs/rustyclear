@@ -11,6 +11,7 @@ use std::{
 };
 
 use crate::{
+    history_state::{HistoryCompletion, HistoryRequest},
     inventory::{CommitRequest, CommitResult, query::IndexedApplication},
     review::{ReviewCompletion, ReviewRequest},
 };
@@ -36,6 +37,7 @@ enum Request {
     },
     Inventory(CommitRequest),
     Review(ReviewRequest),
+    History(HistoryRequest),
 }
 
 #[derive(Clone, Copy)]
@@ -46,6 +48,7 @@ enum InFlight {
     SaveShell,
     Inventory(u64),
     Review(u64),
+    History(HistoryRequest),
 }
 
 impl Request {
@@ -57,6 +60,7 @@ impl Request {
             Self::SaveShell { .. } => InFlight::SaveShell,
             Self::Inventory(request) => InFlight::Inventory(request.generation),
             Self::Review(request) => InFlight::Review(request.sequence),
+            Self::History(request) => InFlight::History(*request),
         }
     }
 }
@@ -77,6 +81,7 @@ enum Outcome {
     },
     Inventory(CommitResult),
     Review(Box<ReviewCompletion>),
+    History(Box<HistoryCompletion>),
 }
 
 struct Worker {
@@ -143,6 +148,12 @@ impl Worker {
                                     .map_err(|error| error.to_string())
                             }),
                         }),
+                        Request::History(request) => {
+                            Outcome::History(Box::new(HistoryCompletion {
+                                request,
+                                result: opened.and_then(|db| request.read(db)),
+                            }))
+                        }
                         Request::Review(request) => Outcome::Review(Box::new(ReviewCompletion {
                             sequence: request.sequence,
                             result: opened.and_then(|db| {
@@ -216,6 +227,8 @@ pub(super) struct StorageState {
     pub inventory_result: Option<CommitResult>,
     review_queued: Option<ReviewRequest>,
     pub review_result: Option<ReviewCompletion>,
+    history_queued: Option<HistoryRequest>,
+    pub history_result: Option<HistoryCompletion>,
     refresh_queued: bool,
     desired_theme: Option<Request>,
     theme_generation: u64,
@@ -242,6 +255,8 @@ impl StorageState {
             inventory_result: None,
             review_queued: None,
             review_result: None,
+            history_queued: None,
+            history_result: None,
             refresh_queued: false,
             desired_theme: None,
             theme_generation: 0,
@@ -352,6 +367,18 @@ impl StorageState {
         self.pump();
     }
 
+    pub fn queue_history(&mut self, request: HistoryRequest) {
+        // One latest navigation request, independent from journal mutation or
+        // the general settings snapshot. The foreground validates generation.
+        self.history_queued = Some(request);
+        self.pump();
+    }
+
+    pub fn cancel_history(&mut self) {
+        self.history_queued = None;
+        self.history_result = None;
+    }
+
     pub fn busy(&self) -> bool {
         self.in_flight.is_some()
     }
@@ -433,6 +460,7 @@ impl StorageState {
             }
             Outcome::Inventory(result) => self.inventory_result = Some(result),
             Outcome::Review(result) => self.review_result = Some(*result),
+            Outcome::History(result) => self.history_result = Some(*result),
             Outcome::Saved { generation, result } => {
                 if generation != self.theme_generation {
                     return;
@@ -465,6 +493,8 @@ impl StorageState {
             Request::Inventory(request)
         } else if let Some(request) = self.review_queued.take() {
             Request::Review(request)
+        } else if let Some(request) = self.history_queued.take() {
+            Request::History(request)
         } else if std::mem::take(&mut self.refresh_queued) {
             Request::Snapshot
         } else {
@@ -517,6 +547,16 @@ impl StorageState {
         if let Some(sequence) = pending_review {
             self.review_result = Some(ReviewCompletion {
                 sequence,
+                result: Err(WORKER_ERROR.to_owned()),
+            });
+        }
+        let pending_history = self.history_queued.take().or(match in_flight {
+            Some(InFlight::History(request)) => Some(request),
+            _ => None,
+        });
+        if let Some(request) = pending_history {
+            self.history_result = Some(HistoryCompletion {
+                request,
                 result: Err(WORKER_ERROR.to_owned()),
             });
         }

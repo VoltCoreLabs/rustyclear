@@ -12,8 +12,11 @@ use gpui::{
 use rustyclear_ui::{
     assets::{BundledAssets, IconName, IconSize, icon, register_fonts},
     components::{
-        ButtonSize, ButtonState, ButtonVariant, HistoryRowData, HistoryState, HistoryTone,
-        button_sized, history_panel,
+        ButtonSize, ButtonState, ButtonVariant, HistoryAuditData, HistoryDetailData,
+        HistoryDetailState, HistoryFailureData, HistoryOutcomeData, HistoryRowData,
+        HistorySelectionRow, HistoryState, HistoryStepData, HistoryTone, HistoryTransitionData,
+        bind_history_keys, button_sized, history_detail_panel, history_panel,
+        history_panel_selectable,
         loaded_scope::{
             LoadedProfileRow, LoadedRegistrationRow, LoadedScopeState, bind_loaded_scope_keys,
             loaded_registration_row, loaded_registrations_table, loaded_scope_banner,
@@ -85,6 +88,10 @@ struct ThemePane {
     palette: Palette,
     font: Font,
     search: Entity<SearchInput>,
+    history_focus: FocusHandle,
+    history_scroll: ScrollHandle,
+    history_back_focus: FocusHandle,
+    history_open: bool,
     choice_focus: FocusHandle,
     detail_focus: FocusHandle,
     group_expanded: bool,
@@ -127,6 +134,10 @@ impl ThemePane {
             palette,
             font,
             search,
+            history_focus: cx.focus_handle().tab_stop(true),
+            history_scroll: ScrollHandle::new(),
+            history_back_focus: cx.focus_handle().tab_stop(true),
+            history_open: false,
             choice_focus: cx.focus_handle().tab_stop(true),
             detail_focus: cx.focus_handle().tab_stop(true),
             group_expanded: true,
@@ -642,20 +653,150 @@ impl ThemePane {
                     )),
             )
     }
+    fn history_sample(&self, cx: &Context<Self>) -> Div {
+        let palette = self.palette;
+        if self.history_open {
+            let detail = HistoryDetailData {
+                application: "Синтетическое приложение".into(),
+                application_provenance: "Тестовая запись имени на момент начала".into(),
+                operation_id: "Синтетический ID операции".into(),
+                plan_id: "Синтетический ID плана".into(),
+                revision: "1".into(),
+                mode: "Dry-run (образец)".into(),
+                scope: "Тестовая область".into(),
+                created: "2026-01-01 · тест".into(),
+                updated: "2026-01-01 · тест".into(),
+                status: "Частично завершено (образец)".into(),
+                result: "Демонстрационные сведения о сохранённых событиях, не исполнение".into(),
+                tone: HistoryTone::Warning,
+                operation_failure: None,
+                planned_steps: 2,
+                recorded_steps: 2,
+                audit_events: 2,
+                legacy_phase_events: 1,
+                unresolved_steps: 1,
+                steps: vec![
+                    HistoryStepData {
+                        number: "1".into(),
+                        action: "Review".into(),
+                        attempt: "1".into(),
+                        intent_at: "Тест · 10:00".into(),
+                        requires_reconciliation: false,
+                        outcome: Some(HistoryOutcomeData {
+                            when: "Тест · 10:01".into(),
+                            result: "Ошибка".into(),
+                            change: "Без изменений".into(),
+                            reason: None,
+                            tone: HistoryTone::Danger,
+                            failure: Some(HistoryFailureData {
+                                kind: "Отказано в доступе".into(),
+                                stage: "Проверка".into(),
+                                code: Some("Win32 5 (образец)".into()),
+                                copy: None,
+                            }),
+                        }),
+                    },
+                    HistoryStepData {
+                        number: "2".into(),
+                        action: "Verify".into(),
+                        attempt: "1".into(),
+                        intent_at: "Тест · 10:02".into(),
+                        outcome: None,
+                        requires_reconciliation: true,
+                    },
+                ],
+                audit: vec![
+                    HistoryAuditData {
+                        sequence: "1".into(),
+                        when: "Тест · 10:00".into(),
+                        event: "Переход фазы".into(),
+                        detail: "Синтетическая записанная фаза".into(),
+                        transition: Some(HistoryTransitionData {
+                            previous: "Ожидание".into(),
+                            next: "Подготовка".into(),
+                        }),
+                        failure: None,
+                        tone: HistoryTone::Info,
+                    },
+                    HistoryAuditData {
+                        sequence: "2".into(),
+                        when: "Тест · 10:01".into(),
+                        event: "Старый переход фазы".into(),
+                        detail: "Исходная и конечная фазы не сохранены (образец)".into(),
+                        transition: None,
+                        failure: None,
+                        tone: HistoryTone::Warning,
+                    },
+                ],
+                steps_has_more: false,
+                audit_has_more: false,
+            };
+            return div()
+                .flex()
+                .flex_col()
+                .gap(Spacing::S8.px())
+                .child(
+                    button_sized(
+                        "gallery-history-back",
+                        "Назад к образцу списка",
+                        ButtonVariant::Secondary,
+                        ButtonSize::Medium,
+                        ButtonState::Enabled,
+                        palette,
+                    )
+                    .track_focus(&self.history_back_focus)
+                    .tab_stop(true)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.history_open = false;
+                        window.focus(&this.history_focus);
+                        cx.notify();
+                    })),
+                )
+                .child(history_detail_panel(
+                    HistoryDetailState::Ready(&detail),
+                    palette,
+                    |_, _, _| {},
+                ));
+        }
+        let rows = [HistorySelectionRow {
+            data: HistoryRowData {
+                when: "2026-01-01 · тест".into(),
+                application: "Образец".into(),
+                operation: "Синтетическая запись".into(),
+                status: "Требуется сверка".into(),
+                result: "Демонстрационные данные".into(),
+                tone: HistoryTone::Warning,
+                requires_reconciliation: true,
+            },
+            key: ElementId::Name("gallery-history-op".into()),
+            focus: self.history_focus.clone(),
+        }];
+        let view = cx.weak_entity();
+        div()
+            .h(px(220.))
+            .flex()
+            .flex_col()
+            .child(history_panel_selectable(
+                &rows,
+                HistoryState::Ready,
+                palette,
+                &self.history_scroll,
+                move |index, window, app| {
+                    if index == 0 {
+                        let _ = view.update(app, |this, cx| {
+                            this.history_open = true;
+                            window.focus(&this.history_back_focus);
+                            cx.notify();
+                        });
+                    }
+                },
+            ))
+    }
 }
 
 impl Render for ThemePane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette;
-        let history = [HistoryRowData {
-            when: "2026-01-01 · тест".into(),
-            application: "Образец".into(),
-            operation: "Синтетическая запись".into(),
-            status: "Требуется сверка".into(),
-            result: "Демонстрационные данные".into(),
-            tone: HistoryTone::Warning,
-            requires_reconciliation: true,
-        }];
         let report = PlanReviewData {
             application: "Образец отчёта".into(),
             scope: "Синтетический".into(),
@@ -867,7 +1008,7 @@ impl Render for ThemePane {
                 .child(Self::header("Контекстное меню"))
                 .child(self.menu(cx))
                 .child(Self::header("История"))
-                .child(history_panel(&history, HistoryState::Ready, palette))
+                .child(self.history_sample(cx))
                 .child(history_panel(&[], HistoryState::Loading, palette))
                 .child(history_panel(&[], HistoryState::Ready, palette))
                 .child(history_panel(
@@ -894,6 +1035,7 @@ fn native_component_gallery() {
             bind_search_keys(cx);
             bind_program_keys(cx);
             bind_loaded_scope_keys(cx);
+            bind_history_keys(cx);
             cx.bind_keys([
                 KeyBinding::new("tab", GalleryNext, None),
                 KeyBinding::new("shift-tab", GalleryPrevious, None),

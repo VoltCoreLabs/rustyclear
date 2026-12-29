@@ -1226,7 +1226,7 @@ fn shell_v4_migration_preserves_layout_theme_and_validates_geometry() {
         connection.execute("UPDATE program_table_preferences SET name_width=420,density=1,visible_mask=61,sort_column=3,descending=1,inspector_width=455 WHERE singleton=1",[]).expect("layout");
     }
     let mut db = store(&dir).expect("migrate v4");
-    assert_eq!(db.schema_version(), 5);
+    assert_eq!(db.schema_version(), schema::SCHEMA_VERSION);
     assert_eq!(
         db.snapshot().expect("old layout").program_table_preferences,
         previous
@@ -1293,4 +1293,417 @@ fn shell_v4_migration_preserves_layout_theme_and_validates_geometry() {
             .expect("no saved geometry"),
         reset
     );
+}
+
+#[test]
+fn v6_history_preserves_legacy_gaps_and_records_exact_new_phase_and_name() {
+    use crate::{HistoryApplicationName, HistoryScope, SidebarPreference, codec::encode};
+    use rusqlite::{Connection, params};
+    use rustyclear_domain::{
+        ActualChange, FailureKind, FailureStage, NativeErrorCode, OperationAuditEvent,
+        OperationFailure,
+    };
+    let dir = fixture();
+    let path = dir.path().join("state.sqlite3");
+    let mut app = application();
+    app.name = "Legacy current name".into();
+    let old_plan = plan(app.id);
+    let mut old = OperationHeader::new(OperationId::new(), &old_plan, time(2)).expect("legacy");
+    old.transition(OperationStatus::Preparing, time(3))
+        .expect("legacy phase");
+    let old_intent = StepIntent {
+        key: StepKey {
+            operation_id: old.id(),
+            step_index: 0,
+            attempt: NonZeroU32::MIN,
+        },
+        recorded_at: time(4),
+    };
+    {
+        let mut connection = Connection::open(&path).expect("fixture");
+        schema::configure(&connection).expect("config");
+        schema::create_v5_fixture(&mut connection).expect("actual v5");
+        connection
+            .execute(
+                "UPDATE shell_preferences SET sidebar=2,group_mask=3 WHERE singleton=1",
+                [],
+            )
+            .expect("old shell");
+        connection
+            .execute(
+                "INSERT INTO applications(id,record) VALUES(?1,?2)",
+                params![app.id.to_string(), encode(&app).expect("app")],
+            )
+            .expect("app");
+        connection
+            .execute(
+                "INSERT INTO identities(identity,application_id) VALUES(?1,?2)",
+                params![encode(&app.identity).expect("identity"), app.id.to_string()],
+            )
+            .expect("identity");
+        connection
+            .execute(
+                "INSERT INTO plans(id,revision,application_id,record) VALUES(?1,1,?2,?3)",
+                params![
+                    old_plan.id().to_string(),
+                    app.id.to_string(),
+                    encode(&old_plan).expect("plan")
+                ],
+            )
+            .expect("plan");
+        connection.execute("INSERT INTO operations(id,plan_id,plan_revision,application_id,created_at,updated_at,record) VALUES(?1,?2,1,?3,2,5,?4)",params![old.id().to_string(),old_plan.id().to_string(),app.id.to_string(),encode(&old).expect("header")]).expect("legacy operation");
+        connection.execute("INSERT INTO steps(operation_id,step_index,intent,outcome,reconciliation) VALUES(?1,0,?2,NULL,1)",params![old.id().to_string(),encode(&old_intent).expect("intent")]).expect("legacy unresolved");
+        // Preserve actual old markers and an intentionally absent old outcome
+        // payload. No reconstruction of old phase or missing disposition.
+        for (index, event, at) in [
+            (None, 1u8, 2i64),
+            (None, 4, 3),
+            (Some(0u32), 2, 4),
+            (Some(0), 3, 5),
+        ] {
+            connection.execute("INSERT INTO audit(operation_id,step_index,event,recorded_at) VALUES(?1,?2,?3,?4)",params![old.id().to_string(),index,event,at]).expect("old audit");
+        }
+    }
+    let mut db = store(&dir).expect("migrate v5");
+    assert_eq!(db.schema_version(), 6);
+    assert_eq!(
+        db.load_shell_preferences().expect("legacy prefs").sidebar,
+        SidebarPreference::Compact
+    );
+    let watermark: i64 = db
+        .connection
+        .query_row(
+            "SELECT legacy_audit_through FROM history_version WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("watermark");
+    assert_eq!(watermark, 4);
+    let detail = db
+        .history_detail(old.id())
+        .expect("legacy history")
+        .expect("present");
+    assert_eq!(
+        detail.entry.application_name,
+        HistoryApplicationName::CurrentRegistration("Legacy current name".into())
+    );
+    assert_eq!(detail.entry.plan_mode, PlanMode::DryRun);
+    assert_eq!(detail.entry.scope, HistoryScope::Machine);
+    assert_eq!(
+        (
+            detail.planned_steps,
+            detail.recorded_steps,
+            detail.legacy_phase_events
+        ),
+        (1, 1, 1)
+    );
+    assert_eq!(detail.entry.failure, None);
+    assert_eq!(detail.steps.rows[0].intent, old_intent);
+    assert!(detail.steps.rows[0].outcome.is_none() && detail.steps.rows[0].requires_reconciliation);
+    assert!(matches!(
+        detail.audit.rows[1].event,
+        OperationAuditEvent::LegacyPhaseTransition
+    ));
+    assert!(matches!(
+        detail.audit.rows[3].event,
+        OperationAuditEvent::LegacyStepOutcomeMissing { step_index: 0 }
+    ));
+    // New operation freezes the actual current name, not later app updates.
+    app.name = "Recorded at start".into();
+    db.put_application(&app).expect("updated app");
+    let new_plan = plan(app.id);
+    db.insert_plan(&new_plan).expect("plan");
+    let new = OperationHeader::new(OperationId::new(), &new_plan, time(10)).expect("new");
+    db.begin_operation(&new).expect("begin");
+    let before = db
+        .history_detail(new.id())
+        .expect("initial detail")
+        .expect("present")
+        .stamp;
+    db.transition_operation(new.id(), OperationStatus::Preparing, time(10))
+        .expect("same timestamp real phase");
+    let after = db
+        .history_detail(new.id())
+        .expect("next detail")
+        .expect("present")
+        .stamp;
+    assert_eq!(before.updated_at, after.updated_at);
+    assert_ne!(before.audit_high_water, after.audit_high_water);
+    app.name = "Later registration".into();
+    db.put_application(&app).expect("changed current name");
+    let intent = StepIntent {
+        key: StepKey {
+            operation_id: new.id(),
+            step_index: 0,
+            attempt: NonZeroU32::MIN,
+        },
+        recorded_at: time(11),
+    };
+    db.record_intent(&intent).expect("record intent");
+    let step_failure = OperationFailure {
+        kind: FailureKind::AccessDenied,
+        code: Some(NativeErrorCode::Win32(5)),
+        stage: FailureStage::Preparing,
+    };
+    db.record_outcome(&StepOutcome {
+        key: intent.key,
+        recorded_at: time(12),
+        disposition: StepDisposition::Failed {
+            failure: step_failure,
+            change: ActualChange::Unchanged,
+        },
+    })
+    .expect("actual fixture outcome");
+    let failure = OperationFailure {
+        kind: FailureKind::Native,
+        code: Some(NativeErrorCode::HResult(-2_147_024_891)),
+        stage: FailureStage::Preparing,
+    };
+    let wrong = OperationFailure {
+        stage: FailureStage::Cleaning,
+        ..failure
+    };
+    assert!(
+        db.transition_operation_with_failure(
+            new.id(),
+            OperationStatus::Failed,
+            time(13),
+            Some(wrong)
+        )
+        .is_err()
+    );
+    db.transition_operation_with_failure(
+        new.id(),
+        OperationStatus::Failed,
+        time(13),
+        Some(failure),
+    )
+    .expect("typed phase failure");
+    let detail = db
+        .history_detail(new.id())
+        .expect("new detail")
+        .expect("present");
+    assert_eq!(
+        detail.entry.application_name,
+        HistoryApplicationName::RecordedAtStart("Recorded at start".into())
+    );
+    assert_eq!(detail.entry.failure, Some(failure));
+    assert_eq!(detail.legacy_phase_events, 0);
+    assert_eq!(detail.audit_events, 5);
+    assert_eq!(detail.stamp, detail.audit.stamp);
+    assert_eq!(detail.stamp, detail.steps.stamp);
+    assert!(
+        matches!(detail.steps.rows[0].outcome.as_ref().expect("actual").disposition,StepDisposition::Failed{failure:actual,..} if actual==step_failure)
+    );
+    assert!(
+        matches!(detail.audit.rows[4].event,OperationAuditEvent::PhaseTransition(transition) if transition.previous==OperationStatus::Preparing && transition.next==OperationStatus::Failed && transition.failure==Some(failure))
+    );
+    let first = db.history_page_after(None, 1).expect("list");
+    assert_eq!(first.rows[0].operation_id, new.id());
+    let older = db.history_page_after(first.next, 1).expect("next");
+    assert_eq!(older.rows[0].operation_id, old.id());
+    assert!(older.next.is_none());
+    let a = db
+        .history_audit_page(new.id(), None, 2)
+        .expect("audit page one");
+    let b = db
+        .history_audit_page(new.id(), a.next, 2)
+        .expect("audit page two");
+    let c = db
+        .history_audit_page(new.id(), b.next, 2)
+        .expect("audit last");
+    assert_eq!((a.rows.len(), b.rows.len(), c.rows.len()), (2, 2, 1));
+    assert_eq!(a.stamp, c.stamp);
+    assert!(c.next.is_none());
+    assert!(
+        db.history_audit_page(
+            new.id(),
+            Some(rustyclear_domain::AuditSequence::new(1).expect("foreign cursor")),
+            2
+        )
+        .is_err()
+    );
+    assert!(db.history_step_page(new.id(), None, 101).is_err());
+    assert!(db.history_page_after(None, 101).is_err());
+    drop(db);
+    let db = store(&dir).expect("reopen");
+    assert_eq!(
+        db.history_detail(new.id())
+            .expect("reopen")
+            .expect("present"),
+        detail
+    );
+    // New outcome failures must match the preceding actual typed phase;
+    // a known-success code or another phase is corruption, not legacy evidence.
+    let actual = detail.steps.rows[0]
+        .outcome
+        .as_ref()
+        .expect("actual fixture outcome");
+    for invalid in [
+        OperationFailure {
+            code: Some(NativeErrorCode::Win32(3010)),
+            ..step_failure
+        },
+        OperationFailure {
+            stage: FailureStage::Cleaning,
+            ..step_failure
+        },
+    ] {
+        let mut forged = actual.clone();
+        forged.disposition = StepDisposition::Failed {
+            failure: invalid,
+            change: ActualChange::Unchanged,
+        };
+        db.connection
+            .execute(
+                "UPDATE steps SET outcome=?2 WHERE operation_id=?1 AND step_index=0",
+                params![
+                    new.id().to_string(),
+                    encode(&forged).expect("fixture forged")
+                ],
+            )
+            .expect("fixture only");
+        assert!(db.history_detail(new.id()).is_err());
+    }
+    db.connection
+        .execute(
+            "UPDATE steps SET outcome=?2 WHERE operation_id=?1 AND step_index=0",
+            params![
+                new.id().to_string(),
+                encode(actual).expect("actual fixture")
+            ],
+        )
+        .expect("restore fixture");
+    assert_eq!(
+        db.history_detail(new.id())
+            .expect("restored fixture")
+            .expect("present"),
+        detail
+    );
+    // In this disposable fixture, a new missing phase detail must be corruption,
+    // never a fabricated legacy event. Do not repair or alter actual user DB.
+    db.connection
+        .execute(
+            "DELETE FROM audit_phase_transitions WHERE audit_sequence=?1",
+            [detail.audit.rows[4].sequence.get()],
+        )
+        .expect("fixture corruption");
+    assert!(db.history_detail(new.id()).is_err());
+}
+
+#[test]
+fn history_distinguishes_reboot_partial_and_unresolved_effects_without_execution() {
+    use rustyclear_domain::{
+        FailureKind, FailureStage, NativeErrorCode, OperationFailure, Precondition,
+    };
+    let dir = fixture();
+    let mut db = store(&dir).expect("store");
+    let app = application();
+    db.put_application(&app).expect("app");
+    let failure = OperationFailure {
+        kind: FailureKind::Native,
+        code: Some(NativeErrorCode::Win32(5)),
+        stage: FailureStage::Uninstalling,
+    };
+    for disposition in [
+        StepDisposition::RebootRequired {
+            change: ActualChange::Changed,
+        },
+        StepDisposition::Failed {
+            failure,
+            change: ActualChange::Changed,
+        },
+        StepDisposition::Uncertain { failure },
+    ] {
+        let plan = Plan::new(
+            PlanId::new(),
+            PlanRevision::new(1).unwrap(),
+            app.id,
+            ApplicationScope::Machine,
+            PlanMode::Standard,
+            time(1),
+            time(100),
+            vec![PlanStep {
+                index: 0,
+                action: PlanAction::Uninstall,
+                target: PlanTarget::Application(app.id),
+                preconditions: vec![
+                    Precondition::ScopeVerified,
+                    Precondition::IdentityRevalidated,
+                    Precondition::ProtectionChecked,
+                    Precondition::ConfirmationBoundToRevision,
+                ],
+            }],
+        )
+        .expect("synthetic recorded plan");
+        db.insert_plan(&plan).expect("plan");
+        let operation = OperationHeader::new(OperationId::new(), &plan, time(2)).expect("header");
+        let id = operation.id();
+        db.begin_operation(&operation).expect("begin");
+        db.transition_operation(id, OperationStatus::Preparing, time(3))
+            .expect("prepare");
+        db.transition_operation(id, OperationStatus::AwaitingConfirmation, time(4))
+            .expect("confirm record only");
+        db.transition_operation(id, OperationStatus::Uninstalling, time(5))
+            .expect("phase record only");
+        let key = StepKey {
+            operation_id: id,
+            step_index: 0,
+            attempt: NonZeroU32::MIN,
+        };
+        db.record_intent(&StepIntent {
+            key,
+            recorded_at: time(6),
+        })
+        .expect("intent fixture");
+        db.record_outcome(&StepOutcome {
+            key,
+            recorded_at: time(7),
+            disposition,
+        })
+        .expect("outcome fixture");
+        let expected = match disposition {
+            StepDisposition::RebootRequired { .. } => {
+                db.transition_operation(id, OperationStatus::RebootRequired, time(8))
+                    .expect("suspended");
+                OperationStatus::RebootRequired
+            }
+            StepDisposition::Failed { .. } => {
+                db.transition_operation_with_failure(
+                    id,
+                    OperationStatus::PartiallyCompleted,
+                    time(8),
+                    Some(failure),
+                )
+                .expect("partial record");
+                OperationStatus::PartiallyCompleted
+            }
+            StepDisposition::Uncertain { .. } => {
+                assert!(
+                    db.transition_operation(id, OperationStatus::PartiallyCompleted, time(8))
+                        .is_err()
+                );
+                OperationStatus::Uninstalling
+            }
+            _ => unreachable!(),
+        };
+        let detail = db
+            .history_detail(id)
+            .expect("actual detail")
+            .expect("present");
+        assert_eq!(detail.entry.plan_mode, PlanMode::Standard);
+        assert_eq!(detail.entry.status, expected);
+        assert_eq!(
+            detail.steps.rows[0]
+                .outcome
+                .as_ref()
+                .expect("actual recorded disposition")
+                .disposition,
+            disposition
+        );
+        assert_eq!(
+            detail.steps.rows[0].requires_reconciliation,
+            disposition.requires_reconciliation()
+        );
+    }
 }

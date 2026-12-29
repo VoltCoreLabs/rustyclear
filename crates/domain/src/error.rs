@@ -26,6 +26,10 @@ pub enum DomainError {
     InvalidPlan,
     #[error("operation state transition is not permitted")]
     InvalidTransition,
+    #[error("invalid operation failure evidence")]
+    InvalidOperationFailure,
+    #[error("invalid operation audit evidence")]
+    InvalidAudit,
     #[error("step outcome does not match intent")]
     InvalidStep,
     #[error("invalid quarantine metadata")]

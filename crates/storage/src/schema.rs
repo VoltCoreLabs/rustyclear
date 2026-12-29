@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior, limits::Limit};
 use crate::error::{StorageError, sql};
 
 pub(crate) const APPLICATION_ID: u32 = 0x52535443;
-pub(crate) const SCHEMA_VERSION: u32 = 5;
+pub(crate) const SCHEMA_VERSION: u32 = 6;
 pub(crate) const MAX_DATABASE_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const MAX_RECORD_BYTES: usize = 2 * 1024 * 1024;
 
@@ -106,6 +106,31 @@ const SCHEMA_V5: &[(&str, &str, &str)] = &[(
     "shell_preferences",
     "CREATE TABLE shell_preferences (singleton INTEGER PRIMARY KEY CHECK(singleton=1), window_x INTEGER, window_y INTEGER, client_width INTEGER, client_height INTEGER, dpi INTEGER, sidebar INTEGER NOT NULL CHECK(typeof(sidebar)='integer' AND sidebar BETWEEN 0 AND 2), group_mask INTEGER NOT NULL CHECK(typeof(group_mask)='integer' AND group_mask BETWEEN 0 AND 7), CHECK((window_x IS NULL AND window_y IS NULL AND client_width IS NULL AND client_height IS NULL AND dpi IS NULL) OR (typeof(window_x)='integer' AND typeof(window_y)='integer' AND typeof(client_width)='integer' AND typeof(client_height)='integer' AND typeof(dpi)='integer' AND window_x BETWEEN -1000000 AND 1000000 AND window_y BETWEEN -1000000 AND 1000000 AND client_width BETWEEN 960 AND 8192 AND client_height BETWEEN 640 AND 8192 AND dpi BETWEEN 48 AND 768)))",
 )];
+
+// Preserve v1 audit rows exactly. The migration watermark identifies legacy
+// events whose new phase payload did not exist, never reconstructed history.
+const SCHEMA_V6: &[(&str, &str, &str)] = &[
+    (
+        "table",
+        "history_version",
+        "CREATE TABLE history_version (singleton INTEGER PRIMARY KEY CHECK(singleton=1), legacy_audit_through INTEGER NOT NULL CHECK(typeof(legacy_audit_through)='integer' AND legacy_audit_through>=0))",
+    ),
+    (
+        "table",
+        "operation_history_context",
+        "CREATE TABLE operation_history_context (operation_id TEXT PRIMARY KEY NOT NULL REFERENCES operations(id), application_name TEXT NOT NULL CHECK(typeof(application_name)='text' AND length(CAST(application_name AS BLOB)) BETWEEN 1 AND 16384))",
+    ),
+    (
+        "table",
+        "audit_phase_transitions",
+        "CREATE TABLE audit_phase_transitions (audit_sequence INTEGER PRIMARY KEY CHECK(audit_sequence>0) REFERENCES audit(sequence), record BLOB NOT NULL CHECK(typeof(record)='blob' AND length(record) BETWEEN 1 AND 4096))",
+    ),
+    (
+        "index",
+        "audit_operation_sequence",
+        "CREATE INDEX audit_operation_sequence ON audit(operation_id,sequence)",
+    ),
+];
 
 pub(crate) fn configure(connection: &Connection) -> Result<(), StorageError> {
     sql(
@@ -269,6 +294,23 @@ pub(crate) fn initialize(connection: &mut Connection, created: bool) -> Result<(
             }
             crate::shell_preferences::insert_default_shell_preferences(&txn)?;
         }
+        if version < 6 {
+            for (_, _, definition) in SCHEMA_V6 {
+                sql("migration_v6", txn.execute_batch(definition))?;
+            }
+            let invalid: bool = sql(
+                "legacy_audit_sequence",
+                txn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM audit WHERE sequence<=0)",
+                    [],
+                    |row| row.get(0),
+                ),
+            )?;
+            if invalid {
+                return Err(StorageError::CorruptDatabase);
+            }
+            sql("history_watermark",txn.execute("INSERT INTO history_version(singleton,legacy_audit_through) SELECT 1,COALESCE(MAX(sequence),0) FROM audit",[]))?;
+        }
         sql(
             "migration_version",
             txn.pragma_update(None, "user_version", SCHEMA_VERSION),
@@ -350,11 +392,33 @@ pub(crate) fn create_v4_fixture(connection: &mut Connection) -> Result<(), Stora
     validate_schema(&txn, 4)?;
     sql("fixture_commit", txn.commit())
 }
+#[cfg(test)]
+pub(crate) fn create_v5_fixture(connection: &mut Connection) -> Result<(), StorageError> {
+    let txn = sql("fixture_v5", connection.transaction())?;
+    create_v1(&txn)?;
+    for (_, _, definition) in SCHEMA_V2
+        .iter()
+        .chain(SCHEMA_V3)
+        .chain(SCHEMA_V4)
+        .chain(SCHEMA_V5)
+    {
+        sql("fixture_v5_schema", txn.execute_batch(definition))?;
+    }
+    crate::preferences::insert_default_preferences(&txn)?;
+    crate::shell_preferences::insert_default_shell_preferences(&txn)?;
+    sql(
+        "fixture_version",
+        txn.pragma_update(None, "user_version", 5),
+    )?;
+    validate_schema(&txn, 5)?;
+    sql("fixture_commit", txn.commit())
+}
 fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageError> {
     let additions = if version >= 2 { SCHEMA_V2 } else { &[] };
     let review = if version >= 3 { SCHEMA_V3 } else { &[] };
     let layout = if version >= 4 { SCHEMA_V4 } else { &[] };
     let shell = if version >= 5 { SCHEMA_V5 } else { &[] };
+    let history = if version >= 6 { SCHEMA_V6 } else { &[] };
     let mut statement = sql(
         "schema_read",
         connection.prepare(
@@ -380,6 +444,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
             .chain(review.iter())
             .chain(layout.iter())
             .chain(shell.iter())
+            .chain(history.iter())
             .any(|(expected_kind, expected_name, expected_definition)| {
                 kind == *expected_kind
                     && name == *expected_name
@@ -390,7 +455,14 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
         }
         found += 1;
     }
-    if found != SCHEMA_V1.len() + additions.len() + review.len() + layout.len() + shell.len() {
+    if found
+        != SCHEMA_V1.len()
+            + additions.len()
+            + review.len()
+            + layout.len()
+            + shell.len()
+            + history.len()
+    {
         return Err(StorageError::CorruptDatabase);
     }
     Ok(())

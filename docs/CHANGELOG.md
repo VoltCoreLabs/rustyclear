@@ -1,11 +1,17 @@
 # Изменения
 
-## 2026-12-29 — F01-completion, оболочка и настройки (приёмка ожидается)
+## 2026-12-29 — F02-completion, журнал v6 и подробная история (приёмка ожидается)
+
+- Аддитивная SQLite v6 сохраняет v1–5. Legacy watermark по реальной audit.sequence, старые события не переписываются и не реконструируются. Новые operation name snapshot, actual from/to/recorded_at/optional typed failure сохраняются атомарно с header/event; отсутствующее старое значение явно unknown, отсутствующее новое — повреждение записи. Native Win32/HRESULT code и scope/phase валидируются, MSI успешная перезагрузка не маскируется как ошибка.
+- Настоящая read-only история: имя на момент операции или помеченное текущее имя старой записи, фактический mode/revision/status, execution-independent step intent/outcomes/unknown/partial/reboot/audit и типизированный error. Keyset paging (UI 50, API ≤100), version stamp effective updated_at + audit highwater, bounded cursor trail, stale данные не активируются. Явное копирование только записанного числового native code. F04 preview не является operation, нет replay/удаления/export.
+- Typed fixtures v5→6 nonempty, rename/phase/legacy/limits/reopen и отдельный ignored native_synthetic_history_fixture в fresh isolated QA profile. Scoped fmt/static pass; собственный Windows CI/визуальная приёмка пока открыты. Никаких реальных операций/чтения/изменения пользовательского журнала.
+
+## 2026-12-29 — F01-completion, оболочка и настройки (PR #7 принят по CI, native приёмка открыта)
 
 - SQLite v5 shell_preferences: сохранённая нормальная геометрия или её точное отсутствие, signed physical origin, logical client size/DPI bounds; отдельные Auto/Wide/Compact и три группы sidebar, additive migration сохраняет v1–4. Обычный cargo run, без feature flag.
 - Startup ожидание прежнего Store actor до 2 с, собственный HWND синхронно при старте в рабочей области доступного монитора, actual DPI/frame/client revalidation и limited fallback; никогда поздний скачок после загрузки. Generation/coalescing, 400 мс debounce, сохранение последней записи, явные error/pending, без записи выдуманного startup default.
 - Sidebar 216/56 и Auto <1120, ручная настройка Wide/Compact, группы, keyboard/focus. Внутренняя Light/Dark native component gallery, synthetic-only ignored test, не экран релизного продукта.
-- Windows CI/нативный visual/monitor/DPI/UIA/VM для этого нового среза ещё не подтверждены. Scoped fmt/static/locked metadata; direct lock edge raw-window-handle 0.6.2. Не считать F01 полный DoD только по исходникам.
+- [Windows CI PR #7](https://github.com/VoltCoreLabs/rustyclear/actions/runs/52532511942) head ae847b49: fmt/strict Clippy/build/66 ordinary PASS, 0 failed/5 ignored, main87300a9e. После переноса gallery в desktop ignored harness pure UI tests прошли, ранее loader 0xc0000139 (конкретный символ неизвестен). Нативный visual/monitor/DPI/UIA/VM остаются непроверенными. Direct lock edge raw-window-handle 0.6.2. F01 полный DoD ещё открыт.
 
 ## 2026-12-29 — F03, отдельная loaded-SID область (PR #6 принят по CI, native приёмка открыта)
 

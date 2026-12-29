@@ -1,6 +1,7 @@
 //! Persistent, platform-independent records. These describe observations and plans;
 //! they never authorize or execute a system change.
 mod application;
+mod audit;
 mod candidate;
 mod error;
 mod helper_protocol;
@@ -12,6 +13,7 @@ mod window_geometry;
 mod windows_text;
 
 pub use application::*;
+pub use audit::*;
 pub use candidate::*;
 pub use error::*;
 pub use helper_protocol::*;
