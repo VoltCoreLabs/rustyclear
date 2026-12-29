@@ -5,7 +5,9 @@ use crate::theme::{ColorRole as C, Palette, Radius, Spacing, TextStyle};
 
 use super::{
     QUARANTINE_EVENT_LIMIT, QuarantineCheckState, QuarantineDetailData, QuarantineManifestStatus,
-    byte_label, fact, notice, section,
+    byte_label, fact,
+    lifecycle::file_lifecycle_panel,
+    notice, section,
     verification::{check_panel, current_bytes_matched},
 };
 
@@ -42,6 +44,14 @@ pub fn quarantine_detail_panel(
             palette,
         ));
     }
+    if row.restore_unresolved {
+        recorded = recorded.child(notice(
+            "Шаг отдельной копии требует сверки",
+            "Записанное намерение создать отдельную копию ещё не имеет подтверждённого результата. Это отдельное нерешённое состояние, не завершение резервирования или восстановление исходного объекта. Автоматического повтора, очистки или освобождения резерва нет.",
+            true,
+            palette,
+        ));
+    }
     recorded = match &data.original_location {
         Some(location) => recorded.child(original_location(location, palette)),
         None => recorded.child(fact(
@@ -67,6 +77,11 @@ pub fn quarantine_detail_panel(
         .gap(Spacing::S12.px())
         .child(recorded)
         .child(receipt_panel(data, palette))
+        .child(file_lifecycle_panel(
+            data.file_lifecycle.as_ref(),
+            row.kind,
+            palette,
+        ))
         .child(check_panel(data, check, palette))
         .child(history(data, palette))
         .child(action_blockers(data, check, palette))
@@ -177,6 +192,7 @@ fn history(data: &QuarantineDetailData, palette: Palette) -> Div {
 enum ActionBlocker {
     NoReceipt,
     UnresolvedManifest,
+    UnresolvedRestoreCopy,
     CurrentCopyUnverified,
     OriginalUnverified,
     RestoreExecutorUnavailable,
@@ -190,6 +206,9 @@ impl ActionBlocker {
             Self::NoReceipt => "Не записана квитанция резервной копии.",
             Self::UnresolvedManifest => {
                 "Манифест или связанный шаг журнала остаётся нерешённым и требует сверки."
+            }
+            Self::UnresolvedRestoreCopy => {
+                "Нерешённый шаг отдельной копии требует отдельной сверки. Автоматического повтора и освобождения резерва нет."
             }
             Self::CurrentCopyUnverified => "Текущая байтовая сверка копии не подтверждена.",
             Self::OriginalUnverified => {
@@ -229,6 +248,9 @@ fn action_blockers(
     if unresolved {
         restore.push(ActionBlocker::UnresolvedManifest);
     }
+    if data.row.restore_unresolved {
+        restore.push(ActionBlocker::UnresolvedRestoreCopy);
+    }
     if !matches!(check,QuarantineCheckState::Ready(report) if current_bytes_matched(report)) {
         restore.push(ActionBlocker::CurrentCopyUnverified);
     }
@@ -238,6 +260,9 @@ fn action_blockers(
     ];
     if unresolved {
         purge.push(ActionBlocker::UnresolvedManifest);
+    }
+    if data.row.restore_unresolved {
+        purge.push(ActionBlocker::UnresolvedRestoreCopy);
     }
     section("Действия недоступны", palette)
         .child(blocker_panel(

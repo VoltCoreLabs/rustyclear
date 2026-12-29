@@ -13,9 +13,9 @@ use rustyclear_domain::{
     ObjectLocation, QuarantineArtifactObservation as Artifact, QuarantineEventKind as Event,
     QuarantineMetadataStatus as Metadata, QuarantinePayloadKind as Payload,
     QuarantineQuota as Quota, QuarantineRecoveryAssessment as Assessment,
-    QuarantineRetention as Retention, QuarantineSourceDisposition as Source,
-    QuarantineStatus as Status, RegistryHive, RegistryValueName, RegistryView,
-    RestoreResult as Restore, TimestampMs, WindowsText,
+    QuarantineRestoreCopyDisposition as CopyDisposition, QuarantineRetention as Retention,
+    QuarantineSourceDisposition as Source, QuarantineStatus as Status, RegistryHive,
+    RegistryValueName, RegistryView, RestoreResult as Restore, TimestampMs, WindowsText,
 };
 use rustyclear_storage::{
     HistoryApplicationName, QuarantineCatalogPage, QuarantineDetail,
@@ -27,12 +27,13 @@ use rustyclear_ui::{
         quarantine::{
             QuarantineArtifactStatus, QuarantineCheckData, QuarantineCheckMode,
             QuarantineCheckState, QuarantineDetailData, QuarantineEventData, QuarantineEventKind,
-            QuarantineExpiryStatus, QuarantineManifestStatus, QuarantineMetadataStatus,
-            QuarantinePayloadKind, QuarantinePolicyData, QuarantineQuota, QuarantineReceiptData,
-            QuarantineRecoveryAssessment, QuarantineRestoreResult, QuarantineRetention,
-            QuarantineRowData, QuarantineSourceDisposition, quarantine_detail_panel,
-            quarantine_policy_panel, quarantine_row, quarantine_table,
-            quarantine_verify_consent_panel,
+            QuarantineExpiryStatus, QuarantineFileLifecycleData, QuarantineManifestStatus,
+            QuarantineMetadataStatus, QuarantinePayloadKind, QuarantinePolicyData, QuarantineQuota,
+            QuarantineReceiptData, QuarantineRecoveryAssessment, QuarantineRestoreCopyDisposition,
+            QuarantineRestoreCopyIntentData, QuarantineRestoreCopyOutcomeData,
+            QuarantineRestoreResult, QuarantineRetention, QuarantineRowData,
+            QuarantineSourceDisposition, quarantine_detail_panel, quarantine_policy_panel,
+            quarantine_row, quarantine_table, quarantine_verify_consent_panel,
         },
     },
     theme::{ColorRole, Palette, Spacing, TextStyle},
@@ -111,6 +112,7 @@ fn row_data(entry: &QuarantineListEntry) -> QuarantineRowData {
             Status::Purged => QuarantineManifestStatus::Purged,
         },
         journal_unresolved: entry.journal_unresolved,
+        restore_unresolved: entry.restore_unresolved,
         expected_bytes: record.manifest.expected_bytes,
         recorded_bytes: record.receipt.as_ref().map(|receipt| receipt.bytes),
         created_at: utc(record.manifest.created_at),
@@ -205,6 +207,37 @@ fn detail_data(detail: &QuarantineDetail) -> QuarantineDetailData {
             Restore::PartiallyCompleted => QuarantineRestoreResult::PartiallyCompleted,
             Restore::Failed => QuarantineRestoreResult::Failed,
         },
+        file_lifecycle: detail.file_lifecycle.as_ref().map(|lifecycle| {
+            QuarantineFileLifecycleData {
+                source_bytes: lifecycle.source.bytes,
+                source_observed_at: utc(lifecycle.source.observed_at),
+                source_recorded_at: utc(lifecycle.source_recorded_at),
+                restore_intent: lifecycle.restore_intent.as_ref().map(|intent| {
+                    QuarantineRestoreCopyIntentData {
+                        recorded_at: utc(intent.recorded_at),
+                    }
+                }),
+                restore_outcome: lifecycle.restore_outcome.as_ref().map(|outcome| {
+                    QuarantineRestoreCopyOutcomeData {
+                        recorded_at: utc(outcome.recorded_at),
+                        disposition: match &outcome.disposition {
+                            CopyDisposition::VerifiedNewCopy {
+                                bytes, verified_at, ..
+                            } => QuarantineRestoreCopyDisposition::VerifiedNewCopy {
+                                bytes: *bytes,
+                                verified_at: utc(*verified_at),
+                            },
+                            CopyDisposition::SkippedConflict => {
+                                QuarantineRestoreCopyDisposition::SkippedConflict
+                            }
+                            CopyDisposition::Uncertain => {
+                                QuarantineRestoreCopyDisposition::Uncertain
+                            }
+                        },
+                    }
+                }),
+            }
+        }),
         events: detail
             .events
             .iter()

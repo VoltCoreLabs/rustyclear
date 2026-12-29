@@ -1,5 +1,10 @@
 # Изменения
 
+## 2026-12-29 — F06 B, copy-only controlled file fixture and v17 lifecycle (приёмка ожидается)
+
+- Additive v17 append-only separate file-copy source observation/restore-copy intent and typed outcome, validated same actual completed non-preview BackUp step and receipt/bytes/SHA/physical IDs/chronology, known original snapshot digest/time. Actual read-only UI detail/time/bytes/separate unresolved, no source path/hash/ID or action. Source observation historical, no current source/Original Restored authority. Separate create-new copy only; SkippedConflict/VerifiedNewCopy/Uncertain and missing outcome distinct, independent restore-unresolved marker blocks expiry, latest-recorded clock guard and reserve retained. Previous v16 no invented history; private synthetic Store writers only.
+- Independent ignored Windows native file fixture source under fresh controlled owned protected synthetic target, actual no-overwrite copy/flush/reopen/verify and separate create-new restore conflict Skip, original retained, exact fresh UUID authorization in fixed project target, generated 128 KiB + 17 bytes/64 KiB chunks/30s cooperative, no cleanup, no production mutation or ordinary native fixture execution. Compact actual synthetic Store v16→17/reopen/intent/outcome/duplicate-replay refusal cases; no combined file+DB transaction/crash claim. Scoped checks; Windows CI/ignored qualification pending, no actual user read/write. Cross-volume/move/source deletion, registry exact backups and integrated recovery/F06/F07 remain open.
+
 ## 2026-12-29 — F06 A, durable quarantine catalogue v16 (приёмка ожидается)
 
 - Additive v16 manifest/optional receipt/append-only events and future-only retention/quota policy (default30d/2GiB; bounded choices), exact durable actual non-preview BackUp step+typed phase/intent/app/plan/object scope and chronological outcome. Legacy unresolved gaps shown without migration/fabricated copies. Historical recorded receipt vs original source unknown, actual unresolved step blocks expiry eligibility and retains reservations. No production writer, backup/source effect/restore/purge or auto expiry/replay/eviction.

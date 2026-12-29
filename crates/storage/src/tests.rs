@@ -1959,7 +1959,7 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
         schema::configure(&connection).expect("fixture config");
         connection
             .execute_batch(
-                "DROP TABLE quarantine_events; DROP TABLE quarantine_receipts; DROP TABLE quarantine_manifests; DROP TABLE quarantine_preferences; DROP TABLE portable_entries; DROP TABLE evidence_msi_service_relations; DROP TABLE evidence_msi_service_nodes; DROP TABLE evidence_msi_service_scan_modes; DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes;
+                "DROP TABLE quarantine_file_events; DROP TABLE quarantine_events; DROP TABLE quarantine_receipts; DROP TABLE quarantine_manifests; DROP TABLE quarantine_preferences; DROP TABLE portable_entries; DROP TABLE evidence_msi_service_relations; DROP TABLE evidence_msi_service_nodes; DROP TABLE evidence_msi_service_scan_modes; DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes;
              DROP TABLE evidence_object_origins;
              DROP TABLE evidence_origin_coverage; DROP TABLE evidence_scan_modes;
              DROP INDEX evidence_scan_history;
@@ -2191,7 +2191,7 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
     {
         let connection = Connection::open(&path).expect("isolated v8 fixture");
         schema::configure(&connection).expect("fixture config");
-        connection.execute_batch("DROP TABLE quarantine_events; DROP TABLE quarantine_receipts; DROP TABLE quarantine_manifests; DROP TABLE quarantine_preferences; DROP TABLE portable_entries; DROP TABLE evidence_msi_service_relations; DROP TABLE evidence_msi_service_nodes; DROP TABLE evidence_msi_service_scan_modes; DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes; DROP TABLE evidence_object_origins; DROP TABLE evidence_origin_coverage; DROP TABLE evidence_scan_modes; PRAGMA user_version=8;").expect("construct v8 fixture");
+        connection.execute_batch("DROP TABLE quarantine_file_events; DROP TABLE quarantine_events; DROP TABLE quarantine_receipts; DROP TABLE quarantine_manifests; DROP TABLE quarantine_preferences; DROP TABLE portable_entries; DROP TABLE evidence_msi_service_relations; DROP TABLE evidence_msi_service_nodes; DROP TABLE evidence_msi_service_scan_modes; DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes; DROP TABLE evidence_object_origins; DROP TABLE evidence_origin_coverage; DROP TABLE evidence_scan_modes; PRAGMA user_version=8;").expect("construct v8 fixture");
     }
     let mut db = store(&dir).expect("migrate v8 with real graph");
     let legacy_graph = db
@@ -2669,7 +2669,7 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
     {
         let connection = Connection::open(&path).expect("isolated v9 fixture");
         schema::configure(&connection).expect("fixture config");
-        connection.execute_batch("DROP TABLE quarantine_events; DROP TABLE quarantine_receipts; DROP TABLE quarantine_manifests; DROP TABLE quarantine_preferences; DROP TABLE portable_entries; DROP TABLE evidence_msi_service_relations; DROP TABLE evidence_msi_service_nodes; DROP TABLE evidence_msi_service_scan_modes; DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes; PRAGMA user_version=9;").expect("construct v9 file fixture");
+        connection.execute_batch("DROP TABLE quarantine_file_events; DROP TABLE quarantine_events; DROP TABLE quarantine_receipts; DROP TABLE quarantine_manifests; DROP TABLE quarantine_preferences; DROP TABLE portable_entries; DROP TABLE evidence_msi_service_relations; DROP TABLE evidence_msi_service_nodes; DROP TABLE evidence_msi_service_scan_modes; DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes; PRAGMA user_version=9;").expect("construct v9 file fixture");
     }
     let mut db = store(&dir).expect("migrate v9 graph to v10");
     let legacy_file = db
@@ -2836,7 +2836,7 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
     {
         let connection = Connection::open(&path).expect("isolated v10 fixture");
         schema::configure(&connection).expect("fixture config");
-        connection.execute_batch("DROP TABLE quarantine_events; DROP TABLE quarantine_receipts; DROP TABLE quarantine_manifests; DROP TABLE quarantine_preferences; DROP TABLE portable_entries; DROP TABLE evidence_msi_service_relations; DROP TABLE evidence_msi_service_nodes; DROP TABLE evidence_msi_service_scan_modes; DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; PRAGMA user_version=10;").expect("construct v10 fixture");
+        connection.execute_batch("DROP TABLE quarantine_file_events; DROP TABLE quarantine_events; DROP TABLE quarantine_receipts; DROP TABLE quarantine_manifests; DROP TABLE quarantine_preferences; DROP TABLE portable_entries; DROP TABLE evidence_msi_service_relations; DROP TABLE evidence_msi_service_nodes; DROP TABLE evidence_msi_service_scan_modes; DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; DROP TABLE evidence_msi_clients; DROP TABLE evidence_msi_components; DROP TABLE evidence_msi_scan_modes; PRAGMA user_version=10;").expect("construct v10 fixture");
     }
     let mut db = store(&dir).expect("migrate v10 graph to v11");
     let old = db
@@ -3313,7 +3313,7 @@ fn v11_msi_components_bind_current_primary_and_distinct_registered_clients() {
         let connection = rusqlite::Connection::open(dir.path().join("state.sqlite3"))
             .expect("isolated v11 fixture");
         schema::configure(&connection).expect("fixture config");
-        connection.execute_batch("DROP TABLE quarantine_events; DROP TABLE quarantine_receipts; DROP TABLE quarantine_manifests; DROP TABLE quarantine_preferences; DROP TABLE portable_entries; DROP TABLE evidence_msi_service_relations; DROP TABLE evidence_msi_service_nodes; DROP TABLE evidence_msi_service_scan_modes; DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; PRAGMA user_version=11;").expect("construct v11 fixture");
+        connection.execute_batch("DROP TABLE quarantine_file_events; DROP TABLE quarantine_events; DROP TABLE quarantine_receipts; DROP TABLE quarantine_manifests; DROP TABLE quarantine_preferences; DROP TABLE portable_entries; DROP TABLE evidence_msi_service_relations; DROP TABLE evidence_msi_service_nodes; DROP TABLE evidence_msi_service_scan_modes; DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; DROP TABLE evidence_msi_registry_relations; DROP TABLE evidence_msi_registry_nodes; DROP TABLE evidence_msi_registry_scan_modes; PRAGMA user_version=11;").expect("construct v11 fixture");
     }
     let mut db = store(&dir).expect("v11 graph migrates to v12");
     let previous = db
@@ -3487,7 +3487,7 @@ fn v11_msi_components_bind_current_primary_and_distinct_registered_clients() {
         let connection = rusqlite::Connection::open(dir.path().join("state.sqlite3"))
             .expect("isolated v12 fixture");
         schema::configure(&connection).expect("fixture config");
-        connection.execute_batch("DROP TABLE quarantine_events; DROP TABLE quarantine_receipts; DROP TABLE quarantine_manifests; DROP TABLE quarantine_preferences; DROP TABLE portable_entries; DROP TABLE evidence_msi_service_relations; DROP TABLE evidence_msi_service_nodes; DROP TABLE evidence_msi_service_scan_modes; DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; PRAGMA user_version=12;").expect("construct exact v12 fixture");
+        connection.execute_batch("DROP TABLE quarantine_file_events; DROP TABLE quarantine_events; DROP TABLE quarantine_receipts; DROP TABLE quarantine_manifests; DROP TABLE quarantine_preferences; DROP TABLE portable_entries; DROP TABLE evidence_msi_service_relations; DROP TABLE evidence_msi_service_nodes; DROP TABLE evidence_msi_service_scan_modes; DROP TABLE evidence_rule_evaluations; DROP TABLE evidence_rule_scan_modes; DROP TABLE rule_changes; DROP TABLE rule_active; DROP TABLE rule_revisions; DROP TABLE rules; DROP TABLE rule_catalog_state; PRAGMA user_version=12;").expect("construct exact v12 fixture");
     }
     let mut db = store(&dir).expect("v12 graph to v13");
     assert!(db.rule_evaluation(id).expect("legacy").is_none());
@@ -3772,7 +3772,7 @@ fn v11_msi_components_bind_current_primary_and_distinct_registered_clients() {
         let connection = rusqlite::Connection::open(dir.path().join("state.sqlite3"))
             .expect("isolated v13 fixture");
         schema::configure(&connection).expect("fixture config");
-        connection.execute_batch("DROP TABLE quarantine_events; DROP TABLE quarantine_receipts; DROP TABLE quarantine_manifests; DROP TABLE quarantine_preferences; DROP TABLE portable_entries; DROP TABLE evidence_msi_service_relations; DROP TABLE evidence_msi_service_nodes; DROP TABLE evidence_msi_service_scan_modes; PRAGMA user_version=13;").expect("exact v13 fixture");
+        connection.execute_batch("DROP TABLE quarantine_file_events; DROP TABLE quarantine_events; DROP TABLE quarantine_receipts; DROP TABLE quarantine_manifests; DROP TABLE quarantine_preferences; DROP TABLE portable_entries; DROP TABLE evidence_msi_service_relations; DROP TABLE evidence_msi_service_nodes; DROP TABLE evidence_msi_service_scan_modes; PRAGMA user_version=13;").expect("exact v13 fixture");
     }
     let mut db = store(&dir).expect("v13 nonempty rule and graph to v14");
     let historical = db
@@ -3970,7 +3970,7 @@ fn v11_msi_components_bind_current_primary_and_distinct_registered_clients() {
         let conn = rusqlite::Connection::open(dir.path().join("state.sqlite3"))
             .expect("isolated v14 fixture");
         schema::configure(&conn).expect("fixture config");
-        conn.execute_batch("DROP TABLE quarantine_events; DROP TABLE quarantine_receipts; DROP TABLE quarantine_manifests; DROP TABLE quarantine_preferences; DROP TABLE portable_entries; PRAGMA user_version=14;")
+        conn.execute_batch("DROP TABLE quarantine_file_events; DROP TABLE quarantine_events; DROP TABLE quarantine_receipts; DROP TABLE quarantine_manifests; DROP TABLE quarantine_preferences; DROP TABLE portable_entries; PRAGMA user_version=14;")
             .expect("construct exact nonempty v14");
     }
     let db = store(&dir).expect("v14 to v15 with no invented portable records");
@@ -4186,7 +4186,7 @@ fn portable_catalogue_is_manual_cas_metadata_only_with_stale_physical_identity()
         let conn = rusqlite::Connection::open(dir.path().join("state.sqlite3"))
             .expect("isolated v15 fixture");
         schema::configure(&conn).expect("fixture config");
-        conn.execute_batch("DROP TABLE quarantine_events; DROP TABLE quarantine_receipts; DROP TABLE quarantine_manifests; DROP TABLE quarantine_preferences; PRAGMA user_version=15;").expect("exact v15 fixture");
+        conn.execute_batch("DROP TABLE quarantine_file_events; DROP TABLE quarantine_events; DROP TABLE quarantine_receipts; DROP TABLE quarantine_manifests; DROP TABLE quarantine_preferences; PRAGMA user_version=15;").expect("exact v15 fixture");
     }
     let db = store(&dir).expect("v15 manual catalogue preserved in v16");
     let actual = db.portable_catalog().expect("portable preserved");
@@ -4216,7 +4216,7 @@ fn quarantine_durable_manifest_receipt_gap_and_retention_are_recorded_not_execut
     };
     db.put_application(&app)
         .expect("fixture application metadata only");
-    let begin = |db: &mut Store, bytes: u64, code: u8| {
+    let begin = |db: &mut Store, bytes: u64, code: u8, known_sha256: Option<[u8; 32]>| {
         let original = ObjectRef {
             id: ObjectId::new(),
             location: ObjectLocation::File {
@@ -4236,7 +4236,7 @@ fn quarantine_durable_manifest_receipt_gap_and_retention_are_recorded_not_execut
                 observed_at: time(1),
                 logical_bytes: Some(bytes),
                 allocated_bytes: None,
-                content_sha256: None,
+                content_sha256: known_sha256,
             },
         };
         let plan = Plan::new(
@@ -4284,13 +4284,13 @@ fn quarantine_durable_manifest_receipt_gap_and_retention_are_recorded_not_execut
         .expect("durable backup step intent; no source effect");
         key
     };
-    let legacy = begin(&mut db, 128, 1);
+    let legacy = begin(&mut db, 128, 1, None);
     drop(db);
     {
         let conn =
             rusqlite::Connection::open(dir.path().join("state.sqlite3")).expect("isolated v15");
         schema::configure(&conn).expect("fixture config");
-        conn.execute_batch("DROP TABLE quarantine_events; DROP TABLE quarantine_receipts; DROP TABLE quarantine_manifests; DROP TABLE quarantine_preferences; PRAGMA user_version=15;").expect("actual legacy unresolved BackUp step without manifest");
+        conn.execute_batch("DROP TABLE quarantine_file_events; DROP TABLE quarantine_events; DROP TABLE quarantine_receipts; DROP TABLE quarantine_manifests; DROP TABLE quarantine_preferences; PRAGMA user_version=15;").expect("actual legacy unresolved BackUp step without manifest");
     }
     let mut db = store(&dir).expect("v15 to v16");
     let page = db
@@ -4309,7 +4309,7 @@ fn quarantine_durable_manifest_receipt_gap_and_retention_are_recorded_not_execut
         db.fixture_quarantine_manifest(legacy, time(7)).is_err(),
         "legacy not adopted"
     );
-    let key = begin(&mut db, 128, 2);
+    let key = begin(&mut db, 128, 2, None);
     let page = db.quarantine_catalogue(None, 50).expect("actual gap");
     assert!(
         page.gaps
@@ -4362,7 +4362,7 @@ fn quarantine_durable_manifest_receipt_gap_and_retention_are_recorded_not_execut
         )
         .is_err()
     );
-    let too_large = begin(&mut db, MAX_QUARANTINE_PAYLOAD_BYTES, 3);
+    let too_large = begin(&mut db, MAX_QUARANTINE_PAYLOAD_BYTES, 3, None);
     assert!(
         db.fixture_quarantine_manifest(too_large, time(7)).is_err(),
         "pending reserves quota, no eviction"
@@ -4474,7 +4474,7 @@ fn quarantine_durable_manifest_receipt_gap_and_retention_are_recorded_not_execut
     );
     assert!(uncertain.receipt.as_ref() == Some(&receipt));
     drop(db);
-    let db = store(&dir).expect("reopen v16");
+    let mut db = store(&dir).expect("reopen quarantine catalogue");
     let page = db.quarantine_catalogue(None, 1).expect("record page");
     assert_eq!(
         (
@@ -4503,5 +4503,226 @@ fn quarantine_durable_manifest_receipt_gap_and_retention_are_recorded_not_execut
             .rows
             .iter()
             .any(|gap| gap.step == too_large && !gap.legacy)
+    );
+
+    // B: separate actual local journal records from synthetic bytes and typed
+    // metadata only. The independently ignored native file fixture does not
+    // hand its receipt to this Store test.
+    use sha2::{Digest, Sha256};
+    let payload = b"controlled synthetic copy fixture";
+    let bytes = payload.len() as u64;
+    let digest: [u8; 32] = Sha256::digest(payload).into();
+    let copied = |db: &mut Store, code: u8| {
+        let key = begin(db, bytes, code, Some(digest));
+        let pending = db
+            .fixture_quarantine_manifest(key, time(7))
+            .expect("durable manifest before copy model");
+        let receipt = QuarantinePayloadReceipt {
+            backup_ref: pending.manifest.backup_ref,
+            vault_identity: FileIdentity {
+                volume_serial: 3,
+                file_id: [20; 16],
+            },
+            payload_identity: FileIdentity {
+                volume_serial: 3,
+                file_id: [code + 20; 16],
+            },
+            bytes,
+            payload_last_write: 1,
+            sha256: digest,
+            verified_at: time(8),
+            metadata: QuarantineMetadataStatus::Unavailable,
+        };
+        let record = db
+            .fixture_quarantine_receipt(pending.manifest.id, 1, &receipt)
+            .expect("synthetic committed copy receipt");
+        let source = QuarantineFileSourceSample {
+            identity: FileIdentity {
+                volume_serial: 3,
+                file_id: [code; 16],
+            },
+            bytes,
+            last_write: 2,
+            sha256: digest,
+            observed_at: time(9),
+        };
+        assert!(
+            db.fixture_file_source_sample(record.manifest.id, 2, &source, time(10))
+                .is_err(),
+            "receipt alone does not establish completed BackUp outcome"
+        );
+        db.record_outcome(&StepOutcome {
+            key,
+            recorded_at: time(10),
+            disposition: StepDisposition::Completed {
+                change: KnownChange::Changed,
+            },
+        })
+        .expect("actual durable copy-step outcome; no original effect");
+        (record, source)
+    };
+    let (first_copy, first_source) = copied(&mut db, 4);
+    // Nonempty v16 -> v17: existing receipt and ambiguous records remain
+    // real, but no source/restore evidence is invented during migration.
+    drop(db);
+    {
+        let conn = rusqlite::Connection::open(dir.path().join("state.sqlite3"))
+            .expect("controlled v16 migration");
+        schema::configure(&conn).expect("fixture config");
+        conn.execute_batch("DROP TABLE quarantine_file_events; PRAGMA user_version=16;")
+            .expect("actual nonempty v16");
+    }
+    let mut db = store(&dir).expect("actual v16 to v17");
+    let legacy_copy_detail = db
+        .quarantine_detail(first_copy.manifest.id)
+        .expect("previous receipt preserved");
+    assert!(
+        legacy_copy_detail.entry.record == first_copy
+            && legacy_copy_detail.file_lifecycle.is_none()
+    );
+    let mut wrong = first_source.clone();
+    wrong.sha256 = [0; 32];
+    assert!(
+        db.fixture_file_source_sample(first_copy.manifest.id, 2, &wrong, time(11))
+            .is_err()
+    );
+    let observed = db
+        .fixture_file_source_sample(first_copy.manifest.id, 2, &first_source, time(11))
+        .expect("historical source sample");
+    let mut conflicting_original = first_copy.clone();
+    conflicting_original
+        .manifest
+        .original
+        .snapshot
+        .content_sha256 = Some([0; 32]);
+    assert!(observed.validate_against(&conflicting_original).is_err());
+    let mut future_original = first_copy.clone();
+    future_original.manifest.original.snapshot.observed_at = time(10);
+    assert!(observed.validate_against(&future_original).is_err());
+    assert!(
+        db.fixture_file_source_sample(first_copy.manifest.id, 2, &first_source, time(11))
+            .is_err()
+    );
+    let pending_restore = db
+        .fixture_restore_copy_intent(first_copy.manifest.id, 2, time(12))
+        .expect("durable separate copy intent before effect model");
+    assert!(pending_restore.restore_unresolved());
+    drop(db);
+    let mut db = store(&dir).expect("restart after intent, no outcome");
+    let interrupted = db
+        .quarantine_detail(first_copy.manifest.id)
+        .expect("no replay after restart");
+    assert!(!interrupted.entry.journal_unresolved && interrupted.entry.restore_unresolved);
+    assert_eq!(
+        interrupted.entry.expiry,
+        crate::QuarantineExpiryStatus::BlockedUnresolved
+    );
+    assert!(interrupted.file_lifecycle.as_ref() == Some(&pending_restore));
+    assert!(
+        db.fixture_restore_copy_intent(first_copy.manifest.id, 2, time(13))
+            .is_err(),
+        "no repeated intent"
+    );
+    let pending_intent = pending_restore
+        .restore_intent
+        .expect("actual recorded intent");
+    let uncertain_restore = QuarantineRestoreCopyOutcome {
+        intent_id: pending_intent.id,
+        backup_ref: pending_intent.backup_ref,
+        recorded_at: time(14),
+        disposition: QuarantineRestoreCopyDisposition::Uncertain,
+    };
+    db.fixture_restore_copy_outcome(first_copy.manifest.id, 2, &uncertain_restore)
+        .expect("record actual uncertainty model");
+    let unknown = db
+        .quarantine_detail(first_copy.manifest.id)
+        .expect("uncertainty persisted");
+    assert!(unknown.entry.restore_unresolved && unknown.entry.record == first_copy);
+    assert_eq!(
+        unknown.entry.expiry,
+        crate::QuarantineExpiryStatus::BlockedUnresolved
+    );
+    assert!(
+        db.fixture_restore_copy_outcome(first_copy.manifest.id, 2, &uncertain_restore)
+            .is_err()
+    );
+
+    for code in [5, 6] {
+        let (record, source) = copied(&mut db, code);
+        db.fixture_file_source_sample(record.manifest.id, 2, &source, time(11))
+            .expect("sample after outcome");
+        let life = db
+            .fixture_restore_copy_intent(record.manifest.id, 2, time(12))
+            .expect("separate create-new copy intent");
+        let intent = life.restore_intent.expect("intent");
+        let disposition = if code == 5 {
+            QuarantineRestoreCopyDisposition::SkippedConflict
+        } else {
+            QuarantineRestoreCopyDisposition::VerifiedNewCopy {
+                identity: FileIdentity {
+                    volume_serial: 3,
+                    file_id: [code + 40; 16],
+                },
+                bytes,
+                last_write: 3,
+                sha256: digest,
+                verified_at: time(13),
+            }
+        };
+        let outcome = QuarantineRestoreCopyOutcome {
+            intent_id: intent.id,
+            backup_ref: intent.backup_ref,
+            recorded_at: time(14),
+            disposition,
+        };
+        let mut wrong = outcome.clone();
+        wrong.intent_id = uuid::Uuid::nil();
+        assert!(
+            db.fixture_restore_copy_outcome(record.manifest.id, 2, &wrong)
+                .is_err()
+        );
+        if code == 6 {
+            let mut wrong = outcome.clone();
+            if let QuarantineRestoreCopyDisposition::VerifiedNewCopy { identity, .. } =
+                &mut wrong.disposition
+            {
+                *identity = source.identity;
+            }
+            assert!(
+                db.fixture_restore_copy_outcome(record.manifest.id, 2, &wrong)
+                    .is_err(),
+                "never restore over original identity"
+            );
+        }
+        let finalized = db
+            .fixture_restore_copy_outcome(record.manifest.id, 2, &outcome)
+            .expect("record synthetic typed outcome once");
+        assert!(!finalized.restore_unresolved());
+        assert_eq!(finalized.latest_recorded_at(), time(14));
+        let actual = db
+            .quarantine_detail(record.manifest.id)
+            .expect("actual recorded history");
+        assert!(actual.entry.record == record && actual.file_lifecycle == Some(finalized));
+        assert!(!actual.entry.restore_unresolved && !actual.entry.journal_unresolved);
+        assert_eq!(
+            actual.entry.record.restore_result,
+            RestoreResult::NotAttempted,
+            "separate copy is not restoring original"
+        );
+    }
+    drop(db);
+    let db = store(&dir).expect("reopen copy event history");
+    let page = db
+        .quarantine_catalogue(None, 100)
+        .expect("real bounded records");
+    assert_eq!(page.accounting.items, 4);
+    assert_eq!(page.accounting.reserved_bytes, 128 + 3 * bytes);
+    assert_eq!(page.accounting.recorded_backup_bytes, 128 + 3 * bytes);
+    assert!(
+        page.rows
+            .iter()
+            .any(|row| row.record.manifest.id == first_copy.manifest.id
+                && row.restore_unresolved
+                && !row.journal_unresolved)
     );
 }

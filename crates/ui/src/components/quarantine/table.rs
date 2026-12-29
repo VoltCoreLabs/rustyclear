@@ -174,11 +174,20 @@ pub fn quarantine_row(
     let recorded = data
         .recorded_bytes
         .map_or_else(|| "Не записано".into(), byte_label);
-    let status_tooltip: SharedString = if data.journal_unresolved {
-        format!("{}\nЖурнал требует сверки", data.status.label()).into()
-    } else {
-        data.status.label().into()
+    let status_caption = match (data.journal_unresolved, data.restore_unresolved) {
+        (true, true) => Some("Журнал и копия требуют сверки"),
+        (true, false) => Some("Журнал требует сверки"),
+        (false, true) => Some("Отдельная копия требует сверки"),
+        (false, false) => None,
     };
+    let mut status_tooltip = data.status.label().to_owned();
+    if data.journal_unresolved {
+        status_tooltip.push_str("\nЖурнал резервирования требует сверки");
+    }
+    if data.restore_unresolved {
+        status_tooltip.push_str("\nШаг отдельной копии требует сверки");
+    }
+    let status_tooltip: SharedString = status_tooltip.into();
     let mut status_cell = cell(COLUMNS[2].0)
         .id("quarantine-status")
         .flex()
@@ -191,14 +200,14 @@ pub fn quarantine_row(
                 .text_color(palette.color(data.status.role()))
                 .child(data.status.label()),
         );
-    if data.journal_unresolved {
+    if let Some(caption) = status_caption {
         status_cell = status_cell.child(
             TextStyle::Caption.apply(
                 div()
                     .min_w_0()
                     .truncate()
                     .text_color(palette.color(C::Warning))
-                    .child("Журнал требует сверки"),
+                    .child(caption),
             ),
         );
     }

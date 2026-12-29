@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior, limits::Limit};
 use crate::error::{StorageError, sql};
 
 pub(crate) const APPLICATION_ID: u32 = 0x52535443;
-pub(crate) const SCHEMA_VERSION: u32 = 16;
+pub(crate) const SCHEMA_VERSION: u32 = 17;
 pub(crate) const MAX_DATABASE_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const MAX_RECORD_BYTES: usize = 2 * 1024 * 1024;
 
@@ -349,6 +349,13 @@ const SCHEMA_V16: &[(&str, &str, &str)] = &[
     ),
 ];
 
+// Copy-only controlled fixture history. No production effect writers.
+const SCHEMA_V17: &[(&str, &str, &str)] = &[(
+    "table",
+    "quarantine_file_events",
+    "CREATE TABLE quarantine_file_events (item_id TEXT NOT NULL REFERENCES quarantine_manifests(id), sequence INTEGER NOT NULL CHECK(typeof(sequence)='integer' AND sequence BETWEEN 1 AND 3), at INTEGER NOT NULL CHECK(typeof(at)='integer' AND at>=0), record BLOB NOT NULL CHECK(typeof(record)='blob' AND length(record) BETWEEN 1 AND 4096), PRIMARY KEY(item_id,sequence))",
+)];
+
 pub(crate) fn configure(connection: &Connection) -> Result<(), StorageError> {
     sql(
         "busy_timeout",
@@ -650,6 +657,11 @@ pub(crate) fn initialize(connection: &mut Connection, created: bool) -> Result<(
             }
             sql("quarantine_preferences_initial",txn.execute("INSERT INTO quarantine_preferences(singleton,revision,retention,quota,legacy_audit_through) VALUES(1,1,3,3,(SELECT COALESCE(MAX(sequence),0) FROM audit))",[]))?;
         }
+        if version < 17 {
+            for (_, _, definition) in SCHEMA_V17 {
+                sql("migration_v17", txn.execute_batch(definition))?;
+            }
+        }
         sql(
             "migration_version",
             txn.pragma_update(None, "user_version", SCHEMA_VERSION),
@@ -797,6 +809,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
     let services = if version >= 14 { SCHEMA_V14 } else { &[] };
     let portable = if version >= 15 { SCHEMA_V15 } else { &[] };
     let quarantine = if version >= 16 { SCHEMA_V16 } else { &[] };
+    let file_copy = if version >= 17 { SCHEMA_V17 } else { &[] };
     let mut statement = sql(
         "schema_read",
         connection.prepare(
@@ -833,6 +846,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
             .chain(services.iter())
             .chain(portable.iter())
             .chain(quarantine.iter())
+            .chain(file_copy.iter())
             .any(|(expected_kind, expected_name, expected_definition)| {
                 kind == *expected_kind
                     && name == *expected_name
@@ -860,6 +874,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
             + services.len()
             + portable.len()
             + quarantine.len()
+            + file_copy.len()
     {
         return Err(StorageError::CorruptDatabase);
     }
