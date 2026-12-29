@@ -20,6 +20,7 @@ use rustyclear_ui::{
 use rustyclear_windows::{HostStatus, probe_host};
 
 use crate::{
+    helper_diagnostics::HelperDiagnostics,
     history_state::{HistoryRequest, HistoryView},
     inventory::{
         Inventory, ScanPhase,
@@ -100,6 +101,8 @@ pub(super) enum Command {
     HistoryStepMove(u64, bool),
     HistoryAuditMove(u64, bool),
     HistoryBack(u64),
+    CheckProtectedHelper(u64),
+    CancelProtectedHelper(u64),
 }
 
 pub(super) struct Desktop {
@@ -110,6 +113,9 @@ pub(super) struct Desktop {
     pub found_host: Option<HostStatus>,
     pub probe_error: Option<String>,
     pub probing: bool,
+    pub helper_diagnostics: HelperDiagnostics,
+    pub helper_check_focus: FocusHandle,
+    pub helper_cancel_focus: FocusHandle,
     pub storage: StorageState,
     pub shell: ShellView,
     pub sidebar_preference: SidebarPreference,
@@ -264,6 +270,9 @@ impl Desktop {
             found_host: None,
             probe_error: None,
             probing: false,
+            helper_diagnostics: HelperDiagnostics::default(),
+            helper_check_focus: cx.focus_handle().tab_index(12).tab_stop(true),
+            helper_cancel_focus: cx.focus_handle().tab_index(13).tab_stop(true),
             storage,
             shell,
             sidebar_preference,
@@ -358,6 +367,7 @@ impl Desktop {
             };
             view.update(cx, |this, cx| {
                 this.loaded_scope.leave();
+                this.helper_diagnostics.leave();
                 this.history.leave();
                 this.history.active = this.page == Page::History;
                 this.storage.cancel_history();
@@ -447,6 +457,9 @@ impl Desktop {
         }
         match command {
             Command::Open(page) => {
+                if page != self.page {
+                    self.helper_diagnostics.leave();
+                }
                 if self.loaded_scope.active {
                     self.loaded_scope.leave();
                 }
@@ -595,6 +608,14 @@ impl Desktop {
                 {
                     window.focus(&self.history_refresh_focus);
                     self.queue_history(request, window, cx);
+                }
+            }
+            Command::CheckProtectedHelper(generation) => {
+                self.check_protected_helper(generation, window, cx)
+            }
+            Command::CancelProtectedHelper(generation) => {
+                if self.page == Page::Settings && self.helper_diagnostics.cancel(generation) {
+                    window.focus(&self.settings_focus);
                 }
             }
             Command::RetryShellSave => {
@@ -1004,6 +1025,39 @@ impl Desktop {
             self.history.copy_feedback = Some("Код ошибки передан буферу обмена.");
             cx.notify();
         }
+    }
+
+    fn check_protected_helper(
+        &mut self,
+        rendered_generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Only this explicit Settings control may request the fixed-path
+        // diagnostic. Synthetic fixtures, startup and all other pages do not.
+        if self.page != Page::Settings
+            || !self.native_scan_available()
+            || !window.is_window_active()
+        {
+            return;
+        }
+        let Some((generation, cancelled)) = self.helper_diagnostics.begin(rendered_generation)
+        else {
+            return;
+        };
+        let task = cx
+            .background_executor()
+            .spawn(async move { rustyclear_windows::helper::check_protected_helper(&cancelled) });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = view.update_in(cx, |this, _, cx| {
+                if this.helper_diagnostics.finish(generation, result) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn poll_storage(&mut self, window: &Window, cx: &mut Context<Self>) {

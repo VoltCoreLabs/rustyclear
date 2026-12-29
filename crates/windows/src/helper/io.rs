@@ -1,6 +1,8 @@
 //! One overlapped named-pipe operation at a time; never free live I/O buffers.
 use super::{HelperError, OwnedHandle, native_error};
-use rustyclear_domain::{CapabilityFrame, CapabilityProtocolError, HELPER_FRAME_BYTES};
+use rustyclear_domain::{
+    CapabilityFrame, CapabilityProtocolError, ElevatedCapabilityFrame, HELPER_FRAME_BYTES,
+};
 use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
@@ -184,7 +186,10 @@ pub(super) fn connect(pipe: HANDLE, deadline: &Deadline<'_>) -> Result<(), Helpe
     .map(|_| ())
 }
 
-pub(super) fn read(pipe: HANDLE, deadline: &Deadline<'_>) -> Result<CapabilityFrame, HelperError> {
+fn read_exact_frame(
+    pipe: HANDLE,
+    deadline: &Deadline<'_>,
+) -> Result<[u8; HELPER_FRAME_BYTES], HelperError> {
     let mut bytes = [0u8; HELPER_FRAME_BYTES];
     let actual = run(
         pipe,
@@ -200,15 +205,23 @@ pub(super) fn read(pipe: HANDLE, deadline: &Deadline<'_>) -> Result<CapabilityFr
     if actual as usize != bytes.len() {
         return Err(CapabilityProtocolError::InvalidLength.into());
     }
-    CapabilityFrame::decode(&bytes).map_err(Into::into)
+    Ok(bytes)
 }
-
-pub(super) fn write(
+pub(super) fn read(pipe: HANDLE, deadline: &Deadline<'_>) -> Result<CapabilityFrame, HelperError> {
+    CapabilityFrame::decode(&read_exact_frame(pipe, deadline)?).map_err(Into::into)
+}
+pub(super) fn read_elevated(
     pipe: HANDLE,
     deadline: &Deadline<'_>,
-    frame: CapabilityFrame,
+) -> Result<ElevatedCapabilityFrame, HelperError> {
+    ElevatedCapabilityFrame::decode(&read_exact_frame(pipe, deadline)?).map_err(Into::into)
+}
+
+fn write_exact_frame(
+    pipe: HANDLE,
+    deadline: &Deadline<'_>,
+    bytes: [u8; HELPER_FRAME_BYTES],
 ) -> Result<(), HelperError> {
-    let bytes = frame.encode();
     let actual = run(
         pipe,
         deadline,
@@ -224,6 +237,21 @@ pub(super) fn write(
         return Err(CapabilityProtocolError::InvalidLength.into());
     }
     Ok(())
+}
+
+pub(super) fn write(
+    pipe: HANDLE,
+    deadline: &Deadline<'_>,
+    frame: CapabilityFrame,
+) -> Result<(), HelperError> {
+    write_exact_frame(pipe, deadline, frame.encode())
+}
+pub(super) fn write_elevated(
+    pipe: HANDLE,
+    deadline: &Deadline<'_>,
+    frame: ElevatedCapabilityFrame,
+) -> Result<(), HelperError> {
+    write_exact_frame(pipe, deadline, frame.encode())
 }
 
 #[cfg(test)]

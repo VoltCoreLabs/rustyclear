@@ -1,5 +1,9 @@
 //! Binding a read-only review to the committed, exact observation. The SQLite
 //! record is evidence for display, never live authorization or helper trust.
+mod seal;
+pub use seal::ReviewSeal;
+pub(crate) use seal::checked_plan_read;
+
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rustyclear_domain::{
     Application, ApplicationId, ApplicationScope, IdentityKey, Plan, PlanAction, PlanId, PlanMode,
@@ -11,8 +15,7 @@ use std::{
 };
 
 use crate::{
-    InventoryCoverage, InventoryCoverageStatus, InventoryObservationToken, Store,
-    application::read_plan,
+    InventoryCoverage, InventoryCoverageStatus, InventoryObservationToken, InventorySource, Store,
     codec::{decode, encode},
     error::{StorageError, sql},
 };
@@ -102,6 +105,17 @@ pub struct StoredDryRun {
     pub observed_identity: IdentityKey,
     pub coverage: Vec<InventoryCoverage>,
     pub scan_conflicts: u32,
+    pub seal: ReviewSeal,
+}
+struct CurrentEvidence {
+    application: Application,
+    coverage: Vec<InventoryCoverage>,
+    scan_conflicts: u32,
+    scan: String,
+    identity: Vec<u8>,
+    observed: TimestampMs,
+    expires: TimestampMs,
+    material: seal::Material,
 }
 
 impl Store {
@@ -112,7 +126,6 @@ impl Store {
         let (now, effective) = self.review_clock.now()?;
         self.create_dry_run_plan_times(request, now, effective)
     }
-
     #[cfg(test)]
     pub(crate) fn create_dry_run_plan_at(
         &mut self,
@@ -121,114 +134,61 @@ impl Store {
     ) -> Result<StoredDryRun, StorageError> {
         self.create_dry_run_plan_times(request, now, now)
     }
-
     fn create_dry_run_plan_times(
         &mut self,
         request: &DryRunRequest,
         now: TimestampMs,
         effective: TimestampMs,
     ) -> Result<StoredDryRun, StorageError> {
-        request
-            .expected_identity
-            .validate()
-            .map_err(|_| StorageError::InvalidRecord("review identity"))?;
-        if !matches!(
-            request.expected_scope,
-            ApplicationScope::Machine | ApplicationScope::User(_)
-        ) || !request
-            .expected_identity
-            .matches_scope(&request.expected_scope)
-        {
-            return Err(StorageError::Conflict("review scope"));
-        }
-        let observed = request.expected_observed_at;
-        let expires = observed
-            .get()
-            .checked_add(DRY_RUN_REVIEW_WINDOW_MS)
-            .and_then(|raw| TimestampMs::new(raw).ok())
-            .ok_or(StorageError::InvalidRecord("review expiry"))?;
-        if now < observed || effective < now || effective >= expires {
-            return Err(StorageError::Conflict("review observation expired/clock"));
-        }
-        let scan = request.observation.0.to_string();
-        let identity = encode(&request.expected_identity)?;
-        let owner = request.application_id.to_string();
         let txn = sql(
             "review_begin",
             self.connection
                 .transaction_with_behavior(TransactionBehavior::Immediate),
         )?;
-
         verify_review_high_water(&txn, now)?;
-        // The global latest committed scan, not wall-clock ordering or a UI
-        // generation integer, establishes this observation's local freshness.
-        let latest: Option<(String, i64, Vec<u8>, u32)> = sql(
-            "review_scan",
-            txn.query_row(
-                "SELECT id,observed_at,coverage,conflicts FROM scans ORDER BY rowid DESC LIMIT 1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .optional(),
-        )?;
-        let (latest_id, committed, raw_coverage, scan_conflicts) =
-            latest.ok_or(StorageError::NotFound("committed inventory scan"))?;
-        let committed = TimestampMs::new(committed).map_err(|_| StorageError::CorruptDatabase)?;
-        if latest_id != scan || committed < observed || committed > now {
-            return Err(StorageError::Conflict("review scan stale/clock"));
-        }
-        let coverage: Vec<InventoryCoverage> = decode(&raw_coverage)?;
-        validate_coverage(&coverage)?;
-
-        let app = verified_application(&txn, request, &identity, &owner)?;
-        let mut source_statement=sql("review_sources",txn.prepare(
-            "SELECT source FROM sources WHERE identity=?1 AND application_id=?2 AND last_scan=?3 AND observed_at=?4",
-        ))?;
-        let rows = sql(
-            "review_source_rows",
-            source_statement.query_map(params![&identity, &owner, &scan, observed.get()], |row| {
-                row.get::<_, u8>(0)
-            }),
-        )?;
-        let mut found = false;
-        for row in rows {
-            let source = sql("review_source_row", row)?;
-            if !coverage.iter().any(|entry| {
-                entry.source as u8 == source
-                    && entry.status.usable()
-                    && entry.source.matches(&request.expected_identity)
-            }) {
-                return Err(StorageError::CorruptDatabase);
-            }
-            found = true;
-        }
-        drop(source_statement);
-        if !found {
-            return Err(StorageError::Conflict("review observation not current"));
-        }
-
+        let evidence = current_evidence(&txn, request, now, effective)?;
         let (plan_id, revision) = match request.previous {
             None => (
                 PlanId::new(),
                 PlanRevision::new(1).map_err(|_| StorageError::InvalidRecord("review revision"))?,
             ),
-            Some(previous) => next_revision(&txn, previous, request, &scan, &identity, now)?,
+            Some(previous) => {
+                verify_latest_revision(&txn, previous)?;
+                let prior = seal::read(&txn, previous)?;
+                // Legacy plan bytes remain readable, but no v7 seal has been
+                // invented for them. Re-plan a new family from current facts.
+                prior.compare_current(
+                    request,
+                    &evidence.scan,
+                    &evidence.identity,
+                    evidence.material,
+                    now,
+                    effective,
+                )?;
+                let next = previous
+                    .revision
+                    .get()
+                    .checked_add(1)
+                    .and_then(|v| PlanRevision::new(v).ok())
+                    .ok_or(StorageError::Limit("review revision"))?;
+                (previous.id, next)
+            }
         };
-        // These are PLANNED mandatory future checks, not observed proof.
-        // No object was selected/scanned and no action changes a target.
+        // These are PLANNED future checks, not observed physical proof or
+        // authority to change a target. Review and Verify only.
         let plan = Plan::new(
             plan_id,
             revision,
-            app.id,
-            app.scope.clone(),
+            evidence.application.id,
+            evidence.application.scope.clone(),
             PlanMode::DryRun,
             now,
-            expires,
+            evidence.expires,
             vec![
                 PlanStep {
                     index: 0,
                     action: PlanAction::Review,
-                    target: PlanTarget::Application(app.id),
+                    target: PlanTarget::Application(evidence.application.id),
                     preconditions: vec![
                         Precondition::ScopeVerified,
                         Precondition::IdentityRevalidated,
@@ -237,7 +197,7 @@ impl Store {
                 PlanStep {
                     index: 1,
                     action: PlanAction::Verify,
-                    target: PlanTarget::Application(app.id),
+                    target: PlanTarget::Application(evidence.application.id),
                     preconditions: vec![
                         Precondition::ScopeVerified,
                         Precondition::IdentityRevalidated,
@@ -248,6 +208,15 @@ impl Store {
             ],
         )
         .map_err(|_| StorageError::InvalidRecord("dry-run plan"))?;
+        let plan_bytes = encode(&plan)?;
+        let sealed = seal::create(
+            &plan,
+            &plan_bytes,
+            &evidence.scan,
+            &evidence.identity,
+            evidence.observed,
+            evidence.material,
+        )?;
         sql(
             "review_plan",
             txn.execute(
@@ -255,43 +224,231 @@ impl Store {
                 params![
                     plan.id().to_string(),
                     plan.revision().get(),
-                    &owner,
-                    encode(&plan)?
+                    evidence.application.id.to_string(),
+                    &plan_bytes
                 ],
             ),
         )?;
         sql("review_binding",txn.execute(
             "INSERT INTO dry_run_reviews(plan_id,revision,scan_id,observed_identity,observed_at) VALUES(?1,?2,?3,?4,?5)",
-            params![plan.id().to_string(),plan.revision().get(),scan,identity,observed.get()],
+            params![plan.id().to_string(),plan.revision().get(),&evidence.scan,&evidence.identity,evidence.observed.get()],
         ))?;
+        seal::insert(
+            &txn,
+            PlanVersion {
+                id: plan.id(),
+                revision: plan.revision(),
+            },
+            sealed,
+        )?;
         sql("review_commit", txn.commit())?;
         Ok(StoredDryRun {
             plan,
-            application: app,
+            application: evidence.application,
             observed_identity: request.expected_identity.clone(),
-            coverage,
-            scan_conflicts,
+            coverage: evidence.coverage,
+            scan_conflicts: evidence.scan_conflicts,
+            seal: sealed.seal,
         })
     }
+    /// Read-only comparison against the exact immutable bytes, current
+    /// committed observation and wall/monotonic review window. No receipt or
+    /// authorization, no operation, no external action.
+    pub fn verify_dry_run_seal(
+        &mut self,
+        request: &DryRunRequest,
+        version: PlanVersion,
+        expected: ReviewSeal,
+    ) -> Result<(), StorageError> {
+        let (now, effective) = self.review_clock.now()?;
+        self.verify_dry_run_seal_times(request, version, expected, now, effective)
+    }
+    #[cfg(test)]
+    pub(crate) fn verify_dry_run_seal_at(
+        &self,
+        request: &DryRunRequest,
+        version: PlanVersion,
+        expected: ReviewSeal,
+        now: TimestampMs,
+    ) -> Result<(), StorageError> {
+        self.verify_dry_run_seal_times(request, version, expected, now, now)
+    }
+    fn verify_dry_run_seal_times(
+        &self,
+        request: &DryRunRequest,
+        version: PlanVersion,
+        expected: ReviewSeal,
+        now: TimestampMs,
+        effective: TimestampMs,
+    ) -> Result<(), StorageError> {
+        let txn = sql(
+            "review_compare_begin",
+            self.connection.unchecked_transaction(),
+        )?;
+        verify_review_high_water(&txn, now)?;
+        verify_latest_revision(&txn, version)?;
+        let evidence = current_evidence(&txn, request, now, effective)?;
+        let bound = seal::read(&txn, version)?;
+        let actual = bound.compare_current(
+            request,
+            &evidence.scan,
+            &evidence.identity,
+            evidence.material,
+            now,
+            effective,
+        )?;
+        if actual != expected {
+            return Err(StorageError::Conflict("review comparison mismatch"));
+        }
+        sql("review_compare_end", txn.commit())
+    }
 }
-
-fn verify_review_high_water(connection: &Connection, now: TimestampMs) -> Result<(), StorageError> {
-    let latest:Option<(String,u32,Vec<u8>)>=sql("review_high_water",connection.query_row(
-        "SELECT r.plan_id,r.revision,p.record FROM dry_run_reviews r JOIN plans p ON p.id=r.plan_id AND p.revision=r.revision ORDER BY r.rowid DESC LIMIT 1",[],
-        |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))
-    ).optional())?;
-    if let Some((id, revision, raw)) = latest {
-        let plan: Plan = decode(&raw)?;
-        plan.validate().map_err(|_| StorageError::CorruptDatabase)?;
-        if plan.id().to_string() != id
-            || plan.revision().get() != revision
-            || plan.mode() != PlanMode::DryRun
+fn current_evidence(
+    connection: &Connection,
+    request: &DryRunRequest,
+    now: TimestampMs,
+    effective: TimestampMs,
+) -> Result<CurrentEvidence, StorageError> {
+    request
+        .expected_identity
+        .validate()
+        .map_err(|_| StorageError::InvalidRecord("review identity"))?;
+    if !matches!(
+        request.expected_scope,
+        ApplicationScope::Machine | ApplicationScope::User(_)
+    ) || !request
+        .expected_identity
+        .matches_scope(&request.expected_scope)
+    {
+        return Err(StorageError::Conflict("review scope"));
+    }
+    let observed = request.expected_observed_at;
+    let expires = observed
+        .get()
+        .checked_add(DRY_RUN_REVIEW_WINDOW_MS)
+        .and_then(|r| TimestampMs::new(r).ok())
+        .ok_or(StorageError::InvalidRecord("review expiry"))?;
+    if now < observed || effective < now || effective >= expires {
+        return Err(StorageError::Conflict("review observation expired/clock"));
+    }
+    let scan = request.observation.0.to_string();
+    let identity = encode(&request.expected_identity)?;
+    let owner = request.application_id.to_string();
+    let latest: Option<(String, i64, Vec<u8>, u32)> = sql(
+        "review_scan",
+        connection
+            .query_row(
+                "SELECT id,observed_at,coverage,conflicts FROM scans ORDER BY rowid DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional(),
+    )?;
+    let (latest_id, committed, raw_coverage, scan_conflicts) =
+        latest.ok_or(StorageError::NotFound("committed inventory scan"))?;
+    let committed = TimestampMs::new(committed).map_err(|_| StorageError::CorruptDatabase)?;
+    if latest_id != scan || committed < observed || committed > now {
+        return Err(StorageError::Conflict("review scan stale/clock"));
+    }
+    let coverage: Vec<InventoryCoverage> = decode(&raw_coverage)?;
+    validate_coverage(&coverage)?;
+    let (application, raw_app, primary) =
+        verified_application(connection, request, &identity, &owner)?;
+    let mut statement=sql("review_sources",connection.prepare("SELECT source,msi_registration FROM sources WHERE identity=?1 AND application_id=?2 AND last_scan=?3 AND observed_at=?4 ORDER BY source"))?;
+    let rows = sql(
+        "review_source_rows",
+        statement.query_map(params![&identity, &owner, &scan, observed.get()], |row| {
+            Ok((row.get::<_, u8>(0)?, row.get::<_, u8>(1)?))
+        }),
+    )?;
+    let mut source_material = Vec::new();
+    for row in rows {
+        let (source, registration) = sql("review_source_row", row)?;
+        if registration > 1
+            || !coverage.iter().any(|entry| {
+                entry.source as u8 == source
+                    && entry.status.usable()
+                    && entry.source.matches(&request.expected_identity)
+            })
         {
             return Err(StorageError::CorruptDatabase);
         }
-        if now < plan.created_at() {
+        source_material.extend([source, registration]);
+    }
+    if source_material.is_empty() {
+        return Err(StorageError::Conflict("review observation not current"));
+    }
+    if source_material.len() > 14 {
+        return Err(StorageError::CorruptDatabase);
+    }
+    let material = seal::material(
+        &raw_app,
+        &primary,
+        &scan,
+        committed,
+        &raw_coverage,
+        scan_conflicts,
+        &source_material,
+    )?;
+    Ok(CurrentEvidence {
+        application,
+        coverage,
+        scan_conflicts,
+        scan,
+        identity,
+        observed,
+        expires,
+        material,
+    })
+}
+fn verify_review_high_water(connection: &Connection, now: TimestampMs) -> Result<(), StorageError> {
+    let latest: Option<(String, u32)> = sql(
+        "review_high_water",
+        connection
+            .query_row(
+                "SELECT plan_id,revision FROM dry_run_reviews ORDER BY rowid DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional(),
+    )?;
+    if let Some((id, revision)) = latest {
+        let plan_id = PlanId::parse_str(&id).map_err(|_| StorageError::CorruptDatabase)?;
+        if plan_id.to_string() != id {
+            return Err(StorageError::CorruptDatabase);
+        }
+        let revision = PlanRevision::new(revision).map_err(|_| StorageError::CorruptDatabase)?;
+        // Validate the immutable stored bytes; a legitimate newer scan need
+        // not match the previous review's historical observation.
+        let bound = seal::read(
+            connection,
+            PlanVersion {
+                id: plan_id,
+                revision,
+            },
+        )?;
+        if now < bound.plan.created_at() {
             return Err(StorageError::Conflict("persisted review clock rollback"));
         }
+    }
+    Ok(())
+}
+fn verify_latest_revision(
+    connection: &Connection,
+    version: PlanVersion,
+) -> Result<(), StorageError> {
+    let latest: Option<u32> = sql(
+        "review_latest_revision",
+        connection
+            .query_row(
+                "SELECT revision FROM plans WHERE id=?1 ORDER BY revision DESC LIMIT 1",
+                [version.id.to_string()],
+                |row| row.get(0),
+            )
+            .optional(),
+    )?;
+    if latest != Some(version.revision.get()) {
+        return Err(StorageError::Conflict("review revision stale"));
     }
     Ok(())
 }
@@ -302,7 +459,8 @@ fn validate_coverage(coverage: &[InventoryCoverage]) -> Result<(), StorageError>
     }
     let mut sources = HashSet::new();
     if coverage.iter().any(|entry| {
-        !sources.insert(entry.source)
+        entry.source == InventorySource::ArpExplicitLoadedUser
+            || !sources.insert(entry.source)
             || entry.status == InventoryCoverageStatus::Cancelled
             || entry.emitted > entry.observed
             || entry.skipped > entry.observed
@@ -318,7 +476,7 @@ fn verified_application(
     request: &DryRunRequest,
     identity: &[u8],
     owner: &str,
-) -> Result<Application, StorageError> {
+) -> Result<(Application, Vec<u8>, Vec<u8>), StorageError> {
     // Check exactly supplied observed alias or primary, no name matching and
     // no assumption that observed MSI identity equals historical ARP primary.
     let mut statement=sql("review_identity",connection.prepare(
@@ -346,58 +504,7 @@ fn verified_application(
     {
         return Err(StorageError::Conflict("review application changed"));
     }
-    Ok(app)
-}
-
-fn next_revision(
-    connection: &Connection,
-    previous: PlanVersion,
-    request: &DryRunRequest,
-    scan: &str,
-    identity: &[u8],
-    now: TimestampMs,
-) -> Result<(PlanId, PlanRevision), StorageError> {
-    let latest: Option<u32> = sql(
-        "review_latest_revision",
-        connection
-            .query_row(
-                "SELECT revision FROM plans WHERE id=?1 ORDER BY revision DESC LIMIT 1",
-                [previous.id.to_string()],
-                |row| row.get(0),
-            )
-            .optional(),
-    )?;
-    if latest != Some(previous.revision.get()) {
-        return Err(StorageError::Conflict("review revision stale"));
-    }
-    let plan = read_plan(connection, previous.id, previous.revision)?
-        .ok_or(StorageError::NotFound("previous review"))?;
-    if plan.application_id() != request.application_id
-        || plan.scope() != &request.expected_scope
-        || plan.mode() != PlanMode::DryRun
-        || now < plan.created_at()
-    {
-        return Err(StorageError::Conflict("review revision changed/clock"));
-    }
-    let binding:Option<(String,Vec<u8>,i64)>=sql("review_previous_binding",connection.query_row(
-        "SELECT scan_id,observed_identity,observed_at FROM dry_run_reviews WHERE plan_id=?1 AND revision=?2",
-        params![previous.id.to_string(),previous.revision.get()],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
-    ).optional())?;
-    let (old_scan, old_identity, old_time) =
-        binding.ok_or(StorageError::NotFound("previous review binding"))?;
-    if old_scan != scan
-        || old_identity != identity
-        || old_time != request.expected_observed_at.get()
-    {
-        return Err(StorageError::Conflict("review observation changed"));
-    }
-    let next = previous
-        .revision
-        .get()
-        .checked_add(1)
-        .and_then(|value| PlanRevision::new(value).ok())
-        .ok_or(StorageError::Limit("review revision"))?;
-    Ok((previous.id, next))
+    Ok((app, raw, canonical))
 }
 
 #[cfg(test)]

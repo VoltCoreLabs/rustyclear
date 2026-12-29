@@ -18,6 +18,7 @@ thiserror = "=2.0.27"
 uuid = { version = "=1.30.0", features = ["serde", "v4"] }
 rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled", "limits"] }
 tempfile = "=3.27.0"
+sha2 = "=0.10.9"
 rustyclear-ui = { path = "crates/ui" }
 rustyclear-windows = { path = "crates/windows" }
 rustyclear-domain = { path = "crates/domain" }

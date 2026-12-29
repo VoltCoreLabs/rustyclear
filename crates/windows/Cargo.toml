@@ -11,6 +11,7 @@ uuid.workspace = true
 image = { version = "=0.25.10", default-features = false, features = ["ico", "png"] }
 
 [target.'cfg(windows)'.dependencies]
+sha2 = "=0.10.9"
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security",

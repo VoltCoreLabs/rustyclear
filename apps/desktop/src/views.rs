@@ -238,6 +238,10 @@ fn status_bar(desktop: &Desktop, palette: Palette) -> Div {
         "Настройки не сохранены · закрытие через 5 с повторным нажатием"
     } else if desktop.closing_since.is_some() {
         "Сохранение перед выходом · повторное закрытие через 5 с — без гарантии"
+    } else if desktop.page == Page::Settings && desktop.helper_diagnostics.loading() {
+        "Проверяем защищённую установку помощника · только чтение"
+    } else if desktop.page == Page::Settings && desktop.helper_diagnostics.busy() {
+        "Ожидаем завершения отмены проверки помощника"
     } else if desktop.page == Page::History && desktop.history.loading() {
         "Читаем сохранённые записи журнала"
     } else if desktop.page == Page::History

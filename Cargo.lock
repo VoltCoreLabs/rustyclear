@@ -3937,6 +3937,7 @@ dependencies = [
  "rustyclear-windows",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.27",
  "uuid",
@@ -3957,6 +3958,7 @@ version = "0.1.0"
 dependencies = [
  "image",
  "rustyclear-domain",
+ "sha2 0.10.9",
  "uuid",
  "windows",
 ]

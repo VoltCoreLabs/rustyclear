@@ -7,7 +7,7 @@ use rustyclear_domain::{
 use std::fmt;
 
 #[cfg(windows)]
-mod acl;
+pub(crate) mod acl;
 #[cfg(all(test, windows))]
 mod fixture;
 #[cfg(windows)]

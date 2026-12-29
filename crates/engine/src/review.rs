@@ -151,6 +151,13 @@ impl PolicyCheck {
     }
 }
 
+/// Only an actual persisted/current comparison can be Matched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewComparison {
+    Matched,
+    NotAvailable,
+}
+
 pub struct DryRunReview {
     pub plan: Plan,
     pub application: Application,
@@ -160,6 +167,7 @@ pub struct DryRunReview {
     pub disposition: ReviewDisposition,
     pub checks: Vec<PolicyCheck>,
     pub remaining_preconditions: Vec<Precondition>,
+    pub comparison: ReviewComparison,
 }
 
 /// Explicit UI request, exclusively on the existing SQLite actor. The only
@@ -182,10 +190,29 @@ pub fn preview(store: &mut Store, request: &DryRunRequest) -> Result<DryRunRevie
     {
         return Err(StorageError::Conflict("review policy structure"));
     }
-    Ok(review(stored))
+    store.verify_dry_run_seal(request, version, stored.seal)?;
+    Ok(review(stored.into(), ReviewComparison::Matched))
 }
 
-fn review(stored: StoredDryRun) -> DryRunReview {
+struct ReviewInput {
+    plan: Plan,
+    application: Application,
+    observed_identity: IdentityKey,
+    coverage: Vec<rustyclear_storage::InventoryCoverage>,
+    scan_conflicts: u32,
+}
+impl From<StoredDryRun> for ReviewInput {
+    fn from(stored: StoredDryRun) -> Self {
+        Self {
+            plan: stored.plan,
+            application: stored.application,
+            observed_identity: stored.observed_identity,
+            coverage: stored.coverage,
+            scan_conflicts: stored.scan_conflicts,
+        }
+    }
+}
+fn review(stored: ReviewInput, comparison: ReviewComparison) -> DryRunReview {
     use PolicyCheckKind as K;
     use PolicyReason as R;
     use PolicyStatus as S;
@@ -268,6 +295,7 @@ fn review(stored: StoredDryRun) -> DryRunReview {
         disposition,
         checks,
         remaining_preconditions,
+        comparison,
     }
 }
 
@@ -283,7 +311,7 @@ mod tests {
     fn time(value: i64) -> TimestampMs {
         TimestampMs::new(value).expect("fixture time")
     }
-    fn stored(protection: Protection) -> StoredDryRun {
+    fn stored(protection: Protection) -> ReviewInput {
         let id = ApplicationId::new();
         let identity = IdentityKey::Msi {
             product_code: uuid::Uuid::new_v4(),
@@ -353,7 +381,7 @@ mod tests {
             issue_count: 0,
         })
         .collect();
-        StoredDryRun {
+        ReviewInput {
             plan,
             application,
             observed_identity: identity,
@@ -364,7 +392,10 @@ mod tests {
 
     #[test]
     fn native_complete_and_unprotected_metadata_never_prove_catalog_or_permission() {
-        let review = review(stored(Protection::NotProtected));
+        let review = review(
+            stored(Protection::NotProtected),
+            ReviewComparison::NotAvailable,
+        );
         assert_eq!(review.disposition, ReviewDisposition::NeedsEvidence);
         let coverage = review
             .checks
@@ -384,7 +415,11 @@ mod tests {
                 .all(|step| !step.action.may_mutate())
         );
         assert_eq!(
-            super::review(stored(Protection::Protected)).disposition,
+            super::review(
+                stored(Protection::Protected),
+                ReviewComparison::NotAvailable
+            )
+            .disposition,
             ReviewDisposition::Blocked
         );
     }

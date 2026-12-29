@@ -1,10 +1,17 @@
 # Изменения
 
-## 2026-12-29 — F02-completion, журнал v6 и подробная история (приёмка ожидается)
+## 2026-12-29 — F04-completion, локальное сравнение v7 и protected helper readiness (приёмка ожидается)
+
+- SQLite v7: exact per-revision legacy unsealed marker и versioned SHA-256 seal фактических immutable plan bytes и bound observed identity/app/scope/scan/revision/timestamps + fingerprints actual application/observation material. Атомарная запись и read-only проверка актуальности/сравнения, нет forged legacy digest, MAC/подписи/полномочия. UI показывает статус сравнения, не hash; preview не operation.
+- Настройки: отдельная явная отменяемая read-only диагностика единственного fixed installed helper, физическая цепь, защищённые owner/ACL, retained bounded x64 PE/identity/stamp, раздельные installation/release/launch states и отсутствие автоматического запуска. Нет записи readiness в SQLite.
+- Отдельный RCH2 capability-only source с paired medium/high tokens и actual peer/image checks, прежний RCH1 сохранён. Approved artifact digest отсутствует, high build/cross-logon launch qualification false, high internal endpoint закрыт до native checks. Нет launcher, фактического UAC/отказа, доверенной установки или per-action executor.
+- Scoped fmt/статическое ревью, locked metadata; два direct lock edge к существующему sha2 0.10.9. Synthetic v6→7/material/expiry/legacy/absence-operation tests и чистые protocol/cancellation tests написаны. Собственный Windows CI/нативная/VM приёмка текущего среза ожидаются. Реальные файлы/установленный helper/данные пользователя не проверялись.
+
+## 2026-12-29 — F02-completion, журнал v6 и подробная история (PR #8 слит по CI, native приёмка открыта)
 
 - Аддитивная SQLite v6 сохраняет v1–5. Legacy watermark по реальной audit.sequence, старые события не переписываются и не реконструируются. Новые operation name snapshot, actual from/to/recorded_at/optional typed failure сохраняются атомарно с header/event; отсутствующее старое значение явно unknown, отсутствующее новое — повреждение записи. Native Win32/HRESULT code и scope/phase валидируются, MSI успешная перезагрузка не маскируется как ошибка.
 - Настоящая read-only история: имя на момент операции или помеченное текущее имя старой записи, фактический mode/revision/status, execution-independent step intent/outcomes/unknown/partial/reboot/audit и типизированный error. Keyset paging (UI 50, API ≤100), version stamp effective updated_at + audit highwater, bounded cursor trail, stale данные не активируются. Явное копирование только записанного числового native code. F04 preview не является operation, нет replay/удаления/export.
-- Typed fixtures v5→6 nonempty, rename/phase/legacy/limits/reopen и отдельный ignored native_synthetic_history_fixture в fresh isolated QA profile. Scoped fmt/static pass; собственный Windows CI/визуальная приёмка пока открыты. Никаких реальных операций/чтения/изменения пользовательского журнала.
+- Typed fixtures v5→6 nonempty, rename/phase/legacy/limits/reopen и отдельный ignored native_synthetic_history_fixture в fresh isolated QA profile. [Windows CI PR #8](https://github.com/VoltCoreLabs/rustyclear/actions/runs/52535825645) head81981614, fmt/strict Clippy/build, 71 normal PASS/0 failed/6 intentionally ignored, merge main6e38a909. Первый synthetic InvalidPlan исправлен только недостающими обязательными typed Preconditions. Визуальная приёмка/ignored fixture не выполнялись. Никаких реальных операций/чтения/изменения пользовательского журнала.
 
 ## 2026-12-29 — F01-completion, оболочка и настройки (PR #7 принят по CI, native приёмка открыта)
 

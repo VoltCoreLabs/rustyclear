@@ -1,8 +1,8 @@
 //! Authenticode provider, cache-only, no UI or revocation/network retrieval.
 //! Embedded signatures only; catalog signatures are not evaluated.
 use super::{EmbeddedSignature, MetadataError as E, qualify::VerifiedFile};
-use rustyclear_domain::SignatureStatus;
-use std::os::windows::io::AsRawHandle;
+use rustyclear_domain::{SignatureStatus, WindowsText};
+use std::{fs::File, os::windows::io::AsRawHandle};
 use windows::{
     Win32::{
         Foundation::{HANDLE, HWND},
@@ -24,13 +24,29 @@ pub(super) fn verify(
         return Ok(SignatureStatus::Unknown);
     }
     file.recheck()?;
-    let path = file.path()?;
+    let result = verify_held(&file.file, &file.path()?, embedded);
+    file.recheck()?;
+    Ok(result)
+}
+
+/// The caller retains the independently qualified file and checks its stamp/
+/// identity before and after the provider invocation. The protected helper
+/// caller additionally denies write/delete sharing; ordinary metadata retains
+/// its pre-existing share-read/write, no-delete handle policy.
+pub(super) fn verify_held(
+    file: &File,
+    path: &WindowsText,
+    embedded: EmbeddedSignature,
+) -> SignatureStatus {
+    if embedded != EmbeddedSignature::Present {
+        return SignatureStatus::Unknown;
+    }
     let mut wide = path.as_wide().to_vec();
     wide.push(0);
     let mut info = WINTRUST_FILE_INFO {
         cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
         pcwszFilePath: PCWSTR(wide.as_ptr()),
-        hFile: HANDLE(file.file.as_raw_handle()),
+        hFile: HANDLE(file.as_raw_handle()),
         ..Default::default()
     };
     let mut data = WINTRUST_DATA {
@@ -63,17 +79,16 @@ pub(super) fn verify(
             (&mut data as *mut WINTRUST_DATA).cast(),
         )
     };
-    file.recheck()?;
     if close != 0 {
-        return Ok(SignatureStatus::Unknown);
+        return SignatureStatus::Unknown;
     }
     // Zero is the only success; this means offline cached policy, not online
     // revocation assurance. Unknown for absent cache/unsigned/catalog/errors.
-    Ok(if status == 0 {
+    if status == 0 {
         SignatureStatus::Verified
     } else if status as u32 == 0x80096010 {
         SignatureStatus::Invalid
     } else {
         SignatureStatus::Unknown
-    })
+    }
 }

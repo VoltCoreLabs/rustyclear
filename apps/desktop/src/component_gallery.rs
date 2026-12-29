@@ -15,8 +15,12 @@ use rustyclear_ui::{
         ButtonSize, ButtonState, ButtonVariant, HistoryAuditData, HistoryDetailData,
         HistoryDetailState, HistoryFailureData, HistoryOutcomeData, HistoryRowData,
         HistorySelectionRow, HistoryState, HistoryStepData, HistoryTone, HistoryTransitionData,
-        bind_history_keys, button_sized, history_detail_panel, history_panel,
-        history_panel_selectable,
+        bind_history_keys, button_sized,
+        helper_diagnostics::{
+            HelperDiagnosticsData, HelperDiagnosticsState, HelperInstallationStatus,
+            HelperLaunchStatus, HelperReleaseStatus, helper_diagnostics_panel,
+        },
+        history_detail_panel, history_panel, history_panel_selectable,
         loaded_scope::{
             LoadedProfileRow, LoadedRegistrationRow, LoadedScopeState, bind_loaded_scope_keys,
             loaded_registration_row, loaded_registrations_table, loaded_scope_banner,
@@ -26,8 +30,8 @@ use rustyclear_ui::{
             SidebarGroup, SidebarRowState, sidebar_group_header, sidebar_row, sidebar_toggle,
         },
         plan_review::{
-            PlanReviewData, PlanReviewOutcome, PlanReviewReason, PlanReviewState, PlanReviewStep,
-            PlanReviewTone, plan_review_panel,
+            PlanReviewComparison, PlanReviewData, PlanReviewOutcome, PlanReviewReason,
+            PlanReviewState, PlanReviewStep, PlanReviewTone, plan_review_panel,
         },
         programs::{
             ProgramColumn, ProgramColumns, ProgramDetailField, ProgramDetailsData, ProgramIcon,
@@ -803,6 +807,7 @@ impl Render for ThemePane {
             observed_at: "Тест".into(),
             evaluated_at: "Тест".into(),
             plan: None,
+            comparison: PlanReviewComparison::NotAvailable,
             outcome: PlanReviewOutcome::Blocked,
             reasons: vec![PlanReviewReason {
                 title: "Заблокировано".into(),
@@ -1018,6 +1023,41 @@ impl Render for ThemePane {
                 ))
                 .child(Self::header("Предварительная проверка"))
                 .child(plan_review_panel(PlanReviewState::Ready(&report), palette))
+                .child(Self::header(
+                    "Диагностика помощника · синтетические состояния",
+                ))
+                .child(helper_diagnostics_panel(
+                    HelperDiagnosticsState::Idle,
+                    palette,
+                ))
+                .child(helper_diagnostics_panel(
+                    HelperDiagnosticsState::Loading,
+                    palette,
+                ))
+                .child(helper_diagnostics_panel(
+                    HelperDiagnosticsState::Ready(&HelperDiagnosticsData {
+                        installation: HelperInstallationStatus::PhysicalChecksPassed,
+                        release: HelperReleaseStatus::SigningIdentityUnavailable,
+                        launch: HelperLaunchStatus::LaunchQualificationUnavailable,
+                    }),
+                    palette,
+                ))
+                .child(helper_diagnostics_panel(
+                    HelperDiagnosticsState::Ready(&HelperDiagnosticsData {
+                        installation: HelperInstallationStatus::UnsafeAcl,
+                        release: HelperReleaseStatus::NotChecked,
+                        launch: HelperLaunchStatus::LaunchQualificationUnavailable,
+                    }),
+                    palette,
+                ))
+                .child(helper_diagnostics_panel(
+                    HelperDiagnosticsState::Cancelled,
+                    palette,
+                ))
+                .child(helper_diagnostics_panel(
+                    HelperDiagnosticsState::Error,
+                    palette,
+                ))
                 .child(Self::header("Загруженный профиль · синтетический SID"))
                 .child(self.scope(cx)),
         )

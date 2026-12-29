@@ -34,7 +34,7 @@ pub use inventory::{
 pub use preferences::{CatalogDensity, CatalogSortColumn, ProgramTablePreferences};
 pub use shell_preferences::{ShellPreferences, SidebarPreference, WindowGeometry};
 
-pub use review::{DRY_RUN_REVIEW_WINDOW_MS, DryRunRequest, PlanVersion, StoredDryRun};
+pub use review::{DRY_RUN_REVIEW_WINDOW_MS, DryRunRequest, PlanVersion, ReviewSeal, StoredDryRun};
 
 pub struct Store {
     // Drop the database connection before the profile's held handles.

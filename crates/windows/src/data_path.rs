@@ -65,6 +65,12 @@ pub(crate) struct SupplementalFolder {
 pub(crate) fn supplemental_folders() -> [Result<SupplementalFolder, DataPathError>; 4] {
     native::supplemental_folders()
 }
+/// Only the fixed, system-wide native x64 Program Files location; no creation
+/// or existence/network verification. The helper adapter qualifies it physically.
+#[cfg(windows)]
+pub(crate) fn program_files_x64_unverified() -> Result<PathBuf, DataPathError> {
+    native::program_files_x64_unverified()
+}
 #[cfg(windows)]
 mod native {
     use super::{DataPathError, PathBuf, ReviewFolders, SupplementalFolder};
@@ -74,9 +80,9 @@ mod native {
         System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
         UI::Shell::{
             FOLDERID_CommonStartMenu, FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_Profile,
-            FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_Public,
-            FOLDERID_PublicDesktop, FOLDERID_RoamingAppData, FOLDERID_StartMenu, FOLDERID_Windows,
-            KF_FLAG_DONT_VERIFY,
+            FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX64,
+            FOLDERID_ProgramFilesX86, FOLDERID_Public, FOLDERID_PublicDesktop,
+            FOLDERID_RoamingAppData, FOLDERID_StartMenu, FOLDERID_Windows, KF_FLAG_DONT_VERIFY,
         },
     };
     use windows::core::{GUID, HRESULT, PWSTR};
@@ -114,6 +120,10 @@ mod native {
 
     pub(super) fn local_app_data() -> Result<PathBuf, DataPathError> {
         known_folder(&FOLDERID_LocalAppData)
+    }
+
+    pub(super) fn program_files_x64_unverified() -> Result<PathBuf, DataPathError> {
+        unverified_path(&FOLDERID_ProgramFilesX64)
     }
 
     pub(super) fn review_folders() -> Result<ReviewFolders, DataPathError> {
