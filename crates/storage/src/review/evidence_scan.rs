@@ -3,11 +3,13 @@
 use super::*;
 use rustyclear_domain::{
     Candidate, Evidence, EvidenceCoverage, EvidenceDeclaredRoot, EvidenceExecutableHint,
-    EvidenceGraphRow, EvidenceObjectKind, EvidenceOrigin, EvidenceOriginCoverage,
-    EvidenceOriginReason, EvidenceOwnerEdge, EvidenceRelationship, EvidenceScanId,
-    EvidenceScanMode, EvidenceScanResult, EvidenceScanScope, EvidenceSourceKind, EvidenceValueRead,
-    MAX_EVIDENCE_COMPETING_ROOTS, MAX_EVIDENCE_OBJECTS, MAX_EVIDENCE_PATH_UNITS, ObjectLocation,
-    RegistryHive, RegistryLinkProof, RegistryValueName, RegistryView, WindowsText,
+    EvidenceFileOrigin, EvidenceFileOriginCoverage, EvidenceFileScope, EvidenceGraphRow,
+    EvidenceObjectKind, EvidenceOrigin, EvidenceOriginCoverage, EvidenceOriginReason,
+    EvidenceOwnerEdge, EvidenceRelationship, EvidenceScanId, EvidenceScanMode, EvidenceScanResult,
+    EvidenceScanScope, EvidenceShortcutHint, EvidenceShortcutProof, EvidenceSourceKind,
+    EvidenceValueRead, MAX_EVIDENCE_COMPETING_ROOTS, MAX_EVIDENCE_OBJECTS, MAX_EVIDENCE_PATH_UNITS,
+    MAX_EVIDENCE_SHORTCUT_HINTS, ObjectLocation, RegistryHive, RegistryLinkProof,
+    RegistryValueName, RegistryView, WindowsText, validate_shortcut_hints,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -23,7 +25,10 @@ pub struct EvidencePrepareRequest {
     pub review: DryRunRequest,
     pub version: PlanVersion,
     pub mode: EvidenceScanMode,
+    pub file_scope: EvidenceFileScope,
     pub executable_hint: Option<EvidenceExecutableHint>,
+    pub shortcut_hints: Vec<EvidenceShortcutHint>,
+    pub shortcut_hints_limited: bool,
     pub declared_install_location: Option<WindowsText>,
     pub competing_roots: Vec<EvidenceDeclaredRoot>,
 }
@@ -72,6 +77,9 @@ pub struct EvidenceScanHeader {
     /// None means exact historical v8 broad-only mode; no invented origins.
     pub mode: Option<EvidenceScanMode>,
     pub origin_coverage: Vec<EvidenceOriginCoverage>,
+    /// None means historical broad-only filesystem origin (v8/v9).
+    pub file_scope: Option<EvidenceFileScope>,
+    pub file_origin_coverage: Vec<EvidenceFileOriginCoverage>,
 }
 pub struct EvidenceScanPage {
     pub header: EvidenceScanHeader,
@@ -144,6 +152,11 @@ pub fn evidence_path_contains(
         .map_err(|_| StorageError::InvalidRecord("evidence child"))?;
     Ok(compare_text(&root, &prefix)? == Ordering::Equal)
 }
+/// Exact declared DOS spelling after the same optional verbatim prefix and
+/// terminal separator handling, not a physical path/ACL validation.
+pub fn evidence_same_declared_path(left: &WindowsText, right: &WindowsText) -> bool {
+    matches!((dos_path(left),dos_path(right)),(Some(left),Some(right)) if left==right)
+}
 /// Lexical expected App Paths key only; native still must establish a current
 /// actual executable FileID and literal registry reference under held root.
 pub fn evidence_app_paths_key(hint: &EvidenceExecutableHint) -> Result<WindowsText, StorageError> {
@@ -171,14 +184,44 @@ pub fn evidence_app_paths_key(hint: &EvidenceExecutableHint) -> Result<WindowsTe
     key.extend_from_slice(leaf);
     WindowsText::new(key).map_err(|_| StorageError::InvalidRecord("evidence app paths key"))
 }
-#[derive(Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 struct SourceExecutableProjection {
     executable_source: Option<crate::ExecutableOrigin>,
+    // Legacy F03 records had executable provenance but not shortcut counts.
+    shortcut_sources: Option<Vec<crate::inventory::ShortcutSourceCount>>,
+    shortcut_hints_limited: Option<bool>,
+}
+impl SourceExecutableProjection {
+    fn validate_shortcut_counts(&self, scope: &ApplicationScope) -> Result<(), StorageError> {
+        match (&self.shortcut_sources, self.shortcut_hints_limited) {
+            (None, None) => Ok(()),
+            (Some(counts), Some(limited)) => {
+                let mut seen = HashSet::new();
+                if (limited && !counts.is_empty())
+                    || counts.len() > 4
+                    || counts.iter().any(|entry| {
+                        entry.count == 0
+                            || !entry.source.matches_scope(scope)
+                            || !seen.insert(entry.source)
+                    })
+                    || counts
+                        .iter()
+                        .map(|entry| usize::from(entry.count))
+                        .sum::<usize>()
+                        > MAX_EVIDENCE_SHORTCUT_HINTS
+                {
+                    return Err(StorageError::CorruptDatabase);
+                }
+                Ok(())
+            }
+            _ => Err(StorageError::CorruptDatabase),
+        }
+    }
 }
 fn current_executable_provenance(
     connection: &Connection,
     evidence: &CurrentEvidence,
-) -> Result<bool, StorageError> {
+) -> Result<Option<SourceExecutableProjection>, StorageError> {
     // F03 retains typed executable provenance but deliberately no path/FileID.
     // The RAM hint still needs independent actual native physical proof.
     use crate::ExecutableOrigin as O;
@@ -211,8 +254,9 @@ fn current_executable_provenance(
             continue;
         }
         let projection: SourceExecutableProjection = decode(&record)?;
+        projection.validate_shortcut_counts(&evidence.application.scope)?;
         let Some(origin) = projection.executable_source else {
-            return Ok(false);
+            return Ok(None);
         };
         let compatible = matches!(
             (&evidence.application.scope, origin),
@@ -224,12 +268,12 @@ fn current_executable_provenance(
                 O::AppPathsCurrentUser | O::StartMenuCurrentUser | O::DesktopCurrentUser
             )
         );
-        if !compatible || chosen.is_some_and(|prior| prior != origin) {
-            return Ok(false);
+        if !compatible || chosen.as_ref().is_some_and(|prior| prior != &projection) {
+            return Ok(None);
         }
-        chosen = Some(origin);
+        chosen = Some(projection);
     }
-    Ok(chosen.is_some())
+    Ok(chosen)
 }
 fn current_scope(
     connection: &Connection,
@@ -263,9 +307,14 @@ fn current_scope(
         now,
         effective,
     )?;
-    let has_executable_provenance = request.mode == EvidenceScanMode::ExpandedRegistry
+    let executable_provenance = if (request.mode == EvidenceScanMode::ExpandedRegistry
+        || request.file_scope == EvidenceFileScope::ExpandedVerifiedFiles)
         && request.executable_hint.is_some()
-        && current_executable_provenance(connection, &evidence)?;
+    {
+        current_executable_provenance(connection, &evidence)?
+    } else {
+        None
+    };
     let mut application = evidence.application;
     application.identity = request.review.expected_identity.clone();
     application.install_location = request.declared_install_location.clone();
@@ -345,7 +394,7 @@ fn current_scope(
         }
         competing_roots.push(root.path.clone());
     }
-    let executable_hint = if has_executable_provenance
+    let executable_hint = if executable_provenance.is_some()
         && let (Some(root), Some(hint)) = (
             application.install_location.as_ref(),
             request.executable_hint.as_ref(),
@@ -365,12 +414,55 @@ fn current_scope(
     } else {
         None
     };
+    // Current safe F03 summaries carry only exact shortcut source counts.
+    // Consent paths must be the full bounded supplied list; never substitute,
+    // truncate silently or derive a shortcut from a displayed application name.
+    let (shortcut_hints, shortcut_hints_limited) =
+        if request.file_scope == EvidenceFileScope::ExpandedVerifiedFiles {
+            let reported = executable_provenance
+                .as_ref()
+                .and_then(|projection| projection.shortcut_sources.as_ref());
+            let reported_limited = executable_provenance
+                .as_ref()
+                .and_then(|projection| projection.shortcut_hints_limited)
+                .unwrap_or(false);
+            let valid = executable_hint.is_some()
+                && validate_shortcut_hints(
+                    &request.shortcut_hints,
+                    request.shortcut_hints_limited,
+                    &application.scope,
+                )
+                .is_ok();
+            let same = valid
+                && reported.is_some_and(|counts| {
+                    *counts == crate::inventory::shortcut_source_counts(&request.shortcut_hints)
+                });
+            if request.shortcut_hints_limited
+                || reported_limited
+                || (!same && !request.shortcut_hints.is_empty())
+                || (!same && reported.is_some_and(|counts| !counts.is_empty()))
+            {
+                (Vec::new(), true)
+            } else if same {
+                (request.shortcut_hints.clone(), false)
+            } else {
+                (Vec::new(), false)
+            }
+        } else {
+            if !request.shortcut_hints.is_empty() || request.shortcut_hints_limited {
+                return Err(StorageError::InvalidRecord("unrequested shortcuts"));
+            }
+            (Vec::new(), false)
+        };
     let scope = EvidenceScanScope {
         mode: request.mode,
+        file_scope: request.file_scope,
         application,
         registrations,
         competing_roots,
         executable_hint,
+        shortcut_hints,
+        shortcut_hints_limited,
     };
     scope
         .validate()
@@ -382,22 +474,72 @@ fn check_scope_row(
     row: &EvidenceGraphRow,
 ) -> Result<(), StorageError> {
     match &row.candidate.object.location {
-        ObjectLocation::File { path, .. } => {
-            let root = anchor
-                .scope
-                .application
-                .install_location
-                .as_ref()
-                .ok_or(StorageError::Conflict("evidence root unavailable"))?;
-            if dos_path(root).is_none_or(|path| path.len() <= 3)
-                || !evidence_path_contains(root, path)?
-            {
-                return Err(StorageError::Conflict("evidence root mismatch"));
-            }
-            // Native deliberately excludes overlapping/nested competing roots.
-            for other in &anchor.scope.competing_roots {
-                if evidence_path_contains(other, path)? {
-                    return Err(StorageError::Conflict("evidence competing root"));
+        ObjectLocation::File { path, identity, .. } => {
+            if row.file_origin == Some(EvidenceFileOrigin::DirectShortcut) {
+                let proof = row
+                    .shortcut_proof
+                    .ok_or(StorageError::Conflict("evidence shortcut proof"))?;
+                let root = anchor
+                    .scope
+                    .application
+                    .install_location
+                    .as_ref()
+                    .ok_or(StorageError::Conflict("evidence declared root"))?;
+                if evidence_path_contains(root, path)? {
+                    return Err(StorageError::Conflict("evidence shortcut in tree"));
+                }
+                for other in &anchor.scope.competing_roots {
+                    if evidence_path_contains(other, path)? {
+                        return Err(StorageError::Conflict("evidence competing shortcut"));
+                    }
+                }
+                let target = anchor
+                    .scope
+                    .executable_hint
+                    .as_ref()
+                    .ok_or(StorageError::Conflict("evidence shortcut target"))?;
+                if anchor.scope.file_scope != EvidenceFileScope::ExpandedVerifiedFiles
+                    || anchor.scope.shortcut_hints_limited
+                    || !proof.source.matches_scope(&anchor.scope.application.scope)
+                    || proof.target_identity != target.identity
+                    || row.link_count != Some(1)
+                    || !anchor.scope.shortcut_hints.iter().any(|hint| {
+                        &hint.path == path
+                            && Some(hint.identity) == *identity
+                            && hint.source == proof.source
+                            && hint.last_write == proof.last_write
+                            && Some(hint.logical_bytes)
+                                == row.candidate.object.snapshot.logical_bytes
+                    })
+                {
+                    return Err(StorageError::Conflict("evidence shortcut scope"));
+                }
+            } else {
+                if (row.file_origin == Some(EvidenceFileOrigin::SelectedLocalLowRoot)
+                    && (!matches!(anchor.scope.application.scope, ApplicationScope::User(_))
+                        || anchor.scope.file_scope != EvidenceFileScope::ExpandedVerifiedFiles))
+                    || (row.file_origin == Some(EvidenceFileOrigin::SelectedProgramDataRoot)
+                        && (anchor.scope.application.scope != ApplicationScope::Machine
+                            || anchor.scope.file_scope != EvidenceFileScope::ExpandedVerifiedFiles))
+                {
+                    return Err(StorageError::Conflict("evidence file root scope"));
+                }
+                let root = anchor
+                    .scope
+                    .application
+                    .install_location
+                    .as_ref()
+                    .ok_or(StorageError::Conflict("evidence root unavailable"))?;
+                if dos_path(root).is_none_or(|path| path.len() <= 3)
+                    || !evidence_path_contains(root, path)?
+                {
+                    return Err(StorageError::Conflict("evidence root mismatch"));
+                }
+                // Native deliberately excludes overlapping/nested competing roots.
+                for other in &anchor.scope.competing_roots {
+                    if evidence_path_contains(other, path)? {
+                        return Err(StorageError::Conflict("evidence competing root"));
+                    }
                 }
             }
         }
@@ -606,6 +748,37 @@ impl Store {
         result
             .validate()
             .map_err(|_| StorageError::InvalidRecord("evidence scan"))?;
+        rustyclear_domain::validate_file_origin_scope(
+            &anchor.scope.application.scope,
+            &result.file_origin_coverage,
+        )
+        .map_err(|_| StorageError::Conflict("evidence file origin scope"))?;
+        if result
+            .rows
+            .iter()
+            .any(|row| row.file_origin == Some(EvidenceFileOrigin::DirectShortcut))
+        {
+            let root = anchor
+                .scope
+                .application
+                .install_location
+                .as_ref()
+                .ok_or(StorageError::Conflict("evidence declared root"))?;
+            let first = result
+                .rows
+                .iter()
+                .find(|row| {
+                    row.source == EvidenceSourceKind::InstallTree
+                        && row.file_origin != Some(EvidenceFileOrigin::DirectShortcut)
+                })
+                .ok_or(StorageError::Conflict("evidence emitted root"))?;
+            if first.kind != EvidenceObjectKind::Directory
+                || !matches!(&first.candidate.object.location,ObjectLocation::File{path,..} if evidence_same_declared_path(root,path))
+            {
+                return Err(StorageError::Conflict("evidence emitted root"));
+            }
+        }
+
         if let Some(proof) = result
             .origin_coverage
             .iter()
@@ -631,6 +804,7 @@ impl Store {
         }
         if result.id != anchor.id
             || result.mode != anchor.scope.mode
+            || result.file_scope != anchor.scope.file_scope
             || result.application_id != anchor.scope.application.id
             || result.cancelled()
             || result.started_at < anchor.prepared_at
@@ -643,7 +817,10 @@ impl Store {
             review: anchor.request.clone(),
             version: anchor.version,
             mode: anchor.scope.mode,
+            file_scope: anchor.scope.file_scope,
             executable_hint: anchor.scope.executable_hint.clone(),
+            shortcut_hints: anchor.scope.shortcut_hints.clone(),
+            shortcut_hints_limited: anchor.scope.shortcut_hints_limited,
             declared_install_location: anchor.scope.application.install_location.clone(),
             competing_roots: anchor.declared_roots.clone(),
         };
@@ -658,6 +835,9 @@ impl Store {
             || expires != anchor.expires_at
             || scope.application != anchor.scope.application
             || scope.mode != anchor.scope.mode
+            || scope.file_scope != anchor.scope.file_scope
+            || scope.shortcut_hints != anchor.scope.shortcut_hints
+            || scope.shortcut_hints_limited != anchor.scope.shortcut_hints_limited
             || scope.executable_hint != anchor.scope.executable_hint
             || scope.registrations != anchor.scope.registrations
             || scope.competing_roots != anchor.scope.competing_roots
@@ -690,6 +870,20 @@ impl Store {
                 ),
             )?;
         }
+        let file_mode = match result.file_scope {
+            EvidenceFileScope::InstallTreeOnly => 1,
+            EvidenceFileScope::ExpandedVerifiedFiles => 2,
+        };
+        sql(
+            "evidence_file_mode_insert",
+            txn.execute(
+                "INSERT INTO evidence_file_scan_modes(scan_id,mode) VALUES(?1,?2)",
+                params![&scan_id, file_mode],
+            ),
+        )?;
+        for origin in &result.file_origin_coverage {
+            sql("evidence_file_coverage_insert",txn.execute("INSERT INTO evidence_file_origin_coverage(scan_id,origin,record) VALUES(?1,?2,?3)",params![&scan_id,origin.origin as u8,encode(origin)?]))?;
+        }
         let mut bytes = 0usize;
         for (ordinal, row) in result.rows.iter().enumerate() {
             check_save(anchor, cancel)?;
@@ -720,6 +914,10 @@ impl Store {
             });
             for origin in &row.origins {
                 sql("evidence_object_origin_insert",txn.execute("INSERT INTO evidence_object_origins(scan_id,ordinal,origin,proof,value_read) VALUES(?1,?2,?3,?4,?5)",params![&scan_id,ordinal as u32,*origin as u8,proof,value_read]))?;
+            }
+            if let Some(origin) = row.file_origin {
+                let proof = row.shortcut_proof.as_ref().map(encode).transpose()?;
+                sql("evidence_file_provenance_insert",txn.execute("INSERT INTO evidence_file_object_provenance(scan_id,ordinal,origin,shortcut_proof) VALUES(?1,?2,?3,?4)",params![&scan_id,ordinal as u32,origin as u8,proof]))?;
             }
             for (index, fact) in row.candidate.evidence.iter().enumerate() {
                 let record = encode(fact)?;
@@ -857,6 +1055,10 @@ fn read_header(
                 .map_err(|_| StorageError::CorruptDatabase)?;
         }
     }
+    let (file_scope, file_origin_coverage) =
+        read_file_origins_header(connection, id, mode, &origin_coverage, &coverage)?;
+    rustyclear_domain::validate_file_origin_scope(bound.plan.scope(), &file_origin_coverage)
+        .map_err(|_| StorageError::CorruptDatabase)?;
     let header = EvidenceScanHeader {
         id,
         application_id,
@@ -867,6 +1069,8 @@ fn read_header(
         coverage,
         mode,
         origin_coverage,
+        file_scope,
+        file_origin_coverage,
     };
     if let Some(proof) = header
         .origin_coverage
@@ -891,6 +1095,44 @@ fn read_header(
         let refs: Vec<_> = rows.iter().collect();
         rustyclear_domain::validate_app_paths_pair(&refs, proof, Some(bound.plan.scope()))
             .map_err(|_| StorageError::CorruptDatabase)?;
+    }
+    if let Some(coverage) = header
+        .file_origin_coverage
+        .iter()
+        .find(|entry| entry.origin == EvidenceFileOrigin::DirectShortcut)
+    {
+        let mut stmt=sql("evidence_shortcut_rows",connection.prepare("SELECT ordinal FROM evidence_file_object_provenance WHERE scan_id=?1 AND origin=4 ORDER BY ordinal LIMIT 9"))?;
+        let results = sql(
+            "evidence_shortcut_ordinals",
+            stmt.query_map([id.to_string()], |row| row.get::<_, u32>(0)),
+        )?;
+        let mut rows = Vec::new();
+        for ordinal in results {
+            rows.push(read_object(
+                connection,
+                &header,
+                sql("evidence_shortcut_ordinal", ordinal)?,
+            )?);
+        }
+        let refs: Vec<_> = rows.iter().collect();
+        rustyclear_domain::validate_shortcut_observations(
+            &refs,
+            coverage,
+            Some(bound.plan.scope()),
+        )
+        .map_err(|_| StorageError::CorruptDatabase)?;
+        if !refs.is_empty() {
+            let first:u32=sql("evidence_shortcut_root_ordinal",connection.query_row(
+                "SELECT ordinal FROM evidence_file_object_provenance WHERE scan_id=?1 AND origin<>4 ORDER BY ordinal LIMIT 1",[id.to_string()],|row|row.get(0)
+            ))?;
+            let root = read_object(connection, &header, first)?;
+            if root.kind != EvidenceObjectKind::Directory
+                || root.file_origin.is_none()
+                || root.file_origin == Some(EvidenceFileOrigin::DirectShortcut)
+            {
+                return Err(StorageError::CorruptDatabase);
+            }
+        }
     }
     Ok(header)
 }
@@ -937,6 +1179,10 @@ fn read_origins_header(
         let entry: EvidenceOriginCoverage = decode(&record)?;
         if entry.origin != origin
             || entry.validate().is_err()
+            || matches!(
+                entry.reason,
+                EvidenceOriginReason::Invalidated | EvidenceOriginReason::Cancelled
+            )
             || entry.status == rustyclear_domain::EvidenceCoverageStatus::Cancelled
         {
             return Err(StorageError::CorruptDatabase);
@@ -975,6 +1221,100 @@ fn read_origins_header(
             return Err(StorageError::CorruptDatabase);
         }
     } else if !coverage.is_empty() || distinct != 0 {
+        return Err(StorageError::CorruptDatabase);
+    }
+    Ok((mode, coverage))
+}
+
+fn file_origin_code(code: u8) -> Result<EvidenceFileOrigin, StorageError> {
+    EvidenceFileOrigin::ALL
+        .iter()
+        .copied()
+        .find(|origin| *origin as u8 == code)
+        .ok_or(StorageError::CorruptDatabase)
+}
+fn read_file_origins_header(
+    connection: &Connection,
+    id: EvidenceScanId,
+    registry_mode: Option<EvidenceScanMode>,
+    origins: &[EvidenceOriginCoverage],
+    groups: &[EvidenceCoverage],
+) -> Result<(Option<EvidenceFileScope>, Vec<EvidenceFileOriginCoverage>), StorageError> {
+    let scan = id.to_string();
+    let raw_mode: Option<u8> = sql(
+        "evidence_file_mode_read",
+        connection
+            .query_row(
+                "SELECT mode FROM evidence_file_scan_modes WHERE scan_id=?1",
+                [&scan],
+                |row| row.get(0),
+            )
+            .optional(),
+    )?;
+    let mode = match raw_mode {
+        Some(0) => None,
+        Some(1) => Some(EvidenceFileScope::InstallTreeOnly),
+        Some(2) => Some(EvidenceFileScope::ExpandedVerifiedFiles),
+        _ => return Err(StorageError::CorruptDatabase),
+    };
+    let mut statement=sql("evidence_file_origins_header",connection.prepare("SELECT origin,record FROM evidence_file_origin_coverage WHERE scan_id=?1 ORDER BY origin LIMIT 5"))?;
+    let results = sql(
+        "evidence_file_origin_rows",
+        statement.query_map([&scan], |row| {
+            Ok((row.get::<_, u8>(0)?, row.get::<_, Vec<u8>>(1)?))
+        }),
+    )?;
+    let mut coverage = Vec::new();
+    for result in results {
+        let (code, record) = sql("evidence_file_origin_row", result)?;
+        let origin = file_origin_code(code)?;
+        let entry: EvidenceFileOriginCoverage = decode(&record)?;
+        if entry.origin != origin
+            || entry.validate().is_err()
+            || matches!(
+                entry.reason,
+                EvidenceOriginReason::Invalidated | EvidenceOriginReason::Cancelled
+            )
+            || entry.status == rustyclear_domain::EvidenceCoverageStatus::Cancelled
+        {
+            return Err(StorageError::CorruptDatabase);
+        }
+        let actual:u32=sql("evidence_file_origin_count",connection.query_row("SELECT COUNT(*) FROM evidence_file_object_provenance WHERE scan_id=?1 AND origin=?2",params![&scan,code],|row|row.get(0)))?;
+        if actual != entry.emitted {
+            return Err(StorageError::CorruptDatabase);
+        }
+        coverage.push(entry);
+    }
+    let actual: u32 = sql(
+        "evidence_file_provenance_count",
+        connection.query_row(
+            "SELECT COUNT(*) FROM evidence_file_object_provenance WHERE scan_id=?1",
+            [&scan],
+            |row| row.get(0),
+        ),
+    )?;
+    if let Some(mode) = mode {
+        let broad = origins
+            .iter()
+            .find(|entry| entry.origin == EvidenceOrigin::InstallTree)
+            .ok_or(StorageError::CorruptDatabase)?;
+        let expected = groups
+            .iter()
+            .find(|group| group.source == EvidenceSourceKind::InstallTree)
+            .ok_or(StorageError::CorruptDatabase)?
+            .emitted;
+        if registry_mode.is_none()
+            || actual != expected
+            || coverage
+                .iter()
+                .zip(mode.origins())
+                .any(|(entry, origin)| entry.origin != *origin)
+        {
+            return Err(StorageError::CorruptDatabase);
+        }
+        rustyclear_domain::validate_file_origin_rollup(mode, &coverage, broad)
+            .map_err(|_| StorageError::CorruptDatabase)?;
+    } else if actual != 0 || !coverage.is_empty() {
         return Err(StorageError::CorruptDatabase);
     }
     Ok((mode, coverage))
@@ -1079,6 +1419,24 @@ fn read_object(
     if header.mode.is_some() && origins.is_empty() {
         return Err(StorageError::CorruptDatabase);
     }
+    let raw_file:Option<(u8,Option<Vec<u8>>)>=sql("evidence_file_proof_read",connection.query_row("SELECT origin,shortcut_proof FROM evidence_file_object_provenance WHERE scan_id=?1 AND ordinal=?2",params![&scan,ordinal],|row|Ok((row.get(0)?,row.get(1)?))).optional())?;
+    let (file_origin, shortcut_proof) = match (header.file_scope, stored.source, raw_file) {
+        (None, _, None) | (Some(_), EvidenceSourceKind::Registration, None) => (None, None),
+        (Some(mode), EvidenceSourceKind::InstallTree, Some((code, proof))) => {
+            let origin = file_origin_code(code)?;
+            if !mode.origins().contains(&origin) {
+                return Err(StorageError::CorruptDatabase);
+            }
+            (
+                Some(origin),
+                proof
+                    .as_deref()
+                    .map(decode::<EvidenceShortcutProof>)
+                    .transpose()?,
+            )
+        }
+        _ => return Err(StorageError::CorruptDatabase),
+    };
     let row = EvidenceGraphRow {
         candidate,
         kind: stored.kind,
@@ -1088,6 +1446,8 @@ fn read_object(
         origins,
         registry_proof,
         value_read,
+        file_origin,
+        shortcut_proof,
     };
     row.validate(header.application_id)
         .map_err(|_| StorageError::CorruptDatabase)?;

@@ -1,7 +1,8 @@
 //! Bounded read-only observations, explicit coverage, no raw content retention.
 use crate::discovery::ProofReadTally;
 use rustyclear_domain::{
-    EvidenceCoverage, EvidenceCoverageStatus as Status, EvidenceNativeEvent, EvidenceNativeObject,
+    EvidenceCoverage, EvidenceCoverageStatus as Status, EvidenceFileOrigin as FileOrigin,
+    EvidenceFileOriginCoverage, EvidenceFileScope, EvidenceNativeEvent, EvidenceNativeObject,
     EvidenceNativeSummary, EvidenceOrigin as Origin, EvidenceOriginCoverage,
     EvidenceOriginReason as Reason, EvidenceScanMode as Mode, EvidenceSourceKind as Source,
     MAX_EVIDENCE_OBJECTS, MAX_EVIDENCE_PATH_UNITS, ObjectLocation, RegistryValueName, TimestampMs,
@@ -58,7 +59,34 @@ fn origins_for(
         })
         .collect()
 }
-pub(super) fn unavailable(mode: Mode) -> EvidenceNativeSummary {
+fn fresh_file(origin: FileOrigin) -> EvidenceFileOriginCoverage {
+    EvidenceFileOriginCoverage {
+        origin,
+        status: Status::NotRun,
+        reason: Reason::NotRequested,
+        observed: 0,
+        emitted: 0,
+        skipped: 0,
+        issues: 0,
+        link_reads: 0,
+        link_bytes_read: 0,
+    }
+}
+fn files_for(
+    scope: EvidenceFileScope,
+    mut init: impl FnMut(&mut EvidenceFileOriginCoverage),
+) -> Vec<EvidenceFileOriginCoverage> {
+    scope
+        .origins()
+        .iter()
+        .map(|&origin| {
+            let mut row = fresh_file(origin);
+            init(&mut row);
+            row
+        })
+        .collect()
+}
+pub(super) fn unavailable(mode: Mode, file_scope: EvidenceFileScope) -> EvidenceNativeSummary {
     EvidenceNativeSummary {
         binding_invalidated: false,
         coverage: SOURCES
@@ -68,6 +96,16 @@ pub(super) fn unavailable(mode: Mode) -> EvidenceNativeSummary {
                 ..fresh(source)
             })
             .to_vec(),
+        file_origin_coverage: files_for(file_scope, |row| {
+            if matches!(
+                row.origin,
+                FileOrigin::StandardInstallRoot | FileOrigin::DirectShortcut
+            ) {
+                row.status = Status::Unavailable;
+                row.reason = Reason::ScopeUnavailable;
+                row.issues = (row.origin == FileOrigin::StandardInstallRoot) as u32;
+            }
+        }),
         origin_coverage: origins_for(mode, |row| {
             if row.origin.implemented() {
                 row.status = Status::Unavailable;
@@ -77,7 +115,7 @@ pub(super) fn unavailable(mode: Mode) -> EvidenceNativeSummary {
         }),
     }
 }
-pub(super) fn expired_binding(mode: Mode) -> EvidenceNativeSummary {
+pub(super) fn expired_binding(mode: Mode, file_scope: EvidenceFileScope) -> EvidenceNativeSummary {
     EvidenceNativeSummary {
         binding_invalidated: true,
         coverage: vec![
@@ -88,6 +126,7 @@ pub(super) fn expired_binding(mode: Mode) -> EvidenceNativeSummary {
             },
             fresh(Source::InstallTree),
         ],
+        file_origin_coverage: files_for(file_scope, |_| {}),
         origin_coverage: origins_for(mode, |row| {
             if row.origin == Origin::ExactRegistration {
                 row.status = Status::Partial;
@@ -97,7 +136,7 @@ pub(super) fn expired_binding(mode: Mode) -> EvidenceNativeSummary {
         }),
     }
 }
-pub(super) fn cancelled(mode: Mode) -> EvidenceNativeSummary {
+pub(super) fn cancelled(mode: Mode, file_scope: EvidenceFileScope) -> EvidenceNativeSummary {
     EvidenceNativeSummary {
         binding_invalidated: false,
         coverage: vec![
@@ -107,6 +146,7 @@ pub(super) fn cancelled(mode: Mode) -> EvidenceNativeSummary {
             },
             fresh(Source::InstallTree),
         ],
+        file_origin_coverage: files_for(file_scope, |_| {}),
         origin_coverage: origins_for(mode, |row| {
             if row.origin == Origin::ExactRegistration {
                 row.status = Status::Cancelled;
@@ -160,6 +200,9 @@ pub(super) struct Scan<'a, F> {
     binding_deadline: Instant,
     coverage: [EvidenceCoverage; 2],
     origins: [EvidenceOriginCoverage; 13],
+    file_origins: [EvidenceFileOriginCoverage; 4],
+    file_scope: EvidenceFileScope,
+    active_file_origin: Option<FileOrigin>,
     raw: [ProofReadTally; 13],
     mode: Mode,
     active: Option<Source>,
@@ -176,6 +219,7 @@ impl<'a, F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>> Scan<'a, F> {
         cancel: &'a AtomicBool,
         binding_deadline: Instant,
         mode: Mode,
+        file_scope: EvidenceFileScope,
         emit: F,
     ) -> Self {
         Self {
@@ -185,6 +229,9 @@ impl<'a, F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>> Scan<'a, F> {
             binding_deadline,
             coverage: SOURCES.map(fresh),
             origins: Origin::ALL.map(|origin| fresh_origin(origin, mode)),
+            file_origins: FileOrigin::ALL.map(fresh_file),
+            file_scope,
+            active_file_origin: None,
             raw: std::array::from_fn(|_| ProofReadTally::default()),
             mode,
             active: None,
@@ -202,6 +249,61 @@ impl<'a, F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>> Scan<'a, F> {
     }
     fn origin_slot(&mut self, origin: Origin) -> &mut EvidenceOriginCoverage {
         &mut self.origins[origin as usize - 1]
+    }
+    fn file_slot(&mut self, origin: FileOrigin) -> &mut EvidenceFileOriginCoverage {
+        &mut self.file_origins[origin as usize - 1]
+    }
+    fn current_file(&mut self) -> &mut EvidenceFileOriginCoverage {
+        self.file_slot(
+            self.active_file_origin
+                .unwrap_or(FileOrigin::StandardInstallRoot),
+        )
+    }
+    pub(super) fn begin_file_origin(&mut self, origin: FileOrigin) -> bool {
+        self.active_file_origin = Some(origin);
+        if !self.checkpoint() {
+            return false;
+        }
+        let row = self.file_slot(origin);
+        row.status = Status::Partial;
+        row.reason = Reason::Changed;
+        true
+    }
+    pub(super) fn end_file_origin(&mut self, status: Status, reason: Reason) {
+        let _ = self.checkpoint();
+        self.flush();
+        let halt = self.halt;
+        let invalidated = self.binding_invalidated;
+        let row = self.current_file();
+        row.status = match halt {
+            Some(why) => why,
+            None if status == Status::Complete
+                && (row.issues != 0 || row.observed != row.emitted || row.skipped != 0) =>
+            {
+                Status::Partial
+            }
+            None => status,
+        };
+        row.reason = if invalidated {
+            Reason::Invalidated
+        } else if row.status != status {
+            default_reason(row.status)
+        } else {
+            reason
+        };
+        if row.status == Status::Complete {
+            row.reason = Reason::Completed;
+        }
+        if row.status == Status::NotRun {
+            row.reason = Reason::NotRequested;
+        }
+        let copy = *row;
+        self.send(EvidenceNativeEvent::FileOriginProgress(copy));
+    }
+    pub(super) fn record_shortcut_read(&mut self, bytes: u64) {
+        let row = self.file_slot(FileOrigin::DirectShortcut);
+        row.link_reads += 1;
+        row.link_bytes_read += bytes;
     }
     pub(super) fn proof_tally(&mut self, origin: Origin) -> &mut ProofReadTally {
         &mut self.raw[origin as usize - 1]
@@ -351,6 +453,8 @@ impl<'a, F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>> Scan<'a, F> {
     pub(super) fn begin(&mut self, source: Source) -> bool {
         self.active = Some(source);
         self.active_origin = Some(origin_of(source));
+        self.active_file_origin =
+            (source == Source::InstallTree).then_some(FileOrigin::StandardInstallRoot);
         if !self.checkpoint() {
             let status = self.halt.unwrap_or(Status::Unavailable);
             self.slot(source).status = status;
@@ -358,8 +462,14 @@ impl<'a, F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>> Scan<'a, F> {
             let row = self.origin_slot(origin);
             row.status = status;
             row.reason = default_reason(status);
+            if source == Source::InstallTree {
+                let file = self.current_file();
+                file.status = status;
+                file.reason = default_reason(status);
+            }
             self.active = None;
             self.active_origin = None;
+            self.active_file_origin = None;
             return false;
         }
         let coverage = self.slot(source);
@@ -380,6 +490,9 @@ impl<'a, F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>> Scan<'a, F> {
         self.slot(source).observed += 1;
         let origin = self.current_origin(source);
         self.origin_slot(origin).observed += 1;
+        if source == Source::InstallTree {
+            self.current_file().observed += 1;
+        }
         true
     }
     pub(super) fn issue(&mut self, source: Source) {
@@ -388,11 +501,18 @@ impl<'a, F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>> Scan<'a, F> {
         let origin = self.current_origin(source);
         let row = self.origin_slot(origin);
         row.issues = row.issues.saturating_add(1);
+        if source == Source::InstallTree {
+            let file = self.current_file();
+            file.issues = file.issues.saturating_add(1);
+        }
     }
     pub(super) fn skip(&mut self, source: Source) {
         self.slot(source).skipped += 1;
         let origin = self.current_origin(source);
         self.origin_slot(origin).skipped += 1;
+        if source == Source::InstallTree {
+            self.current_file().skipped += 1;
+        }
         self.issue(source);
     }
     pub(super) fn truncate(&mut self, source: Source) {
@@ -469,6 +589,45 @@ impl<'a, F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>> Scan<'a, F> {
         self.flush();
         self.origin_slot(origin).emitted == emitted + 2
     }
+    /// Establish the selected root row before yielding any descendant or linked
+    /// shortcut. Retain the physical chain through this exact emitted row.
+    pub(super) fn push_root(&mut self, object: EvidenceNativeObject, origin: FileOrigin) -> bool {
+        let source = Source::InstallTree;
+        if origin == FileOrigin::DirectShortcut
+            || object.file_origin != Some(origin)
+            || object.kind != rustyclear_domain::EvidenceObjectKind::Directory
+            || object.validate().is_err()
+        {
+            self.skip(source);
+            return false;
+        }
+        let emitted = self.file_slot(origin).emitted;
+        if !self.push(object) {
+            return false;
+        }
+        self.flush();
+        self.file_slot(origin).emitted == emitted + 1
+    }
+    /// Deliver one exact shortcut now while its content/metadata handles are
+    /// retained, then the caller revalidates the entire proof before summary.
+    pub(super) fn push_shortcut(&mut self, object: EvidenceNativeObject) -> bool {
+        let source = Source::InstallTree;
+        if object.file_origin != Some(FileOrigin::DirectShortcut) || object.validate().is_err() {
+            self.skip(source);
+            return false;
+        }
+        let emitted = self.file_slot(FileOrigin::DirectShortcut).emitted;
+        if !self.push(object) {
+            return false;
+        }
+        self.flush();
+        self.file_slot(FileOrigin::DirectShortcut).emitted == emitted + 1
+    }
+    /// Deliver the last tree batch while its source chain is still retained,
+    /// then the native caller re-establishes the exact binding.
+    pub(super) fn flush_before_binding(&mut self) {
+        self.flush();
+    }
     fn flush(&mut self) {
         if self.pending.is_empty() {
             return;
@@ -483,6 +642,9 @@ impl<'a, F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>> Scan<'a, F> {
             self.slot(object.source).emitted += 1;
             for origin in &object.origins {
                 self.origin_slot(*origin).emitted += 1;
+            }
+            if let Some(origin) = object.file_origin {
+                self.file_slot(origin).emitted += 1;
             }
         }
         self.send(EvidenceNativeEvent::Batch(batch));
@@ -508,6 +670,7 @@ impl<'a, F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>> Scan<'a, F> {
         };
         let copy = *coverage;
         self.active = None;
+        self.active_file_origin = None;
         self.send(EvidenceNativeEvent::Progress(copy));
         if let Some(halt) = self.halt {
             self.slot(source).status = halt;
@@ -526,6 +689,12 @@ impl<'a, F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>> Scan<'a, F> {
         EvidenceNativeSummary {
             coverage: self.coverage.to_vec(),
             origin_coverage,
+            file_origin_coverage: self
+                .file_scope
+                .origins()
+                .iter()
+                .map(|origin| self.file_origins[*origin as usize - 1])
+                .collect(),
             binding_invalidated: self.binding_invalidated,
         }
     }

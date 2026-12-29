@@ -89,6 +89,7 @@ pub fn evidence_details(data: &EvidenceDetailsData, palette: Palette) -> Div {
         .child(fact("Область", data.scope.clone(), palette))
         .child(fact("Наблюдение", data.observed_at.clone(), palette))
         .child(fact("Идентичность", data.identity.clone(), palette))
+        .child(TextStyle::Caption.apply(div().whitespace_normal().text_color(palette.color(C::TextSecondary)).child("Для ярлыков сведения о проверенной связи не содержат путь цели, аргументы или содержимое файла. Ярлыки и цели не запускаются; точная связь не разрешает очистку.")))
         .child(fact("Логический размер", data.row.logical_size.clone(), palette))
         .child(fact("Размер на диске", data.row.allocated_size.clone(), palette))
         .child(TextStyle::Caption.apply(div().whitespace_normal().text_color(palette.color(C::TextSecondary)).child("Размер на диске отражает выделенное место, а не объём, который можно освободить. Содержимое объектов и возможность резервирования этой проверкой не подтверждаются.")))

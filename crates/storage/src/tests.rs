@@ -1967,7 +1967,8 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
         schema::configure(&connection).expect("fixture config");
         connection
             .execute_batch(
-                "DROP TABLE evidence_object_origins;
+                "DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes;
+             DROP TABLE evidence_object_origins;
              DROP TABLE evidence_origin_coverage; DROP TABLE evidence_scan_modes;
              DROP INDEX evidence_scan_history;
              DROP TABLE evidence_dependencies; DROP TABLE evidence_facts;
@@ -1982,11 +1983,13 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
         .expect("v7 seal preserved");
     use rustyclear_domain::{
         Candidate, CandidateId, Confidence, DataCategory, EvidenceCoverage, EvidenceCoverageStatus,
-        EvidenceExecutableHint, EvidenceFactReason, EvidenceGraphRow, EvidenceObjectKind,
-        EvidenceOrigin, EvidenceOriginCoverage, EvidenceOriginReason, EvidenceOwnerEdge,
-        EvidenceRelationship, EvidenceScanMode, EvidenceScanResult, EvidenceSourceKind,
-        EvidenceValueRead, FileIdentity, ObjectId, ObjectLocation, ObjectRef, ObjectSnapshot,
-        Ownership, RegistryLinkProof, RegistryValueName, RestoreCapability,
+        EvidenceExecutableHint, EvidenceFactReason, EvidenceFileOrigin, EvidenceFileOriginCoverage,
+        EvidenceFileScope, EvidenceGraphRow, EvidenceObjectKind, EvidenceOrigin,
+        EvidenceOriginCoverage, EvidenceOriginReason, EvidenceOwnerEdge, EvidenceRelationship,
+        EvidenceScanMode, EvidenceScanResult, EvidenceShortcutHint, EvidenceShortcutProof,
+        EvidenceShortcutSource, EvidenceSourceKind, EvidenceValueRead, FileIdentity, ObjectId,
+        ObjectLocation, ObjectRef, ObjectSnapshot, Ownership, RegistryLinkProof, RegistryValueName,
+        RestoreCapability,
     };
     let mut scan_request = request.clone();
     scan_request.previous = Some(current);
@@ -1994,7 +1997,10 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
         review: scan_request,
         version: current,
         mode: EvidenceScanMode::Quick,
+        file_scope: EvidenceFileScope::InstallTreeOnly,
         executable_hint: None,
+        shortcut_hints: vec![],
+        shortcut_hints_limited: false,
         declared_install_location: None,
         competing_roots: vec![],
     };
@@ -2052,11 +2058,25 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
         registry_proof: Some(RegistryLinkProof::SelectedRegistration),
         value_read: (kind == EvidenceObjectKind::RegistryValue)
             .then_some(EvidenceValueRead::MetadataOnly),
+        file_origin: None,
+        shortcut_proof: None,
+    };
+    let unselected_file = |origin, reason| EvidenceFileOriginCoverage {
+        origin,
+        status: EvidenceCoverageStatus::NotRun,
+        reason,
+        observed: 0,
+        emitted: 0,
+        skipped: 0,
+        issues: 0,
+        link_reads: 0,
+        link_bytes_read: 0,
     };
     let mut evidence = EvidenceScanResult {
         id: anchor.id(),
         application_id: app.id,
         mode: EvidenceScanMode::Quick,
+        file_scope: EvidenceFileScope::InstallTreeOnly,
         started_at: time(1301),
         finished_at: time(1303),
         coverage: vec![
@@ -2101,6 +2121,10 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
                 raw_bytes_read: 0,
             },
         ],
+        file_origin_coverage: vec![unselected_file(
+            EvidenceFileOrigin::StandardInstallRoot,
+            EvidenceOriginReason::ScopeUnavailable,
+        )],
         rows: vec![
             row(key_location.clone(), EvidenceObjectKind::RegistryKey, None),
             row(value_location, EvidenceObjectKind::RegistryValue, Some(12)),
@@ -2165,7 +2189,7 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
     {
         let connection = Connection::open(&path).expect("isolated v8 fixture");
         schema::configure(&connection).expect("fixture config");
-        connection.execute_batch("DROP TABLE evidence_object_origins; DROP TABLE evidence_origin_coverage; DROP TABLE evidence_scan_modes; PRAGMA user_version=8;").expect("construct v8 fixture");
+        connection.execute_batch("DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes; DROP TABLE evidence_object_origins; DROP TABLE evidence_origin_coverage; DROP TABLE evidence_scan_modes; PRAGMA user_version=8;").expect("construct v8 fixture");
     }
     let mut db = store(&dir).expect("migrate v8 with real graph");
     let legacy_graph = db
@@ -2183,6 +2207,16 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
     let wide =
         |value: &str| WindowsText::new(value.encode_utf16().collect()).expect("fixture text");
     let root = wide(r"C:\Program Files\Fixture");
+    let observed_shortcut = EvidenceShortcutHint {
+        source: EvidenceShortcutSource::DesktopCommon,
+        path: wide(r"C:\Users\Public\Desktop\Fixture.lnk"),
+        identity: FileIdentity {
+            volume_serial: 1,
+            file_id: [3; 16],
+        },
+        logical_bytes: 32,
+        last_write: 456,
+    };
     let executable = EvidenceExecutableHint {
         path: wide(r"C:\Program Files\Fixture\fixture.exe"),
         identity: FileIdentity {
@@ -2216,6 +2250,8 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
             embedded_signature: EmbeddedSignatureState::Unknown,
             version: None,
             source: ExecutableOrigin::AppPathsMachine,
+            shortcuts: vec![observed_shortcut.clone()],
+            shortcut_hints_limited: false,
         }),
         ..Default::default()
     };
@@ -2235,8 +2271,11 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
         review: request.clone(),
         version: current,
         mode: EvidenceScanMode::ExpandedRegistry,
+        file_scope: EvidenceFileScope::InstallTreeOnly,
         executable_hint: Some(executable.clone()),
-        declared_install_location: Some(root),
+        shortcut_hints: vec![],
+        shortcut_hints_limited: false,
+        declared_install_location: Some(root.clone()),
         competing_roots: vec![],
     };
     let mut expanded = expanded;
@@ -2286,6 +2325,7 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
         id: linked_anchor.id(),
         application_id: app.id,
         mode: EvidenceScanMode::ExpandedRegistry,
+        file_scope: EvidenceFileScope::InstallTreeOnly,
         started_at: time(1304),
         finished_at: time(1306),
         coverage: vec![
@@ -2353,6 +2393,10 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
                 }
             })
             .collect(),
+        file_origin_coverage: vec![unselected_file(
+            EvidenceFileOrigin::StandardInstallRoot,
+            EvidenceOriginReason::ScopeUnavailable,
+        )],
         rows: vec![key_row, value_row],
     };
     let mut empty_proof = linked.origin_coverage[2];
@@ -2422,6 +2466,340 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
         Some(RegistryLinkProof::ExactExecutableReference)
     );
     let linked_evidence = linked.id;
+    // Current C2 file evidence: first create valid v9-compatible selected-root
+    // metadata, then remove only v10 sidecars in the disposable fixture to
+    // exercise actual v9→v10 broad-only legacy preservation.
+    let standard_prepare = crate::EvidencePrepareRequest {
+        review: expanded.review.clone(),
+        version: current,
+        mode: EvidenceScanMode::Quick,
+        file_scope: EvidenceFileScope::InstallTreeOnly,
+        executable_hint: None,
+        shortcut_hints: vec![],
+        shortcut_hints_limited: false,
+        declared_install_location: Some(root.clone()),
+        competing_roots: vec![],
+    };
+    let standard_anchor = db
+        .prepare_evidence_scan_at(&standard_prepare, time(1308))
+        .expect("standard file scope");
+    let file_row = |path: WindowsText,
+                    id: FileIdentity,
+                    bytes: u64,
+                    origin: EvidenceFileOrigin,
+                    proof: Option<EvidenceShortcutProof>| {
+        let at = time(1309);
+        let reason = if origin == EvidenceFileOrigin::DirectShortcut {
+            EvidenceFactReason::ExactShortcutReference
+        } else {
+            EvidenceFactReason::DeclaredInstallRoot
+        };
+        EvidenceGraphRow {
+            candidate: Candidate {
+                id: CandidateId::new(),
+                object: ObjectRef {
+                    id: ObjectId::new(),
+                    location: ObjectLocation::File {
+                        path,
+                        identity: Some(id),
+                        owner_sid: None,
+                    },
+                    snapshot: ObjectSnapshot {
+                        observed_at: at,
+                        logical_bytes: Some(bytes),
+                        allocated_bytes: Some(4096),
+                        content_sha256: None,
+                    },
+                },
+                evidence: vec![
+                    reason.fact(at),
+                    EvidenceFactReason::PhysicalFileId.fact(at),
+                    EvidenceFactReason::UnverifiedProtection.fact(at),
+                    EvidenceFactReason::UnverifiedOwnership.fact(at),
+                ],
+                confidence: Confidence::new(72).expect("score"),
+                ownership: Ownership::Unknown,
+                protection: Protection::Unknown,
+                category: DataCategory::Unknown,
+                size_bytes: Some(bytes),
+                restore: RestoreCapability::Unknown,
+            },
+            kind: EvidenceObjectKind::File,
+            source: EvidenceSourceKind::InstallTree,
+            link_count: Some(1),
+            owners: vec![EvidenceOwnerEdge {
+                application_id: app.id,
+                relationship: EvidenceRelationship::Inferred,
+            }],
+            origins: vec![EvidenceOrigin::InstallTree],
+            registry_proof: None,
+            value_read: None,
+            file_origin: Some(origin),
+            shortcut_proof: proof,
+        }
+    };
+    let root_row = || {
+        let mut row = file_row(
+            root.clone(),
+            FileIdentity {
+                volume_serial: 1,
+                file_id: [4; 16],
+            },
+            0,
+            EvidenceFileOrigin::StandardInstallRoot,
+            None,
+        );
+        row.kind = EvidenceObjectKind::Directory;
+        row.candidate.object.snapshot.logical_bytes = None;
+        row.candidate.object.snapshot.allocated_bytes = None;
+        row.candidate.size_bytes = None;
+        row.candidate.confidence = Confidence::new(59).expect("context score");
+        row.candidate
+            .evidence
+            .push(EvidenceFactReason::DirectoryContext.fact(time(1309)));
+        row
+    };
+    let file_result = |anchor: &crate::EvidenceScanAnchor,
+                       scope: EvidenceFileScope,
+                       rows: Vec<EvidenceGraphRow>,
+                       sources: Vec<EvidenceFileOriginCoverage>| {
+        let count = rows.len() as u32;
+        EvidenceScanResult {
+            id: anchor.id(),
+            application_id: app.id,
+            mode: EvidenceScanMode::Quick,
+            file_scope: scope,
+            started_at: time(1308),
+            finished_at: time(1310),
+            coverage: vec![
+                EvidenceCoverage {
+                    source: EvidenceSourceKind::InstallTree,
+                    status: EvidenceCoverageStatus::Complete,
+                    observed: count,
+                    emitted: count,
+                    skipped: 0,
+                    issues: 0,
+                },
+                EvidenceCoverage {
+                    source: EvidenceSourceKind::Registration,
+                    status: EvidenceCoverageStatus::NotRun,
+                    observed: 0,
+                    emitted: 0,
+                    skipped: 0,
+                    issues: 0,
+                },
+            ],
+            origin_coverage: vec![
+                EvidenceOriginCoverage {
+                    origin: EvidenceOrigin::InstallTree,
+                    status: EvidenceCoverageStatus::Complete,
+                    reason: EvidenceOriginReason::Completed,
+                    observed: count,
+                    emitted: count,
+                    skipped: 0,
+                    issues: 0,
+                    raw_value_reads: 0,
+                    raw_bytes_read: 0,
+                },
+                EvidenceOriginCoverage {
+                    origin: EvidenceOrigin::ExactRegistration,
+                    status: EvidenceCoverageStatus::NotRun,
+                    reason: EvidenceOriginReason::ScopeUnavailable,
+                    observed: 0,
+                    emitted: 0,
+                    skipped: 0,
+                    issues: 0,
+                    raw_value_reads: 0,
+                    raw_bytes_read: 0,
+                },
+            ],
+            file_origin_coverage: sources,
+            rows,
+        }
+    };
+    let root_ok = EvidenceFileOriginCoverage {
+        origin: EvidenceFileOrigin::StandardInstallRoot,
+        status: EvidenceCoverageStatus::Complete,
+        reason: EvidenceOriginReason::Completed,
+        observed: 1,
+        emitted: 1,
+        skipped: 0,
+        issues: 0,
+        link_reads: 0,
+        link_bytes_read: 0,
+    };
+    let standard = file_result(
+        &standard_anchor,
+        EvidenceFileScope::InstallTreeOnly,
+        vec![file_row(
+            executable.path.clone(),
+            executable.identity,
+            64,
+            EvidenceFileOrigin::StandardInstallRoot,
+            None,
+        )],
+        vec![root_ok],
+    );
+    let standard_id = db
+        .commit_evidence_scan_at(&standard_anchor, &standard, time(1311))
+        .expect("standard actual graph");
+    drop(db);
+    {
+        let connection = Connection::open(&path).expect("isolated v9 fixture");
+        schema::configure(&connection).expect("fixture config");
+        connection.execute_batch("DROP TABLE evidence_file_object_provenance; DROP TABLE evidence_file_origin_coverage; DROP TABLE evidence_file_scan_modes; PRAGMA user_version=9;").expect("construct v9 file fixture");
+    }
+    let mut db = store(&dir).expect("migrate v9 graph to v10");
+    let legacy_file = db
+        .evidence_scan_page(standard_id, 0, 1)
+        .expect("legacy file broad provenance");
+    assert_eq!(legacy_file.header.file_scope, None);
+    assert_eq!(legacy_file.rows[0].file_origin, None);
+    assert_eq!(
+        legacy_file.rows[0].origins,
+        vec![EvidenceOrigin::InstallTree]
+    );
+
+    let direct_prepare = crate::EvidencePrepareRequest {
+        review: expanded.review.clone(),
+        version: current,
+        mode: EvidenceScanMode::Quick,
+        file_scope: EvidenceFileScope::ExpandedVerifiedFiles,
+        executable_hint: Some(executable.clone()),
+        shortcut_hints: vec![observed_shortcut.clone()],
+        shortcut_hints_limited: false,
+        declared_install_location: Some(root.clone()),
+        competing_roots: vec![],
+    };
+    let direct_anchor = db
+        .prepare_evidence_scan_at(&direct_prepare, time(1308))
+        .expect("exact current shortcut anchor");
+    assert_eq!(direct_anchor.scope().shortcut_hints.len(), 1);
+    let proof = EvidenceShortcutProof {
+        source: observed_shortcut.source,
+        last_write: observed_shortcut.last_write,
+        target_identity: executable.identity,
+    };
+    let direct_coverage = EvidenceFileOriginCoverage {
+        origin: EvidenceFileOrigin::DirectShortcut,
+        status: EvidenceCoverageStatus::Complete,
+        reason: EvidenceOriginReason::Completed,
+        observed: 1,
+        emitted: 1,
+        skipped: 0,
+        issues: 0,
+        link_reads: 2,
+        link_bytes_read: 64,
+    };
+    let mut direct = file_result(
+        &direct_anchor,
+        EvidenceFileScope::ExpandedVerifiedFiles,
+        vec![
+            root_row(),
+            file_row(
+                observed_shortcut.path.clone(),
+                observed_shortcut.identity,
+                32,
+                EvidenceFileOrigin::DirectShortcut,
+                Some(proof),
+            ),
+        ],
+        vec![
+            root_ok,
+            unselected_file(
+                EvidenceFileOrigin::SelectedLocalLowRoot,
+                EvidenceOriginReason::NotRequested,
+            ),
+            unselected_file(
+                EvidenceFileOrigin::SelectedProgramDataRoot,
+                EvidenceOriginReason::NotRequested,
+            ),
+            direct_coverage,
+        ],
+    );
+    let mut impossible = direct.file_origin_coverage.clone();
+    impossible[0] = unselected_file(
+        EvidenceFileOrigin::StandardInstallRoot,
+        EvidenceOriginReason::NotRequested,
+    );
+    let mut broad = direct.origin_coverage[0];
+    broad.observed = 1;
+    broad.emitted = 1;
+    assert!(
+        rustyclear_domain::validate_file_origin_rollup(
+            EvidenceFileScope::ExpandedVerifiedFiles,
+            &impossible,
+            &broad
+        )
+        .is_err()
+    );
+    let mut wrong_scope = root_ok;
+    wrong_scope.origin = EvidenceFileOrigin::SelectedLocalLowRoot;
+    assert!(
+        rustyclear_domain::validate_file_origin_scope(&ApplicationScope::Machine, &[wrong_scope])
+            .is_err()
+    );
+    let mut unavailable = direct_coverage;
+    unavailable.status = EvidenceCoverageStatus::Unavailable;
+    unavailable.reason = EvidenceOriginReason::NoExactAnchor;
+    assert!(unavailable.validate().is_err());
+    let mut invalidated = direct_coverage;
+    invalidated.status = EvidenceCoverageStatus::Partial;
+    invalidated.reason = EvidenceOriginReason::Invalidated;
+    assert!(
+        invalidated.validate().is_ok(),
+        "transient actual native progress can report previously emitted rows"
+    );
+    direct.file_origin_coverage[3] = invalidated;
+    assert!(
+        db.commit_evidence_scan_at(&direct_anchor, &direct, time(1311))
+            .is_err()
+    );
+    direct.file_origin_coverage[3] = direct_coverage;
+    direct.file_origin_coverage[3].link_reads = 1;
+    direct.file_origin_coverage[3].link_bytes_read = 32;
+    assert!(
+        db.commit_evidence_scan_at(&direct_anchor, &direct, time(1311))
+            .is_err()
+    );
+    direct.file_origin_coverage[3] = direct_coverage;
+    let root_location = direct.rows[0].candidate.object.location.clone();
+    direct.rows[0].candidate.object.location = ObjectLocation::File {
+        path: wide(r"C:\Program Files\Fixture\Child"),
+        identity: Some(FileIdentity {
+            volume_serial: 1,
+            file_id: [4; 16],
+        }),
+        owner_sid: None,
+    };
+    assert!(
+        db.commit_evidence_scan_at(&direct_anchor, &direct, time(1311))
+            .is_err()
+    );
+    direct.rows[0].candidate.object.location = root_location;
+    let original = direct.rows[1].candidate.object.location.clone();
+    direct.rows[1].candidate.object.location = ObjectLocation::File {
+        path: wide(r"C:\Users\Public\Desktop\Other.lnk"),
+        identity: Some(observed_shortcut.identity),
+        owner_sid: None,
+    };
+    assert!(
+        db.commit_evidence_scan_at(&direct_anchor, &direct, time(1311))
+            .is_err()
+    );
+    direct.rows[1].candidate.object.location = original;
+    let direct_id = db
+        .commit_evidence_scan_at(&direct_anchor, &direct, time(1311))
+        .expect("exact v10 direct shortcut graph");
+    let current_file = db
+        .evidence_scan_page(direct_id, 0, 2)
+        .expect("v10 file origins");
+    assert_eq!(
+        current_file.header.file_scope,
+        Some(EvidenceFileScope::ExpandedVerifiedFiles)
+    );
+    assert_eq!(current_file.rows[1].shortcut_proof, Some(proof));
+    assert_eq!(current_file.rows[1].candidate.ownership, Ownership::Unknown);
     let stale_anchor = db
         .prepare_evidence_scan_at(&prepare, time(1304))
         .expect("prepare before refresh");
@@ -2482,6 +2860,10 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
         linked_page.header.mode,
         Some(EvidenceScanMode::ExpandedRegistry)
     );
+    let direct_page = db
+        .evidence_scan_page(direct_id, 0, 2)
+        .expect("v10 direct shortcut historical proof");
+    assert_eq!(direct_page.rows[1].shortcut_proof, Some(proof));
     // Historical exact immutable bytes still readable; never a current-review claim.
     assert_eq!(
         db.load_plan(current.id, current.revision)

@@ -3,8 +3,8 @@
 use super::{InventoryObservation, InventorySource};
 use crate::StorageError;
 use rustyclear_domain::{
-    Application, ApplicationScope, Architecture, FileIdentity, IdentityKey, Protection,
-    SignatureStatus, WindowsText,
+    Application, ApplicationScope, Architecture, EvidenceShortcutHint, EvidenceShortcutSource,
+    FileIdentity, IdentityKey, Protection, SignatureStatus, WindowsText, validate_shortcut_hints,
 };
 use serde::{Deserialize, Serialize};
 
@@ -196,6 +196,26 @@ pub struct ObservedExecutable {
     pub embedded_signature: EmbeddedSignatureState,
     pub version: Option<String>,
     pub source: ExecutableOrigin,
+    /// Exact already-observed qualified shortcut references in live F03 RAM.
+    pub shortcuts: Vec<EvidenceShortcutHint>,
+    pub shortcut_hints_limited: bool,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ShortcutSourceCount {
+    pub(crate) source: EvidenceShortcutSource,
+    pub(crate) count: u8,
+}
+pub(crate) fn shortcut_source_counts(hints: &[EvidenceShortcutHint]) -> Vec<ShortcutSourceCount> {
+    EvidenceShortcutSource::ALL
+        .iter()
+        .filter_map(|&source| {
+            let count = hints.iter().filter(|hint| hint.source == source).count();
+            (count > 0).then_some(ShortcutSourceCount {
+                source,
+                count: count as u8,
+            })
+        })
+        .collect()
 }
 #[derive(Clone, Default)]
 pub struct InventoryDetails {
@@ -367,6 +387,12 @@ impl InventoryDetails {
                 )
             );
             if !compatible_scope
+                || validate_shortcut_hints(
+                    &executable.shortcuts,
+                    executable.shortcut_hints_limited,
+                    &application.scope,
+                )
+                .is_err()
                 || executable.signature != application.signature
                 || matches!(
                     executable.signature,
@@ -405,6 +431,12 @@ impl InventoryDetails {
             }
         }
         if let Some(v) = &self.executable {
+            bytes = bytes.saturating_add(
+                v.shortcuts
+                    .iter()
+                    .map(|hint| hint.path.as_wide().len() * 2 + 64)
+                    .sum::<usize>(),
+            );
             bytes = bytes
                 .saturating_add(v.path.as_wide().len() * 2)
                 .saturating_add(v.version.as_ref().map_or(0, String::len));
@@ -447,6 +479,11 @@ impl InventoryDetails {
             msi_template_architecture: self.msi_template_architecture,
             architecture_conflict: self.architecture_conflict,
             executable_source: self.executable.as_ref().map(|v| v.source),
+            shortcut_sources: self
+                .executable
+                .as_ref()
+                .map(|v| shortcut_source_counts(&v.shortcuts)),
+            shortcut_hints_limited: self.executable.as_ref().map(|v| v.shortcut_hints_limited),
             embedded_signature: self.executable.as_ref().map(|v| v.embedded_signature),
             executable_signature: self.executable.as_ref().map(|v| v.signature),
         })
@@ -460,6 +497,9 @@ pub(super) struct SafeRegistrationSummary {
     msi_template_architecture: Option<Architecture>,
     architecture_conflict: bool,
     executable_source: Option<ExecutableOrigin>,
+    /// Safe counts/source enums only; path/FileID/stamp never persisted here.
+    shortcut_sources: Option<Vec<ShortcutSourceCount>>,
+    shortcut_hints_limited: Option<bool>,
     embedded_signature: Option<EmbeddedSignatureState>,
     executable_signature: Option<SignatureStatus>,
 }

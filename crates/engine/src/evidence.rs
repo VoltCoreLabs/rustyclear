@@ -2,13 +2,16 @@
 //! No operation, mutation, backup or authorization is created by this module.
 use rustyclear_domain::{
     ApplicationScope, Candidate, CandidateId, Confidence, DataCategory, EvidenceDeclaredRoot,
-    EvidenceFactReason, EvidenceGraphRow, EvidenceNativeEvent, EvidenceNativeObject,
-    EvidenceObjectKind, EvidenceOrigin, EvidenceOwnerEdge, EvidenceProgress, EvidenceRelationship,
-    EvidenceScanMode, EvidenceScanResult, EvidenceScanScope, EvidenceSourceKind, IdentityKey,
-    MAX_EVIDENCE_OBJECTS, ObjectId, ObjectLocation, ObjectRef, Ownership, Protection, RegistryHive,
-    RegistryLinkProof, RegistryView, RestoreCapability, TimestampMs,
+    EvidenceFactReason, EvidenceFileOrigin, EvidenceFileScope, EvidenceGraphRow,
+    EvidenceNativeEvent, EvidenceNativeObject, EvidenceObjectKind, EvidenceOrigin,
+    EvidenceOwnerEdge, EvidenceProgress, EvidenceRelationship, EvidenceScanMode,
+    EvidenceScanResult, EvidenceScanScope, EvidenceSourceKind, IdentityKey, MAX_EVIDENCE_OBJECTS,
+    ObjectId, ObjectLocation, ObjectRef, Ownership, Protection, RegistryHive, RegistryLinkProof,
+    RegistryView, RestoreCapability, TimestampMs,
 };
-use rustyclear_storage::{EvidenceScanAnchor, evidence_app_paths_key, evidence_path_contains};
+use rustyclear_storage::{
+    EvidenceScanAnchor, evidence_app_paths_key, evidence_path_contains, evidence_same_declared_path,
+};
 use std::{
     ops::ControlFlow,
     sync::atomic::{AtomicBool, Ordering},
@@ -133,6 +136,22 @@ pub fn scan_selected(
                             return Err(EvidenceScanError::Cancelled);
                         }
                     }
+                    EvidenceNativeEvent::FileOriginProgress(coverage) => {
+                        coverage
+                            .validate()
+                            .map_err(|_| EvidenceScanError::InvalidNativeEvidence)?;
+                        if !anchor
+                            .scope()
+                            .file_scope
+                            .origins()
+                            .contains(&coverage.origin)
+                        {
+                            return Err(EvidenceScanError::InvalidNativeEvidence);
+                        }
+                        if emit(EvidenceProgress::FileOrigin(coverage)).is_break() {
+                            return Err(EvidenceScanError::Cancelled);
+                        }
+                    }
                     EvidenceNativeEvent::Batch(batch) => {
                         if batch.is_empty()
                             || batch.len() > 64
@@ -178,10 +197,12 @@ pub fn scan_selected(
         id: anchor.id(),
         application_id: anchor.scope().application.id,
         mode: anchor.scope().mode,
+        file_scope: anchor.scope().file_scope,
         started_at,
         finished_at,
         coverage: summary.coverage,
         origin_coverage: summary.origin_coverage,
+        file_origin_coverage: summary.file_origin_coverage,
         rows,
     };
     if result.cancelled() {
@@ -190,6 +211,36 @@ pub fn scan_selected(
     result
         .validate()
         .map_err(|_| EvidenceScanError::InvalidNativeEvidence)?;
+    rustyclear_domain::validate_file_origin_scope(
+        &anchor.scope().application.scope,
+        &result.file_origin_coverage,
+    )
+    .map_err(|_| EvidenceScanError::InvalidNativeEvidence)?;
+    if result
+        .rows
+        .iter()
+        .any(|row| row.file_origin == Some(EvidenceFileOrigin::DirectShortcut))
+    {
+        let root = anchor
+            .scope()
+            .application
+            .install_location
+            .as_ref()
+            .ok_or(EvidenceScanError::InvalidScope)?;
+        let first = result
+            .rows
+            .iter()
+            .find(|row| {
+                row.source == EvidenceSourceKind::InstallTree
+                    && row.file_origin != Some(EvidenceFileOrigin::DirectShortcut)
+            })
+            .ok_or(EvidenceScanError::InvalidNativeEvidence)?;
+        if first.kind != EvidenceObjectKind::Directory
+            || !matches!(&first.candidate.object.location,ObjectLocation::File{path,..} if evidence_same_declared_path(root,path))
+        {
+            return Err(EvidenceScanError::InvalidNativeEvidence);
+        }
+    }
     Ok(result)
 }
 fn graph_row(
@@ -204,6 +255,9 @@ fn graph_row(
         .origins
         .iter()
         .any(|origin| !scope.mode.origins().contains(origin))
+        || observed
+            .file_origin
+            .is_some_and(|origin| !scope.file_scope.origins().contains(&origin))
     {
         return Err(EvidenceScanError::InvalidNativeEvidence);
     }
@@ -213,7 +267,11 @@ fn graph_row(
     let mut owners = Vec::new();
     let mut score = match observed.source {
         EvidenceSourceKind::InstallTree => {
-            reasons.push(F::DeclaredInstallRoot);
+            if observed.file_origin == Some(EvidenceFileOrigin::DirectShortcut) {
+                reasons.push(F::ExactShortcutReference);
+            } else {
+                reasons.push(F::DeclaredInstallRoot);
+            }
             reasons.push(F::PhysicalFileId);
             owners.push(EvidenceOwnerEdge {
                 application_id: scope.application.id,
@@ -240,47 +298,95 @@ fn graph_row(
             82
         }
     };
-    if let ObjectLocation::File { path, .. } = &observed.location {
-        let root = scope
-            .application
-            .install_location
-            .as_ref()
-            .ok_or(EvidenceScanError::InvalidScope)?;
-        if !evidence_path_contains(root, path)
-            .map_err(|_| EvidenceScanError::InvalidNativeEvidence)?
-        {
-            return Err(EvidenceScanError::InvalidNativeEvidence);
-        }
-        for other in competing_roots {
-            if evidence_path_contains(&other.path, path)
+    if let ObjectLocation::File { path, identity, .. } = &observed.location {
+        if observed.file_origin == Some(EvidenceFileOrigin::DirectShortcut) {
+            let proof = observed
+                .shortcut_proof
+                .ok_or(EvidenceScanError::InvalidNativeEvidence)?;
+            let root = scope
+                .application
+                .install_location
+                .as_ref()
+                .ok_or(EvidenceScanError::InvalidScope)?;
+            if evidence_path_contains(root, path)
                 .map_err(|_| EvidenceScanError::InvalidNativeEvidence)?
             {
-                // Such competing subtrees should never have been entered.
                 return Err(EvidenceScanError::InvalidNativeEvidence);
             }
-            if observed.kind == EvidenceObjectKind::Directory
-                && evidence_path_contains(path, &other.path)
+            for other in competing_roots {
+                if evidence_path_contains(&other.path, path)
                     .map_err(|_| EvidenceScanError::InvalidNativeEvidence)?
-            {
-                owners.push(EvidenceOwnerEdge {
-                    application_id: other.application_id,
-                    relationship: EvidenceRelationship::Inferred,
-                });
+                {
+                    return Err(EvidenceScanError::InvalidNativeEvidence);
+                }
             }
-        }
-        if owners.len() > 1 {
-            reasons.push(F::OtherDeclaredRoot);
-            score = score.min(59);
-        }
-        if observed.kind == EvidenceObjectKind::File
-            && observed.link_count.is_some_and(|links| links > 1)
-        {
-            reasons.push(F::MultipleLinks);
-            score = score.min(59);
-        }
-        if observed.kind == EvidenceObjectKind::Directory {
-            reasons.push(F::DirectoryContext);
-            score = score.min(59);
+            let target = scope
+                .executable_hint
+                .as_ref()
+                .ok_or(EvidenceScanError::InvalidScope)?;
+            if scope.file_scope != EvidenceFileScope::ExpandedVerifiedFiles
+                || scope.shortcut_hints_limited
+                || proof.target_identity != target.identity
+                || !proof.source.matches_scope(&scope.application.scope)
+                || !scope.shortcut_hints.iter().any(|hint| {
+                    &hint.path == path
+                        && Some(hint.identity) == *identity
+                        && hint.source == proof.source
+                        && hint.last_write == proof.last_write
+                        && Some(hint.logical_bytes) == observed.snapshot.logical_bytes
+                })
+            {
+                return Err(EvidenceScanError::InvalidNativeEvidence);
+            }
+        } else {
+            if observed.file_origin == Some(EvidenceFileOrigin::SelectedLocalLowRoot)
+                && !matches!(scope.application.scope, ApplicationScope::User(_))
+                || observed.file_origin == Some(EvidenceFileOrigin::SelectedProgramDataRoot)
+                    && scope.application.scope != ApplicationScope::Machine
+            {
+                return Err(EvidenceScanError::InvalidScope);
+            }
+            let root = scope
+                .application
+                .install_location
+                .as_ref()
+                .ok_or(EvidenceScanError::InvalidScope)?;
+            if !evidence_path_contains(root, path)
+                .map_err(|_| EvidenceScanError::InvalidNativeEvidence)?
+            {
+                return Err(EvidenceScanError::InvalidNativeEvidence);
+            }
+            for other in competing_roots {
+                if evidence_path_contains(&other.path, path)
+                    .map_err(|_| EvidenceScanError::InvalidNativeEvidence)?
+                {
+                    // Such competing subtrees should never have been entered.
+                    return Err(EvidenceScanError::InvalidNativeEvidence);
+                }
+                if observed.kind == EvidenceObjectKind::Directory
+                    && evidence_path_contains(path, &other.path)
+                        .map_err(|_| EvidenceScanError::InvalidNativeEvidence)?
+                {
+                    owners.push(EvidenceOwnerEdge {
+                        application_id: other.application_id,
+                        relationship: EvidenceRelationship::Inferred,
+                    });
+                }
+            }
+            if owners.len() > 1 {
+                reasons.push(F::OtherDeclaredRoot);
+                score = score.min(59);
+            }
+            if observed.kind == EvidenceObjectKind::File
+                && observed.link_count.is_some_and(|links| links > 1)
+            {
+                reasons.push(F::MultipleLinks);
+                score = score.min(59);
+            }
+            if observed.kind == EvidenceObjectKind::Directory {
+                reasons.push(F::DirectoryContext);
+                score = score.min(59);
+            }
         }
     }
     if let ObjectLocation::RegistryKey { hive, view, key }
@@ -382,6 +488,8 @@ fn graph_row(
         origins: observed.origins,
         registry_proof: observed.registry_proof,
         value_read: observed.value_read,
+        file_origin: observed.file_origin,
+        shortcut_proof: observed.shortcut_proof,
     };
     row.validate(scope.application.id)
         .map_err(|_| EvidenceScanError::InvalidNativeEvidence)?;
@@ -412,6 +520,7 @@ mod tests {
         let competing = text(r"C:\Program Files\Fixture\Other");
         let scope = EvidenceScanScope {
             mode: EvidenceScanMode::Quick,
+            file_scope: EvidenceFileScope::InstallTreeOnly,
             application: Application {
                 id: selected,
                 identity: identity.clone(),
@@ -435,6 +544,8 @@ mod tests {
             registrations: vec![identity],
             competing_roots: vec![competing.clone()],
             executable_hint: None,
+            shortcut_hints: vec![],
+            shortcut_hints_limited: false,
         };
         let roots = vec![EvidenceDeclaredRoot {
             application_id: other,
@@ -462,6 +573,8 @@ mod tests {
                 origins: vec![EvidenceOrigin::InstallTree],
                 registry_proof: None,
                 value_read: None,
+                file_origin: Some(EvidenceFileOrigin::StandardInstallRoot),
+                shortcut_proof: None,
             };
         let parent = graph_row(
             &scope,

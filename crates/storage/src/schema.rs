@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior, limits::Limit};
 use crate::error::{StorageError, sql};
 
 pub(crate) const APPLICATION_ID: u32 = 0x52535443;
-pub(crate) const SCHEMA_VERSION: u32 = 9;
+pub(crate) const SCHEMA_VERSION: u32 = 10;
 pub(crate) const MAX_DATABASE_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const MAX_RECORD_BYTES: usize = 2 * 1024 * 1024;
 
@@ -186,6 +186,26 @@ const SCHEMA_V9: &[(&str, &str, &str)] = &[
         "table",
         "evidence_object_origins",
         "CREATE TABLE evidence_object_origins (scan_id TEXT NOT NULL, ordinal INTEGER NOT NULL, origin INTEGER NOT NULL, proof INTEGER CHECK(proof IS NULL OR (typeof(proof)='integer' AND proof IN (1,2))), value_read INTEGER CHECK(value_read IS NULL OR (typeof(value_read)='integer' AND value_read IN (1,2))), PRIMARY KEY(scan_id,ordinal,origin), FOREIGN KEY(scan_id,ordinal) REFERENCES evidence_objects(scan_id,ordinal), FOREIGN KEY(scan_id,origin) REFERENCES evidence_origin_coverage(scan_id,origin))",
+    ),
+];
+
+// Independent file-scope attribution over the unchanged v8 graph/v9 origin
+// groups. Earlier graph scans explicitly remain broad file provenance only.
+const SCHEMA_V10: &[(&str, &str, &str)] = &[
+    (
+        "table",
+        "evidence_file_scan_modes",
+        "CREATE TABLE evidence_file_scan_modes (scan_id TEXT PRIMARY KEY NOT NULL REFERENCES evidence_scans(id), mode INTEGER NOT NULL CHECK(typeof(mode)='integer' AND mode IN (0,1,2)))",
+    ),
+    (
+        "table",
+        "evidence_file_origin_coverage",
+        "CREATE TABLE evidence_file_origin_coverage (scan_id TEXT NOT NULL REFERENCES evidence_file_scan_modes(scan_id), origin INTEGER NOT NULL CHECK(typeof(origin)='integer' AND origin BETWEEN 1 AND 4), record BLOB NOT NULL CHECK(typeof(record)='blob' AND length(record) BETWEEN 1 AND 4096), PRIMARY KEY(scan_id,origin))",
+    ),
+    (
+        "table",
+        "evidence_file_object_provenance",
+        "CREATE TABLE evidence_file_object_provenance (scan_id TEXT NOT NULL, ordinal INTEGER NOT NULL, origin INTEGER NOT NULL, shortcut_proof BLOB, PRIMARY KEY(scan_id,ordinal), FOREIGN KEY(scan_id,ordinal) REFERENCES evidence_objects(scan_id,ordinal), FOREIGN KEY(scan_id,origin) REFERENCES evidence_file_origin_coverage(scan_id,origin), CHECK((origin=4 AND typeof(shortcut_proof)='blob' AND length(shortcut_proof) BETWEEN 1 AND 4096) OR (origin<>4 AND shortcut_proof IS NULL)))",
     ),
 ];
 
@@ -405,6 +425,19 @@ pub(crate) fn initialize(connection: &mut Connection, created: bool) -> Result<(
                 return Err(StorageError::CorruptDatabase);
             }
         }
+        if version < 10 {
+            for (_, _, definition) in SCHEMA_V10 {
+                sql("migration_v10", txn.execute_batch(definition))?;
+            }
+            let previous: i64 = sql(
+                "evidence_legacy_file_count",
+                txn.query_row("SELECT COUNT(*) FROM evidence_scans", [], |row| row.get(0)),
+            )?;
+            let inserted=sql("evidence_legacy_file_modes",txn.execute("INSERT INTO evidence_file_scan_modes(scan_id,mode) SELECT id,0 FROM evidence_scans",[]))?;
+            if i64::try_from(inserted).ok() != Some(previous) {
+                return Err(StorageError::CorruptDatabase);
+            }
+        }
         sql(
             "migration_version",
             txn.pragma_update(None, "user_version", SCHEMA_VERSION),
@@ -545,6 +578,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
     let seals = if version >= 7 { SCHEMA_V7 } else { &[] };
     let evidence = if version >= 8 { SCHEMA_V8 } else { &[] };
     let origins = if version >= 9 { SCHEMA_V9 } else { &[] };
+    let file_origins = if version >= 10 { SCHEMA_V10 } else { &[] };
     let mut statement = sql(
         "schema_read",
         connection.prepare(
@@ -574,6 +608,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
             .chain(seals.iter())
             .chain(evidence.iter())
             .chain(origins.iter())
+            .chain(file_origins.iter())
             .any(|(expected_kind, expected_name, expected_definition)| {
                 kind == *expected_kind
                     && name == *expected_name
@@ -594,6 +629,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
             + seals.len()
             + evidence.len()
             + origins.len()
+            + file_origins.len()
     {
         return Err(StorageError::CorruptDatabase);
     }

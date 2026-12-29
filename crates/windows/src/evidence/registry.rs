@@ -179,6 +179,8 @@ fn scan_key<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
         origins: vec![Origin::ExactRegistration],
         registry_proof: Some(RegistryLinkProof::SelectedRegistration),
         value_read: None,
+        file_origin: None,
+        shortcut_proof: None,
     });
     // Child subkeys aren't recursively inspected in this explicit direct-value
     // source. Record the omission rather than claiming the whole subtree.
@@ -234,6 +236,8 @@ fn scan_key<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
             origins: vec![Origin::ExactRegistration],
             registry_proof: Some(RegistryLinkProof::SelectedRegistration),
             value_read: Some(EvidenceValueRead::MetadataOnly),
+            file_origin: None,
+            shortcut_proof: None,
         }) {
             break;
         }

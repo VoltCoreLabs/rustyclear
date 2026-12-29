@@ -2,7 +2,7 @@
 //! derived from the current F03 executable hint only after independent physical
 //! metadata revalidation beneath the selected exact current application root.
 //! No sibling enumeration, EXE contents, Path value, commands or expansion.
-use super::{files::HeldTree, limits::Scan, registry, relative, scope};
+use super::{files::HeldTree, limits::Scan, registry, relative};
 use crate::{
     discovery::{
         RawRegistryValue, SelectedAppPath, SelectedReferenceError, open_selected_app_path,
@@ -53,7 +53,7 @@ fn failed(error: SelectedReferenceError) -> AppPathResult {
         },
     }
 }
-fn literal_path(text: &WindowsText) -> Option<PathBuf> {
+pub(super) fn literal_path(text: &WindowsText) -> Option<PathBuf> {
     let units = text.as_wide();
     if units.len() > 32767
         || units
@@ -76,7 +76,7 @@ fn literal_path(text: &WindowsText) -> Option<PathBuf> {
 /// Exact DOS spelling, not a case-insensitive alias inference. NTFS may
 /// have case-sensitive directories; different code units can be distinct files.
 /// Only an exact optional verbatim DOS prefix is removed (validated beforehand).
-fn same_exact_dos_spelling(a: &[u16], b: &[u16]) -> bool {
+pub(super) fn same_exact_dos_spelling(a: &[u16], b: &[u16]) -> bool {
     let prefix = [92, 92, 63, 92];
     a.strip_prefix(&prefix).unwrap_or(a) == b.strip_prefix(&prefix).unwrap_or(b)
 }
@@ -108,7 +108,7 @@ fn read_default<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
     let deadline = scan.native_deadline();
     key.default_value(cancel, deadline, scan.proof_tally(ORIGIN))
 }
-fn exe_chain_current<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
+pub(super) fn exe_chain_current<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
     chain: &[HeldPath],
     expected: relative::Stamp,
     scan: &mut Scan<'_, F>,
@@ -155,7 +155,7 @@ pub(super) fn scan<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
         root,
         &executable,
         hint.identity,
-        |path, name| !held.tree.competing(path) && !scope::excluded_component(name),
+        |path, name| !held.tree.competing(path) && !held.tree.excluded(name),
         || scan.checkpoint(),
     ) else {
         scan.issue(SOURCE);
@@ -268,6 +268,8 @@ pub(super) fn scan<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
         origins: vec![ORIGIN],
         registry_proof: Some(RegistryLinkProof::ExactExecutableReference),
         value_read: None,
+        file_origin: None,
+        shortcut_proof: None,
     };
     let value_observation = EvidenceNativeObject {
         source: SOURCE,
@@ -284,6 +286,8 @@ pub(super) fn scan<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
         origins: vec![ORIGIN],
         registry_proof: Some(RegistryLinkProof::ExactExecutableReference),
         value_read: Some(EvidenceValueRead::RawBytesValidated),
+        file_origin: None,
+        shortcut_proof: None,
     };
     if !scan.push_reference_pair(key_observation, value_observation) {
         return AppPathResult {

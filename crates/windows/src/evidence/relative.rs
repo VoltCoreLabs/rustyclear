@@ -1,7 +1,9 @@
-//! Documented user-mode NtCreateFile existing-only, metadata-only, single
-//! relative component opens. No create/overwrite/delete/write/execute/read-data
-//! operations. Directory list access is obtained only after type and identity
-//! have been observed. No DOS path fallback for descendants.
+//! Documented user-mode NtCreateFile existing-only, single relative component
+//! opens. Metadata by default; only the private exact consented .lnk proof
+//! capability reads bounded data, never unrelated content. No create, overwrite,
+//! delete, write, execute, DOS descendant fallback or raw persistence. Directory
+//! list access follows observed type/identity. Known recall/offline flags are
+//! rejected; this is not an absolute guarantee against filesystem virtualization.
 use crate::{
     security::physical::canonical_matches,
     storage_guard::native::{
@@ -12,6 +14,7 @@ use rustyclear_domain::FileIdentity;
 use std::{
     ffi::c_void,
     fs::File,
+    io::{Read, Seek, SeekFrom},
     os::windows::{
         ffi::OsStrExt,
         io::{AsRawHandle, FromRawHandle},
@@ -77,6 +80,7 @@ enum Access {
     Metadata,
     Traverse,
     List,
+    ShortcutRead,
 }
 fn open_native(
     parent: HANDLE,
@@ -118,7 +122,12 @@ fn open_native(
             Access::Metadata => 0,
             Access::Traverse => FILE_TRAVERSE,
             Access::List => FILE_TRAVERSE | FILE_LIST_DIRECTORY,
+            Access::ShortcutRead => 0x1, // FILE_READ_DATA on independently observed .lnk
         };
+    let sharing = match access {
+        Access::ShortcutRead => 0x1,
+        _ => SHARE_READ_WRITE_NO_DELETE,
+    };
     // SAFETY: documented NtCreateFile existing-only, type-neutral FILE_OPEN_REPARSE_POINT,
     // exact NUL-free counted name, held parent obtained by preceding NtCreateFile
     // (or independently validated fixed DOS volume root), no object inheritance,
@@ -131,7 +140,7 @@ fn open_native(
             &mut status,
             std::ptr::null(),
             0,
-            SHARE_READ_WRITE_NO_DELETE,
+            sharing,
             FILE_OPEN,
             FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
             std::ptr::null(),
@@ -163,6 +172,11 @@ pub(super) struct Stamp {
     pub attributes: u32,
     write: i64,
     change: i64,
+}
+impl Stamp {
+    pub(super) fn last_write(self) -> Option<u64> {
+        u64::try_from(self.write).ok().filter(|value| *value != 0)
+    }
 }
 pub(super) fn stamp(entry: &HeldPath, directory: bool) -> Option<Stamp> {
     let (identity, standard) = inspect_candidate_details(&entry.file, directory).ok()?;
@@ -222,6 +236,24 @@ pub(super) fn recheck(entry: &HeldPath, directory: bool) -> Option<Stamp> {
 pub(super) fn chain(
     path: &Path,
     list_leaf: bool,
+    checkpoint: impl FnMut() -> bool,
+) -> Option<Vec<HeldPath>> {
+    chain_with_spelling(path, list_leaf, true, checkpoint)
+}
+/// C2 exact consented file scope: do not ask Object Manager/filesystem for a
+/// case-insensitive alias of any path component. Ordinary existing F05 chain
+/// keeps its previous behavior; actual physical source/base IDs still required.
+pub(super) fn chain_exact(
+    path: &Path,
+    list_leaf: bool,
+    checkpoint: impl FnMut() -> bool,
+) -> Option<Vec<HeldPath>> {
+    chain_with_spelling(path, list_leaf, false, checkpoint)
+}
+fn chain_with_spelling(
+    path: &Path,
+    list_leaf: bool,
+    case_insensitive: bool,
     mut checkpoint: impl FnMut() -> bool,
 ) -> Option<Vec<HeldPath>> {
     if !checkpoint() {
@@ -251,10 +283,15 @@ pub(super) fn chain(
             prefix.clone(),
             true,
             Access::Traverse,
-            true,
+            case_insensitive,
             None,
         )?;
         let child = if list_leaf && index + 1 == prefixes.len() {
+            // Explicit expanded root must not obtain LIST access to a held
+            // system-marked root. The legacy standard path stays unchanged.
+            if !case_insensitive && stamp(&verified, true)?.attributes & 4 != 0 {
+                return None;
+            }
             if !checkpoint() {
                 return None;
             }
@@ -264,7 +301,7 @@ pub(super) fn chain(
                 prefix.clone(),
                 true,
                 Access::List,
-                true,
+                case_insensitive,
                 Some(id(&verified).file_id),
             )?;
             if id(&verified) != id(&list) || recheck(&verified, true)? != recheck(&list, true)? {
@@ -409,4 +446,60 @@ pub(super) fn exact_reference_chain(
         held.push(child);
     }
     Some(held)
+}
+
+/// Private C2 content capability, only a named exact ordinary single-link
+/// shortcut already observed beneath the retained physical source chain.
+/// No path fallback or read of an executable/other file. No write/delete share.
+pub(super) struct ShortcutContent {
+    entry: HeldPath,
+    stamp: Stamp,
+}
+impl ShortcutContent {
+    pub(super) fn open(parent: &HeldPath, observed: &HeldPath, expected: Stamp) -> Option<Self> {
+        if expected.links != 1
+            || expected.logical == 0
+            || expected.logical > rustyclear_domain::MAX_EVIDENCE_SHORTCUT_BYTES
+            || expected.attributes & 4 != 0
+            || recheck(observed, false)? != expected
+            || !observed
+                .path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
+        {
+            return None;
+        }
+        let name: Vec<_> = observed.path.file_name()?.encode_wide().collect();
+        let entry = open_relative(
+            parent,
+            &name,
+            observed.path.clone(),
+            false,
+            Access::ShortcutRead,
+            false,
+            Some(expected.identity.file_id),
+        )?;
+        if recheck(&entry, false)? != expected {
+            return None;
+        }
+        Some(Self {
+            entry,
+            stamp: expected,
+        })
+    }
+    pub(super) fn current(&self) -> bool {
+        recheck(&self.entry, false) == Some(self.stamp)
+    }
+    /// A single bounded payload attempt on this same retained file, never
+    /// reopening by path. Caller reserves complete byte budget beforehand.
+    pub(super) fn read(&mut self) -> Option<Vec<u8>> {
+        if !self.current() {
+            return None;
+        }
+        self.entry.file.seek(SeekFrom::Start(0)).ok()?;
+        let mut bytes = vec![0; usize::try_from(self.stamp.logical).ok()?];
+        self.entry.file.read_exact(&mut bytes).ok()?;
+        Some(bytes)
+    }
 }

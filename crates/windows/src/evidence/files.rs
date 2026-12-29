@@ -12,10 +12,10 @@ use crate::{
     storage_guard::native::{HeldPath, proper_component},
 };
 use rustyclear_domain::{
-    ApplicationScope, EvidenceCoverageStatus as Status, EvidenceNativeEvent, EvidenceNativeObject,
-    EvidenceObjectKind as Kind, EvidenceOrigin as Origin, EvidenceScanScope,
-    EvidenceSourceKind as Source, FileIdentity, ObjectLocation, ObjectSnapshot, UserSid,
-    WindowsText,
+    ApplicationScope, EvidenceCoverageStatus as Status, EvidenceFileOrigin as FileOrigin,
+    EvidenceNativeEvent, EvidenceNativeObject, EvidenceObjectKind as Kind,
+    EvidenceOrigin as Origin, EvidenceScanScope, EvidenceSourceKind as Source, FileIdentity,
+    ObjectLocation, ObjectSnapshot, UserSid, WindowsText,
 };
 use std::{
     collections::HashSet,
@@ -49,13 +49,13 @@ struct Walker {
     directories: usize,
     limited: bool,
 }
-fn ancestor(chain: &[HeldPath], id: FileIdentity) -> bool {
+pub(super) fn ancestor(chain: &[HeldPath], id: FileIdentity) -> bool {
     chain
         .iter()
         .take(chain.len().saturating_sub(1))
         .any(|entry| relative::id(entry) == id)
 }
-fn chain_still_valid<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
+pub(super) fn chain_still_valid<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
     chain: &[HeldPath],
     scan: &mut Scan<'_, F>,
 ) -> bool {
@@ -63,7 +63,7 @@ fn chain_still_valid<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
         .iter()
         .all(|entry| scan.binding_checkpoint() && relative::recheck(entry, true).is_some())
 }
-fn snapshot(stamp: Stamp, directory: bool) -> Option<ObjectSnapshot> {
+pub(super) fn snapshot(stamp: Stamp, directory: bool) -> Option<ObjectSnapshot> {
     Some(ObjectSnapshot {
         observed_at: observed_now()?,
         logical_bytes: (!directory).then_some(stamp.logical),
@@ -76,6 +76,7 @@ fn snapshot(stamp: Stamp, directory: bool) -> Option<ObjectSnapshot> {
 fn record<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
     entry: &HeldPath,
     directory: bool,
+    origin: FileOrigin,
     own: Option<&UserSid>,
     scan: &mut Scan<'_, F>,
 ) -> Option<EvidenceNativeObject> {
@@ -124,6 +125,8 @@ fn record<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
         origins: vec![Origin::InstallTree],
         registry_proof: None,
         value_read: None,
+        file_origin: Some(origin),
+        shortcut_proof: None,
     })
 }
 fn next_entries(
@@ -216,7 +219,7 @@ fn walk<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
             progress = true;
             if entry.attributes & SKIP_ATTRIBUTES != 0
                 || !proper_component(&entry.name)
-                || scope::excluded_component(&entry.name)
+                || tree.excluded(&entry.name)
             {
                 scan.skip(SOURCE);
                 continue;
@@ -247,7 +250,7 @@ fn walk<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
                 scan.skip(SOURCE);
                 continue;
             }
-            let Some(object) = record(&child, directory, own, scan) else {
+            let Some(object) = record(&child, directory, tree.origin, own, scan) else {
                 scan.skip(SOURCE);
                 continue;
             };
@@ -290,13 +293,29 @@ impl HeldTree {
             return None;
         }
         let tree = scope::tree(request, || scan.checkpoint())?;
+        Self::open_scoped(tree, list_root, scan)
+    }
+    fn open_scoped<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
+        tree: TreeScope,
+        list_root: bool,
+        scan: &mut Scan<'_, F>,
+    ) -> Option<Self> {
         if !tree.mappings_still_current(|| scan.checkpoint()) {
             return None;
         }
-        let base = relative::chain(&tree.base, false, || scan.checkpoint())?;
+        // Preserve ordinary F05 path qualification; explicitly expanded C2
+        // uses exact component spelling for its complete source chain.
+        let open = |path: &std::path::Path, list: bool, scan: &mut Scan<'_, F>| {
+            if tree.exact_paths {
+                relative::chain_exact(path, list, || scan.checkpoint())
+            } else {
+                relative::chain(path, list, || scan.checkpoint())
+            }
+        };
+        let base = open(&tree.base, false, scan)?;
         let base_id = relative::id(base.last()?);
         let profile = if let Some(path) = &tree.profile {
-            let chain = relative::chain(path, false, || scan.checkpoint())?;
+            let chain = open(path, false, scan)?;
             if !ancestor(&base, relative::id(chain.last()?)) {
                 return None;
             }
@@ -304,13 +323,21 @@ impl HeldTree {
         } else {
             None
         };
-        let windows = relative::chain(&tree.windows, false, || scan.checkpoint())?;
+        let windows = open(&tree.windows, false, scan)?;
         let windows_id = relative::id(windows.last()?);
+        if tree.origin == FileOrigin::SelectedProgramDataRoot
+            && relative::id(base.first()?) != relative::id(windows.first()?)
+        {
+            return None;
+        }
         if !tree.mappings_still_current(|| scan.checkpoint()) {
             return None;
         }
-        let root = relative::chain(&tree.root, list_root, || scan.checkpoint())?;
-        if !ancestor(&root, base_id) || root.iter().any(|entry| relative::id(entry) == windows_id) {
+        let root = open(&tree.root, list_root, scan)?;
+        if !ancestor(&root, base_id)
+            || root.iter().any(|entry| relative::id(entry) == windows_id)
+            || (tree.exact_paths && relative::recheck(root.last()?, true)?.attributes & 4 != 0)
+        {
             return None;
         }
         Some(Self {
@@ -320,6 +347,12 @@ impl HeldTree {
             profile,
             windows,
         })
+    }
+    pub(super) fn profile_identity(&self) -> Option<FileIdentity> {
+        self.profile.as_ref()?.last().map(relative::id)
+    }
+    pub(super) fn windows_volume_identity(&self) -> Option<FileIdentity> {
+        self.windows.first().map(relative::id)
     }
     pub(super) fn binding_still_current<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
         &self,
@@ -337,6 +370,9 @@ impl HeldTree {
                 .profile
                 .as_ref()
                 .is_none_or(|chain| chain_still_valid(chain, scan))
+            && self
+                .tree
+                .selected_base_still_current(request, || scan.binding_checkpoint())
             && registry::verify_root_final(request, scan)
     }
 }
@@ -345,22 +381,26 @@ pub(super) fn scan<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
     request: &EvidenceScanScope,
     owner: &UserSid,
     scan: &mut Scan<'_, F>,
-) -> Status {
+) -> (Status, Option<HeldTree>) {
     if !scan.checkpoint() {
-        return Status::Partial;
+        return (Status::Partial, None);
     }
     // Reacquire explicit live registration after preceding progress callbacks.
     if !registry::verify_root(request, scan) {
         scan.invalidate_binding(SOURCE);
-        return Status::Unavailable;
+        return (Status::Unavailable, None);
     }
-    let Some(held) = HeldTree::open(request, true, scan) else {
+    let (origin, tree) = scope::classified_tree(request, || scan.checkpoint());
+    if !scan.begin_file_origin(origin) {
+        return (Status::Partial, None);
+    }
+    let Some(held) = tree.and_then(|tree| HeldTree::open_scoped(tree, true, scan)) else {
         scan.issue(SOURCE);
-        return Status::Unavailable;
+        return (Status::Unavailable, None);
     };
     let Some(dir) = held.root.last() else {
         scan.issue(SOURCE);
-        return Status::Unavailable;
+        return (Status::Unavailable, None);
     };
     let own = matches!(request.application.scope, ApplicationScope::User(_)).then_some(owner);
     let mut state = Walker {
@@ -370,22 +410,28 @@ pub(super) fn scan<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
     };
     state.seen.insert(relative::id(dir));
     if !scan.observe(SOURCE) {
-        return Status::Partial;
+        return (Status::Partial, None);
     }
-    let Some(object) = record(dir, true, own, scan) else {
+    let Some(object) = record(dir, true, origin, own, scan) else {
         scan.skip(SOURCE);
-        return Status::Unavailable;
+        return (Status::Unavailable, None);
     };
-    if scan.push(object) {
+    let root_emitted = scan.push_root(object, origin);
+    if root_emitted {
         walk(dir, 0, &held.tree, own, &mut state, scan);
     }
+    // Deliver the final batch before releasing the source-chain handles.
+    scan.flush_before_binding();
     // If final exact binding fails, all previously emitted rows are stale, not Partial.
     if !held.binding_still_current(request, scan) {
         scan.invalidate_binding(SOURCE);
     }
-    if state.limited {
+    let status = if !root_emitted {
+        Status::Unavailable
+    } else if state.limited {
         Status::Truncated
     } else {
         Status::Complete
-    }
+    };
+    (status, root_emitted.then_some(held))
 }

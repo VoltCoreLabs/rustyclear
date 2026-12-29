@@ -5,8 +5,9 @@ use gpui::{
     Point, Render, ScrollHandle, ScrollStrategy, Subscription, Window, actions, point, px,
 };
 use rustyclear_domain::{
-    ApplicationId, CandidateId, EvidenceDeclaredRoot, EvidenceExecutableHint, EvidenceScanMode,
-    MAX_EVIDENCE_COMPETING_ROOTS, MAX_EVIDENCE_PATH_UNITS, OperationId,
+    ApplicationId, CandidateId, EvidenceDeclaredRoot, EvidenceExecutableHint, EvidenceFileScope,
+    EvidenceScanMode, MAX_EVIDENCE_COMPETING_ROOTS, MAX_EVIDENCE_PATH_UNITS, OperationId,
+    validate_shortcut_hints,
 };
 use rustyclear_engine::review::ReviewComparison;
 use rustyclear_storage::{DryRunRequest, EvidencePrepareRequest, PlanVersion};
@@ -116,8 +117,9 @@ pub(super) enum Command {
     CheckProtectedHelper(u64),
     CancelProtectedHelper(u64),
     OpenEvidence(u64),
-    StartEvidence(u64, EvidenceScanMode),
+    StartEvidence(u64, EvidenceScanMode, EvidenceFileScope),
     SelectEvidenceMode(u64, EvidenceScanMode),
+    SelectEvidenceFileScope(u64, EvidenceFileScope),
     CancelEvidence(u64),
     ResetEvidence(u64),
     BackEvidence(u64),
@@ -166,6 +168,7 @@ pub(super) struct Desktop {
     pub evidence_back_focus: FocusHandle,
     pub evidence_start_focus: FocusHandle,
     pub evidence_mode_focus: [FocusHandle; 2],
+    pub evidence_file_scope_focus: [FocusHandle; 2],
     pub evidence_cancel_focus: FocusHandle,
     pub evidence_reset_focus: FocusHandle,
     pub evidence_filter_focus: [FocusHandle; 3],
@@ -338,9 +341,12 @@ impl Desktop {
             evidence: EvidenceState::default(),
             evidence_open_focus: cx.focus_handle().tab_index(7).tab_stop(true),
             evidence_back_focus: cx.focus_handle().tab_index(5).tab_stop(true),
-            evidence_start_focus: cx.focus_handle().tab_index(8).tab_stop(true),
+            evidence_start_focus: cx.focus_handle().tab_index(10).tab_stop(true),
             evidence_mode_focus: std::array::from_fn(|i| {
                 cx.focus_handle().tab_index(6 + i as isize).tab_stop(true)
+            }),
+            evidence_file_scope_focus: std::array::from_fn(|i| {
+                cx.focus_handle().tab_index(8 + i as isize).tab_stop(true)
             }),
             evidence_cancel_focus: cx.focus_handle().tab_index(6).tab_stop(true),
             evidence_reset_focus: cx.focus_handle().tab_index(6).tab_stop(true),
@@ -516,8 +522,9 @@ impl Desktop {
                     | Command::ToggleSidebarGroup(_)
                     | Command::RetryShellSave
                     | Command::Refresh
-                    | Command::StartEvidence(_, _)
+                    | Command::StartEvidence(_, _, _)
                     | Command::SelectEvidenceMode(_, _)
+                    | Command::SelectEvidenceFileScope(_, _)
                     | Command::CancelEvidence(_)
                     | Command::ResetEvidence(_)
                     | Command::BackEvidence(_)
@@ -695,11 +702,14 @@ impl Desktop {
                 }
             }
             Command::OpenEvidence(sequence) => self.open_evidence(sequence, window, cx),
-            Command::StartEvidence(generation, mode) => {
-                self.start_evidence(generation, mode, window, cx)
+            Command::StartEvidence(generation, mode, file_scope) => {
+                self.start_evidence(generation, mode, file_scope, window, cx)
             }
             Command::SelectEvidenceMode(generation, mode) => {
                 self.select_evidence_mode(generation, mode, window, cx)
+            }
+            Command::SelectEvidenceFileScope(generation, file_scope) => {
+                self.select_evidence_file_scope(generation, file_scope, window, cx)
             }
             Command::CancelEvidence(generation) => {
                 if self.evidence.cancel(generation) {
@@ -1207,6 +1217,7 @@ impl Desktop {
         &self,
         binding: &EvidenceBinding,
         mode: EvidenceScanMode,
+        file_scope: EvidenceFileScope,
     ) -> Option<(EvidencePrepareRequest, EvidenceScopeHint)> {
         let row = self.inventory.current_row(binding.target.application_id)?;
         let mut competing = Vec::new();
@@ -1263,13 +1274,15 @@ impl Desktop {
             .executable
             .as_ref()
             .filter(|exe| exe.identity.file_id != [0; 16]);
-        let executable_unrenderable = mode == EvidenceScanMode::ExpandedRegistry
+        let expanded_files = file_scope == EvidenceFileScope::ExpandedVerifiedFiles;
+        let wants_executable = mode == EvidenceScanMode::ExpandedRegistry || expanded_files;
+        let executable_unrenderable = wants_executable
             && executable.is_some_and(|exe| {
                 String::from_utf16(exe.path.as_wide()).map_or(true, |text| {
                     crate::evidence_scan::safe_display(&text) != text
                 })
             });
-        let executable_hint = if mode == EvidenceScanMode::ExpandedRegistry
+        let executable_hint = if wants_executable
             && declared_install_location.is_some()
             && !executable_unrenderable
         {
@@ -1280,8 +1293,28 @@ impl Desktop {
         } else {
             None
         };
+        // Preserve the complete prior selected F03 shortcut evidence, or
+        // disable it rather than truncate, guess, or cross profile scope.
+        let mut shortcut_hints = Vec::new();
+        let mut shortcut_hints_limited = false;
+        if expanded_files && let Some(exe) = executable {
+            let paths = &exe.shortcuts;
+            shortcut_hints_limited = exe.shortcut_hints_limited
+                || validate_shortcut_hints(paths, false, &binding.target.scope).is_err()
+                || paths.iter().any(|hint| {
+                    String::from_utf16(hint.path.as_wide()).map_or(true, |text| {
+                        crate::evidence_scan::safe_display(&text) != text
+                    })
+                });
+            if !shortcut_hints_limited && executable_hint.is_some() {
+                shortcut_hints = paths.clone();
+            }
+        }
         let scope = EvidenceScopeHint {
             mode,
+            file_scope,
+            shortcut_hints: shortcut_hints.clone(),
+            shortcut_hints_limited,
             executable_hint: executable_hint
                 .as_ref()
                 .map(|hint| (hint.path.clone(), hint.identity)),
@@ -1308,6 +1341,9 @@ impl Desktop {
                 },
                 version: binding.version,
                 mode,
+                file_scope,
+                shortcut_hints,
+                shortcut_hints_limited,
                 executable_hint,
                 declared_install_location,
                 competing_roots: competing,
@@ -1326,7 +1362,11 @@ impl Desktop {
         else {
             return;
         };
-        let Some((_, scope)) = self.evidence_inputs(&binding, EvidenceScanMode::Quick) else {
+        let Some((_, scope)) = self.evidence_inputs(
+            &binding,
+            EvidenceScanMode::Quick,
+            EvidenceFileScope::InstallTreeOnly,
+        ) else {
             return;
         };
         self.evidence.enter(binding, scope);
@@ -1361,7 +1401,18 @@ impl Desktop {
         let Some(binding) = self.evidence_binding() else {
             return;
         };
-        let Some((_, scope)) = self.evidence_inputs(&binding, mode) else {
+        let Some(file_scope) = self
+            .evidence
+            .active
+            .as_ref()
+            .filter(|session| {
+                self.evidence.generation() == generation && session.phase == EvidencePhase::Consent
+            })
+            .map(|session| session.scope.file_scope)
+        else {
+            return;
+        };
+        let Some((_, scope)) = self.evidence_inputs(&binding, mode, file_scope) else {
             return;
         };
         if self.evidence.select_mode(generation, scope) {
@@ -1371,12 +1422,49 @@ impl Desktop {
             cx.notify();
         }
     }
+    fn select_evidence_file_scope(
+        &mut self,
+        generation: u64,
+        file_scope: EvidenceFileScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.validate_evidence_target();
+        let Some(binding) = self.evidence_binding() else {
+            return;
+        };
+        let Some(mode) = self
+            .evidence
+            .active
+            .as_ref()
+            .filter(|session| {
+                self.evidence.generation() == generation && session.phase == EvidencePhase::Consent
+            })
+            .map(|session| session.scope.mode)
+        else {
+            return;
+        };
+        let Some((_, scope)) = self.evidence_inputs(&binding, mode, file_scope) else {
+            return;
+        };
+        if self.evidence.select_mode(generation, scope) {
+            window.focus(
+                &self.evidence_file_scope_focus
+                    [usize::from(file_scope == EvidenceFileScope::ExpandedVerifiedFiles)],
+            );
+            cx.notify();
+        }
+    }
     fn reset_evidence(&mut self, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
         self.validate_evidence_target();
         let Some(binding) = self.evidence_binding() else {
             return;
         };
-        let Some((_, scope)) = self.evidence_inputs(&binding, EvidenceScanMode::Quick) else {
+        let Some((_, scope)) = self.evidence_inputs(
+            &binding,
+            EvidenceScanMode::Quick,
+            EvidenceFileScope::InstallTreeOnly,
+        ) else {
             return;
         };
         if self.evidence.reset(generation, scope) {
@@ -1388,6 +1476,7 @@ impl Desktop {
         &mut self,
         generation: u64,
         mode: EvidenceScanMode,
+        file_scope: EvidenceFileScope,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1400,13 +1489,17 @@ impl Desktop {
         };
         if self.evidence.active.as_ref().is_none_or(|session| {
             !mode_stamp_matches(
-                (self.evidence.generation(), session.scope.mode),
-                (generation, mode),
+                (
+                    self.evidence.generation(),
+                    session.scope.mode,
+                    session.scope.file_scope,
+                ),
+                (generation, mode, file_scope),
             ) || session.phase != EvidencePhase::Consent
         }) {
             return;
         }
-        let Some((request, scope)) = self.evidence_inputs(&binding, mode) else {
+        let Some((request, scope)) = self.evidence_inputs(&binding, mode, file_scope) else {
             return;
         };
         if self

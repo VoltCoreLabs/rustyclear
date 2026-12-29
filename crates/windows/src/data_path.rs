@@ -65,6 +65,19 @@ pub(crate) struct SupplementalFolder {
 pub(crate) fn supplemental_folders() -> [Result<SupplementalFolder, DataPathError>; 4] {
     native::supplemental_folders()
 }
+/// Optional F05 base only: existing review/F03 callers do not depend on LocalLow.
+#[cfg(windows)]
+pub(crate) fn local_low_unverified() -> Result<PathBuf, DataPathError> {
+    native::local_low_unverified()
+}
+/// One fixed source selected by the explicit shortcut-proof request. No existence
+/// verification or creation, and no lookup of any unrequested shortcut source.
+#[cfg(windows)]
+pub(crate) fn shortcut_folder_unverified(
+    source: rustyclear_domain::EvidenceShortcutSource,
+) -> Result<SupplementalFolder, DataPathError> {
+    native::shortcut_folder_unverified(source)
+}
 /// Only the fixed, system-wide native x64 Program Files location; no creation
 /// or existence/network verification. The helper adapter qualifies it physically.
 #[cfg(windows)]
@@ -79,10 +92,11 @@ mod native {
         Foundation::HANDLE,
         System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
         UI::Shell::{
-            FOLDERID_CommonStartMenu, FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_Profile,
-            FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX64,
-            FOLDERID_ProgramFilesX86, FOLDERID_Public, FOLDERID_PublicDesktop,
-            FOLDERID_RoamingAppData, FOLDERID_StartMenu, FOLDERID_Windows, KF_FLAG_DONT_VERIFY,
+            FOLDERID_CommonStartMenu, FOLDERID_Desktop, FOLDERID_LocalAppData,
+            FOLDERID_LocalAppDataLow, FOLDERID_Profile, FOLDERID_ProgramData,
+            FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX64, FOLDERID_ProgramFilesX86,
+            FOLDERID_Public, FOLDERID_PublicDesktop, FOLDERID_RoamingAppData, FOLDERID_StartMenu,
+            FOLDERID_Windows, KF_FLAG_DONT_VERIFY,
         },
     };
     use windows::core::{GUID, HRESULT, PWSTR};
@@ -125,6 +139,30 @@ mod native {
     pub(super) fn program_files_x64_unverified() -> Result<PathBuf, DataPathError> {
         unverified_path(&FOLDERID_ProgramFilesX64)
     }
+    pub(super) fn local_low_unverified() -> Result<PathBuf, DataPathError> {
+        unverified_path(&FOLDERID_LocalAppDataLow)
+    }
+
+    pub(super) fn shortcut_folder_unverified(
+        source: rustyclear_domain::EvidenceShortcutSource,
+    ) -> Result<SupplementalFolder, DataPathError> {
+        use rustyclear_domain::EvidenceShortcutSource as S;
+        let (id, base, own_profile) = match source {
+            S::StartMenuCurrentUser => (&FOLDERID_StartMenu, &FOLDERID_RoamingAppData, true),
+            S::StartMenuCommon => (&FOLDERID_CommonStartMenu, &FOLDERID_ProgramData, false),
+            S::DesktopCurrentUser => (&FOLDERID_Desktop, &FOLDERID_Profile, false),
+            S::DesktopCommon => (&FOLDERID_PublicDesktop, &FOLDERID_Public, false),
+        };
+        Ok(SupplementalFolder {
+            path: unverified_path(id)?,
+            base: unverified_path(base)?,
+            profile: if own_profile {
+                Some(unverified_path(&FOLDERID_Profile)?)
+            } else {
+                None
+            },
+        })
+    }
 
     pub(super) fn review_folders() -> Result<ReviewFolders, DataPathError> {
         Ok(ReviewFolders {
@@ -141,26 +179,14 @@ mod native {
     }
 
     pub(super) fn supplemental_folders() -> [Result<SupplementalFolder, DataPathError>; 4] {
-        let folder = |id: &GUID,
-                      base: &GUID,
-                      own_profile: bool|
-         -> Result<SupplementalFolder, DataPathError> {
-            Ok(SupplementalFolder {
-                path: unverified_path(id)?,
-                base: unverified_path(base)?,
-                profile: if own_profile {
-                    Some(unverified_path(&FOLDERID_Profile)?)
-                } else {
-                    None
-                },
-            })
-        };
+        use rustyclear_domain::EvidenceShortcutSource as S;
         [
-            folder(&FOLDERID_StartMenu, &FOLDERID_RoamingAppData, true),
-            folder(&FOLDERID_CommonStartMenu, &FOLDERID_ProgramData, false),
-            folder(&FOLDERID_Desktop, &FOLDERID_Profile, false),
-            folder(&FOLDERID_PublicDesktop, &FOLDERID_Public, false),
+            S::StartMenuCurrentUser,
+            S::StartMenuCommon,
+            S::DesktopCurrentUser,
+            S::DesktopCommon,
         ]
+        .map(shortcut_folder_unverified)
     }
     fn unverified_path(id: &GUID) -> Result<PathBuf, DataPathError> {
         known_folder_flags(id, KF_FLAG_DONT_VERIFY.0 as u32)

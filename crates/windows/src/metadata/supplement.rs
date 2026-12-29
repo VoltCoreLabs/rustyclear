@@ -15,13 +15,19 @@ use crate::{
         native::{guard_metadata_chain, qualified_prefixes},
     },
 };
-use rustyclear_domain::{Application, ApplicationScope, WindowsText};
+use rustyclear_domain::{
+    Application, ApplicationScope, EvidenceShortcutHint, EvidenceShortcutSource as ShortcutSource,
+    MAX_EVIDENCE_SHORTCUT_HINTS, MAX_EVIDENCE_SHORTCUT_PATH_UNITS, WindowsText,
+};
 use std::{
     collections::HashSet,
     ffi::OsString,
     fs,
     io::Read,
-    os::windows::ffi::OsStringExt,
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::MetadataExt,
+    },
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
@@ -41,6 +47,7 @@ use windows::{
 const MAX_LINKS: usize = 2048;
 const MAX_ENTRIES: u32 = 3000;
 const MAX_SHORTCUT: usize = 64 * 1024;
+const OMIT_ATTRIBUTES: u32 = 0x400 | 0x1000 | 0x0004_0000 | 0x0040_0000 | 0x0010_0000;
 const MAX_PATH_UNITS: usize = 4096;
 const TIME_LIMIT: Duration = Duration::from_secs(15);
 struct State<'a> {
@@ -61,12 +68,29 @@ impl State<'_> {
             Status::Truncated
         }
     }
-    fn add(&mut self, source: S, target: WindowsText, coverage: &mut SupplementalCoverage) {
+    fn add(
+        &mut self,
+        source: S,
+        target: WindowsText,
+        shortcut: Option<EvidenceShortcutHint>,
+        coverage: &mut SupplementalCoverage,
+    ) {
         if target.as_wide().len() > MAX_PATH_UNITS || !self.active() {
             coverage.issue_count += 1;
             return;
         }
-        self.index.links.push(SupplementalLink { source, target });
+        // Bound index-wide retained shortcut path memory independently of the
+        // existing target count. Mark an overlong matching hint, never present
+        // it as an exhaustive truncated list of safe links.
+        let shortcut_limited = shortcut
+            .as_ref()
+            .is_some_and(|hint| hint.path.as_wide().len() > MAX_PATH_UNITS);
+        self.index.links.push(SupplementalLink {
+            source,
+            target,
+            shortcut: shortcut.filter(|_| !shortcut_limited),
+            shortcut_limited,
+        });
         coverage.accepted += 1;
     }
 }
@@ -295,7 +319,7 @@ fn registry_source(state: &mut State<'_>, source: S, hive: HKEY) -> Supplemental
         if let Some(app) =
             key(root.0, &name[..size as usize], false).and_then(|k| registry_default(k.0))
         {
-            state.add(source, app, &mut row);
+            state.add(source, app, None, &mut row);
         } else {
             row.issue_count += 1;
         }
@@ -434,13 +458,149 @@ fn shortcut_target(bytes: &[u8]) -> Option<WindowsText> {
     }
     target_text(&target)
 }
+/// Extra C2 proof subset of the existing F03 parser, not a change to the
+/// ordinary associated-executable inference. MS-SHLLINK LinkInfo Unicode is
+/// accepted only if every specified legacy alternative agrees exactly; we do
+/// not guess a code page for non-ASCII ANSI alternatives. Other target forms,
+/// IDList, command/working directory, relative path, environment, arguments,
+/// extra data and unknown flags are intentionally unavailable.
+pub(super) fn strict_shortcut_target(bytes: &[u8]) -> Option<WindowsText> {
+    let target = shortcut_target(bytes)?;
+    let flags = u32_at(bytes, 20)?;
+    const HAS_LINK_INFO: u32 = 2;
+    const HAS_NAME: u32 = 4;
+    const IS_UNICODE: u32 = 0x80;
+    if flags & !(HAS_LINK_INFO | HAS_NAME | IS_UNICODE) != 0
+        || flags & HAS_LINK_INFO == 0
+        || (flags & HAS_NAME != 0 && flags & IS_UNICODE == 0)
+        || bytes.get(66..76)?.iter().any(|byte| *byte != 0)
+    {
+        return None;
+    }
+    let len = u32_at(bytes, 76)? as usize;
+    let end = 76usize.checked_add(len)?;
+    let link = bytes.get(76..end)?;
+    if u32_at(link, 4)? != 36 {
+        return None;
+    }
+    let volume_at = u32_at(link, 12)? as usize;
+    let volume_len = u32_at(link, volume_at)? as usize;
+    let volume = link.get(volume_at..volume_at.checked_add(volume_len)?)?;
+    let label = u32_at(volume, 12)? as usize;
+    if label == 20 {
+        let wide_label = u32_at(volume, 16)? as usize;
+        if wide_label < 20 || unicode(volume, wide_label).is_none() {
+            return None;
+        }
+    } else if label < 16 || !volume.get(label..)?.contains(&0) {
+        return None;
+    }
+    let base = unicode(link, u32_at(link, 28)? as usize)?;
+    let suffix = unicode(link, u32_at(link, 32)? as usize)?;
+    if base
+        .iter()
+        .chain(&suffix)
+        .any(|unit| *unit < 32 || matches!(*unit, 34 | 37 | 126))
+    {
+        return None;
+    }
+    // The local LinkInfo structure includes ANSI alternatives. Only exact
+    // ASCII round-trip matches are accepted; no ambiguous system-codepage
+    // interpretation becomes an ownership or exact-reference claim.
+    for (field, expected) in [(16, &base), (24, &suffix)] {
+        let at = u32_at(link, field)? as usize;
+        let ansi = link.get(at..)?;
+        let count = ansi
+            .iter()
+            .take(MAX_PATH_UNITS + 1)
+            .position(|byte| *byte == 0)?;
+        if at < 36
+            || count != expected.len()
+            || !ansi[..count]
+                .iter()
+                .zip(expected)
+                .all(|(&byte, &unit)| byte < 128 && u16::from(byte) == unit)
+        {
+            return None;
+        }
+    }
+    let mut end = end;
+    if flags & HAS_NAME != 0 {
+        // Bounded optional Unicode description only; never output or interpret it.
+        let count = usize::from(u16_at(bytes, end)?);
+        if count > 260 {
+            return None;
+        }
+        end = end.checked_add(2 + count.checked_mul(2)?)?;
+    }
+    // Exact terminal block: no hidden extra path/IDList, alternate data or padding.
+    if bytes.get(end..)? != [0, 0, 0, 0] {
+        return None;
+    }
+    Some(target)
+}
+fn shortcut_source(source: S) -> Option<ShortcutSource> {
+    match source {
+        S::StartMenuCurrentUser => Some(ShortcutSource::StartMenuCurrentUser),
+        S::StartMenuCommon => Some(ShortcutSource::StartMenuCommon),
+        S::DesktopCurrentUser => Some(ShortcutSource::DesktopCurrentUser),
+        S::DesktopCommon => Some(ShortcutSource::DesktopCommon),
+        _ => None,
+    }
+}
+fn dos_spelling(path: &[u16]) -> &[u16] {
+    path.strip_prefix(&[92, 92, 63, 92]).unwrap_or(path)
+}
+fn same_path(left: &Path, right: &Path) -> bool {
+    let left: Vec<_> = left.as_os_str().encode_wide().collect();
+    let right: Vec<_> = right.as_os_str().encode_wide().collect();
+    dos_spelling(&left) == dos_spelling(&right)
+}
+/// Do not promote a redirected/custom source to a C2 exact path hint. This
+/// uses only the existing refresh's already obtained Known Folder paths.
+fn ordinary_shortcut_source(folder: &SupplementalFolder, source: ShortcutSource) -> bool {
+    let volume_root = || qualified_prefixes(&folder.base).ok()?.1.into_iter().next();
+    match source {
+        ShortcutSource::StartMenuCurrentUser => folder.profile.as_ref().is_some_and(|profile| {
+            same_path(&folder.base, &profile.join("AppData").join("Roaming"))
+                && same_path(
+                    &folder.path,
+                    &folder
+                        .base
+                        .join("Microsoft")
+                        .join("Windows")
+                        .join("Start Menu"),
+                )
+        }),
+        ShortcutSource::DesktopCurrentUser => same_path(&folder.path, &folder.base.join("Desktop")),
+        ShortcutSource::StartMenuCommon => volume_root().is_some_and(|volume| {
+            same_path(&folder.base, &volume.join("ProgramData"))
+                && same_path(
+                    &folder.path,
+                    &folder
+                        .base
+                        .join("Microsoft")
+                        .join("Windows")
+                        .join("Start Menu"),
+                )
+        }),
+        ShortcutSource::DesktopCommon => volume_root().is_some_and(|volume| {
+            same_path(&folder.base, &volume.join("Users").join("Public"))
+                && same_path(&folder.path, &folder.base.join("Desktop"))
+        }),
+    }
+}
 fn physical_id(entry: &crate::storage_guard::native::HeldPath) -> rustyclear_domain::FileIdentity {
     rustyclear_domain::FileIdentity {
         volume_serial: entry.identity.VolumeSerialNumber,
         file_id: entry.identity.FileId.Identifier,
     }
 }
-fn read_shortcut(path: &Path, root: rustyclear_domain::FileIdentity) -> Option<WindowsText> {
+fn read_shortcut(
+    path: &Path,
+    root: rustyclear_domain::FileIdentity,
+    source: Option<ShortcutSource>,
+) -> Option<(WindowsText, Option<EvidenceShortcutHint>)> {
     let chain = guard_metadata_chain(path, false, false).ok()?;
     let item = chain.last()?;
     if !chain
@@ -452,11 +612,16 @@ fn read_shortcut(path: &Path, root: rustyclear_domain::FileIdentity) -> Option<W
     }
     canonical_matches(item).ok()?;
     let stamp = qualify::stamp(&item.file, false).ok()?;
-    if stamp.logical_size == 0 || stamp.logical_size > MAX_SHORTCUT as u64 {
+    if stamp.logical_size == 0
+        || stamp.logical_size > MAX_SHORTCUT as u64
+        || item.file.metadata().ok()?.file_attributes() & OMIT_ATTRIBUTES != 0
+    {
         return None;
     }
     let mut file = guard_regular_storage_file(path).ok()?;
-    if qualify::stamp(&file, false).ok()? != stamp {
+    if qualify::stamp(&file, false).ok()? != stamp
+        || file.metadata().ok()?.file_attributes() & OMIT_ATTRIBUTES != 0
+    {
         return None;
     }
     let mut bytes = Vec::with_capacity(stamp.logical_size as usize);
@@ -467,7 +632,22 @@ fn read_shortcut(path: &Path, root: rustyclear_domain::FileIdentity) -> Option<W
     if bytes.len() as u64 != stamp.logical_size || qualify::stamp(&file, false).ok()? != stamp {
         return None;
     }
-    shortcut_target(&bytes)
+    let target = shortcut_target(&bytes)?;
+    let hint = source.and_then(|source| {
+        let strict = strict_shortcut_target(&bytes)?;
+        if strict != target || stamp.last_write == 0 || stamp.identity.file_id == [0; 16] {
+            return None;
+        }
+        let path = WindowsText::new(path.as_os_str().encode_wide().collect()).ok()?;
+        Some(EvidenceShortcutHint {
+            source,
+            path,
+            identity: stamp.identity,
+            logical_bytes: stamp.logical_size,
+            last_write: stamp.last_write,
+        })
+    });
+    Some((target, hint))
 }
 fn directory_source(
     state: &mut State<'_>,
@@ -564,6 +744,9 @@ fn directory_source(
         return row;
     };
     let root_id = physical_id(last);
+    let hint_source =
+        shortcut_source(source).filter(|source| ordinary_shortcut_source(folder, *source));
+    let first_link = state.index.links.len();
     let mut stack = vec![(path.clone(), 0u8)];
     let mut seen = HashSet::new();
     while let Some((dir, depth)) = stack.pop() {
@@ -596,6 +779,7 @@ fn directory_source(
             row.issue_count += 1;
             continue;
         };
+        let first_directory_link = state.index.links.len();
         let Ok(entries) = fs::read_dir(&dir) else {
             row.issue_count += 1;
             continue;
@@ -614,7 +798,21 @@ fn directory_source(
                 continue;
             };
             let path = entry.path();
-            if kind.is_symlink() {
+            let shortcut_file = kind.is_file()
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"));
+            // Do not fetch any metadata of unrelated file types; only existing
+            // F03 directories and shortcut candidates. Omit known placeholders.
+            if kind.is_symlink() || (!kind.is_dir() && !shortcut_file) {
+                continue;
+            }
+            if entry
+                .metadata()
+                .map_or(true, |meta| meta.file_attributes() & OMIT_ATTRIBUTES != 0)
+            {
+                row.issue_count += 1;
                 continue;
             }
             if kind.is_dir() {
@@ -623,14 +821,9 @@ fn directory_source(
                 } else {
                     row.status = Status::Truncated;
                 }
-            } else if kind.is_file()
-                && path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
-            {
-                if let Some(target) = read_shortcut(&path, root_id) {
-                    state.add(source, target, &mut row);
+            } else if shortcut_file {
+                if let Some((target, shortcut)) = read_shortcut(&path, root_id, hint_source) {
+                    state.add(source, target, shortcut, &mut row);
                 } else {
                     row.issue_count += 1;
                 }
@@ -638,10 +831,19 @@ fn directory_source(
         }
         if qualify::stamp(&last.file, true) != Ok(before) || canonical_matches(last).is_err() {
             row.issue_count += 1;
+            for link in &mut state.index.links[first_directory_link..] {
+                link.shortcut = None;
+                link.shortcut_limited = false;
+            }
         }
     }
     if qualify::stamp(&last.file, true) != Ok(root_before) || canonical_matches(last).is_err() {
         row.issue_count += 1;
+        // Do not retain C2 path hints from a source root whose observed binding changed.
+        for link in &mut state.index.links[first_link..] {
+            link.shortcut = None;
+            link.shortcut_limited = false;
+        }
     }
     if row.observed >= MAX_ENTRIES {
         row.status = Status::Truncated;
@@ -782,6 +984,8 @@ pub(super) fn inspect_associated(
             embedded_signature,
             version,
             provenance: link.source,
+            shortcuts: vec![],
+            shortcut_hints_limited: false,
         };
         selected = Some((file, evidence));
     }
@@ -790,11 +994,85 @@ pub(super) fn inspect_associated(
     };
     evidence.signature = trust::verify(&file, evidence.embedded_signature)?;
     file.recheck()?;
+    // Exact literal target only, not a case-folded name or same basename.
+    // The selected PE already has an actual physical ID from this same scan.
+    // Do not silently truncate the list of matching observed shortcuts.
+    let mut seen = HashSet::new();
+    let mut path_units = 0usize;
+    for link in &index.links {
+        if !matches_scope(app, link.source)
+            || dos_spelling(link.target.as_wide()) != dos_spelling(evidence.path.as_wide())
+        {
+            continue;
+        }
+        if link.shortcut_limited {
+            evidence.shortcuts.clear();
+            evidence.shortcut_hints_limited = true;
+            break;
+        }
+        let Some(shortcut) = link.shortcut.as_ref() else {
+            continue;
+        };
+        if !seen.insert(shortcut.identity) {
+            continue;
+        }
+        path_units = path_units.saturating_add(shortcut.path.as_wide().len());
+        if evidence.shortcuts.len() >= MAX_EVIDENCE_SHORTCUT_HINTS
+            || path_units > MAX_EVIDENCE_SHORTCUT_PATH_UNITS
+        {
+            evidence.shortcuts.clear();
+            evidence.shortcut_hints_limited = true;
+            break;
+        }
+        evidence.shortcuts.push(shortcut.clone());
+    }
     Ok(Some(evidence))
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn strict_shortcut_rejects_alternate_or_nonliteral_target_forms() {
+        let mut bytes = vec![0u8; 76 + 56];
+        fn put(bytes: &mut [u8], at: usize, value: u32) {
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        put(&mut bytes, 0, 76);
+        bytes[4..20].copy_from_slice(&[1, 0x14, 2, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
+        put(&mut bytes, 20, 2 | 0x80);
+        put(&mut bytes, 76 + 4, 36);
+        put(&mut bytes, 76 + 8, 1);
+        put(&mut bytes, 76 + 12, 36);
+        put(&mut bytes, 76 + 36, 20);
+        put(&mut bytes, 76 + 36 + 4, 3);
+        put(&mut bytes, 76 + 36 + 12, 16);
+        let path = r"C:\Synthetic\App.exe";
+        put(&mut bytes, 76 + 28, 56);
+        bytes.extend(path.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+        let unicode_suffix = (bytes.len() - 76) as u32;
+        bytes.extend([0, 0]);
+        let ansi_base = (bytes.len() - 76) as u32;
+        bytes.extend(path.bytes().chain([0]));
+        let ansi_suffix = (bytes.len() - 76) as u32;
+        bytes.push(0);
+        put(&mut bytes, 76 + 32, unicode_suffix);
+        put(&mut bytes, 76 + 16, ansi_base);
+        put(&mut bytes, 76 + 24, ansi_suffix);
+        let link_len = (bytes.len() - 76) as u32;
+        put(&mut bytes, 76, link_len);
+        bytes.extend([0, 0, 0, 0]);
+        assert!(strict_shortcut_target(&bytes).is_some());
+        for flag in [1, 8, 16, 32, 0x200, 0x1000, 0x2000] {
+            put(&mut bytes, 20, 2 | 0x80 | flag);
+            assert!(strict_shortcut_target(&bytes).is_none());
+        }
+        put(&mut bytes, 20, 2 | 0x80);
+        bytes[76 + ansi_base as usize] = b'D';
+        assert!(strict_shortcut_target(&bytes).is_none());
+        bytes[76 + ansi_base as usize] = b'C';
+        bytes.push(0);
+        assert!(strict_shortcut_target(&bytes).is_none());
+    }
     #[test]
     fn shortcut_target_requires_exact_local_unicode_structure() {
         assert!(shortcut_target(&[0; 76]).is_none());
