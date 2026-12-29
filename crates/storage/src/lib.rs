@@ -7,6 +7,7 @@ mod history;
 mod inventory;
 mod journal;
 mod profile;
+mod review;
 mod schema;
 
 #[cfg(test)]
@@ -19,13 +20,17 @@ pub use error::StorageError;
 pub use history::{HistoryEntry, StorageSnapshot, UnresolvedStep};
 pub use inventory::{
     InventoryCommit, InventoryCoverage, InventoryCoverageStatus, InventoryItem,
-    InventoryObservation, InventoryRecord, InventorySource, arp_product_code,
+    InventoryObservation, InventoryObservationToken, InventoryRecord, InventorySource,
+    arp_product_code,
 };
+
+pub use review::{DRY_RUN_REVIEW_WINDOW_MS, DryRunRequest, PlanVersion, StoredDryRun};
 
 pub struct Store {
     // Drop the database connection before the profile's held handles.
     connection: Connection,
     _profile: profile::Profile,
+    review_clock: review::ReviewClock,
 }
 
 impl Store {
@@ -61,6 +66,7 @@ impl Store {
         Ok(Self {
             connection,
             _profile: profile,
+            review_clock: review::ReviewClock::new(),
         })
     }
     pub const fn schema_version(&self) -> u32 {

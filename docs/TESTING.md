@@ -60,8 +60,42 @@ cargo run
 | `cargo clippy --locked --offline --workspace --all-targets -- -D warnings` | PASS, exit 0; только известное предупреждение о будущей несовместимости upstream. |
 | `cargo test --locked --offline --workspace` | 28 успешных, 0 ошибок, 0 ignored: desktop 5, domain 5, engine 2, storage 6, UI 1, windows 9; doctest 0. |
 | SQLite и идентичности | Реальная непустая v1→v2 с сохранением темы/ID/плана/журнала, отказ от неизвестной схемы, стабильный primary и ordinal aliases, неслияние distinct MSI contexts, конфликт исторического владельца, неполное покрытие без удаления старых строк. Синтетические записи точно проверяются отдельно от реестра ПК. |
-| Discovery/UI logic | Синтетические native DTO, UTF-16, точные scopes/views, ограничения/cancel, отличающиеся managed/unmanaged, metadata provenance, поиск/фильтр/выбор и malformed/oversize text. Clipboard-фикстуры не читают реальное содержимое Windows clipboard. |
+| Discovery/UI logic | Синтетические native DTO, UTF-16, точные scopes/views, ограничения/cancel, отличающиеся managed/unmanaged, metadata provenance, логика Unicode-редактирования и границ ввода, сортировка неизвестных размеров, выбор и устаревшие завершения, malformed/oversize text. Clipboard-фикстуры не читают реальное содержимое Windows clipboard. |
 | Обычный `cargo run` | PASS, сборка Cargo 5,14 с (не cold-start метрика), отвечающее нативное окно. Свежая изолированная база 98 304 байта, `application_id=0x52535443`, `user_version=2`. Штатное закрытие собственного QA-процесса и Cargo exit 0 без stderr. |
 | SQLite после idle-запуска | Только независимое read-only immutable чтение QA-базы: scans 0, sources 0, identity_aliases 0, applications 0, operations 0, unresolved_steps 0, theme 0 (System); WAL/SHM/journal отсутствуют. SHA-256 до/после одинаков: `0F3EEE20443E85A00AD1E3F7951DDAC3D7892B095B498919D9B4F0377F52DEE8`. |
 
-QA не нажимал «Обновить список», не считывал живой Win32/MSI-инвентарь, реальный clipboard или настоящую пользовательскую БД. Получено доказательство idle-start и работы схемы/синтетических сценариев, но не квалификация реальных регистраций и интерактивного UI. Визуальная приёмка, реальный скролл 10k, drag-resize/сохранение колонок, другие SID/DPI/Win10/ARM64/UIA, производительность, hosted CI и разрушительные VM-тесты остаются открытыми.
+В первоначальной F03 проверке QA не нажимал «Обновить список», не считывал живой Win32/MSI-инвентарь, реальный clipboard или настоящую пользовательскую БД. Получено доказательство idle-start и работы схемы/синтетических сценариев, но не квалификация реальных регистраций и интерактивного UI. Визуальная приёмка, реальный скролл 10k, drag-resize/сохранение колонок, другие SID/DPI/Win10/ARM64/UIA, производительность, hosted CI и разрушительные VM-тесты остаются открытыми.
+
+### F03: отдельно разрешённый live read-only smoke
+
+Пользователь позднее разрешил один реальный scan старого точного F03-бинарника на текущем Windows x64; в свежем изолированном QA-профиле вручную обновлена таблица. Агрегаты независимой read-only проверки после штатного закрытия: 1 committed scan, 169 приложений, 279 связей источников, 110 alias, 0 конфликтов и 0 операций. Видна реальная таблица и честное предупреждение о 30 нормализованных пропусках. Приватные названия, пути, SID и снимки экрана не публикуются.
+
+| Источник | Наблюдалось/выдано | Статус |
+| --- | --- | --- |
+| HKLM32 | 113 / 113 | Complete |
+| HKLM64 | 78 / 78 | Complete |
+| Текущий пользователь | 8 / 8 | Complete |
+| Loaded-current-user alias | не дублирует строки | AliasSatisfied |
+| MSI machine | 111 / 110 (1 skipped) | Complete |
+| MSI user managed/unmanaged | 0 / 0 каждый | Complete |
+
+Итого 310 observed, 309 emitted, 30 omitted при нормализации, 279 связей и 169 уникальных групп. Штатный exit 0, никаких journal/WAL/SHM, read-only агрегатный запрос не изменил БД, собственный изолированный профиль очищен. Не считать это контрольным полным набором: после скана поиск/фильтры/колонки не проверялись, другие SID не читались, 10k/DPI и бюджеты не измерялись. 10,276 с до записи scan от старта процесса включают ожидание ручного действия, не время сканирования.
+
+## F04: локальные результаты
+
+Та же Windows x64, Rust 1.101.0, GPUI 0.2.2, rusqlite 0.44.0. Offline lock +8/-0 строк, только новый локальный пакет rustyclear-helper, внешние версии не менялись (SHA-256 `6F350FFA6FF611908D0476A750B9DCB04F4CB113984BDF0BD097FAB4C2D60F9D`).
+
+| Проверка | Фактический результат конечной версии |
+| --- | --- |
+| `cargo fmt --all -- --check` | PASS, exit 0. |
+| `cargo clippy --locked --offline --workspace --all-targets -- -D warnings` | PASS, exit 0 (0,83 с); только известное предупреждение о будущей несовместимости upstream. |
+| `cargo test --locked --offline --workspace` | 39 обычных успешных, 0 failed, 3 намеренно ignored: desktop 6, domain 6, engine 4, storage 8, UI 1, windows 14; helper 0, doc tests 0. |
+| Workspace build | PASS, 35,58 с после подключения новых Windows features; не измерение cold start. |
+| SQLite/engine | Реальная непустая v2→v3 и exact observed alias binding, latest committed scan, scope/source↔identity, текущая immutable ревизия, UTC rollback/expiry и process-local monotonic projection, запрет generic promoted plan/operation всего preview-family, policy protected/unknown/registry deny и coverage NotEvaluated. Нет созданной операции или выдачи разрешения. |
+| UI/протокол (синтетика) | ReviewState stale/expiry, привязка срока к исходному скану, строгие capability frame/version/phase/nonce/flags; реальный пользовательский каталог/preview не считывался. |
+| IPC, 2 отдельно разрешённых exact ignored теста | PASS обоих (по 1/1, TokenElevation=False): реальный локальный ordinary-user same-process capability exchange и завершение одноразового listener; отказ на wrong phase/nonce/oversize, idle timeout и cancellation. Отрицательная фикстура 0,18 с (не benchmark обещанного hard timeout). |
+| Physical metadata, 1 отдельно разрешённый exact ignored тест | PASS (1/1, TokenElevation=False): в специально созданном fixture под target фактически проверены file ID/metadata/owner/ACL и отказ на mismatched ID/hardlink (0,01 с). Optional symlink/reparse subcheck недоступен без дополнительной привилегии: не подтверждён, не повышали права/не повторяли. Private cfg(test) test root отсутствует в production UI/flags. Точное число fixture children до/после — 0. |
+| Обычный `cargo run` | PASS, сборка Cargo 4,71 с (не cold start), отвечающее собственное нативное окно. Свежая изолированная SQLite 106 496 байт, `application_id=0x52535443`, `user_version=3`, форматы чтения/записи 1/1. Штатное закрытие точного QA-процесса и Cargo exit 0. |
+| SQLite после idle-запуска | Только независимое read-only immutable чтение QA-базы: scans/sources/aliases/apps/plans/dry_run_reviews/operations/steps/audit — все 0, theme 0 (System); WAL/SHM/journal отсутствуют. SHA-256 до/после одинаков: `A432B9B7F0A68FE9484AFE985842A6EF3B0BB9349DD2E0F05101421DEF13D7A2`. |
+
+Все три native ignored теста запущены только по отдельному разрешению и exact scope; никаких других ignored тестов, внешнего helper процесса, elevation/UAC, защищённой установки, live file/clipboard/catalog на F04 или изменения системы. Визуальный click/реальный preview пользователя не проверен. Не квалифицированы machine/registry/native physical targets, чужие user/session/VM, реальный reparse/race, protected install/authorized privileged helper и фактическое исполнение. Fixture PASS не означает право удаления. Остатки DoD указаны в [ROADMAP.md](ROADMAP.md).

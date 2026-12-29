@@ -44,13 +44,28 @@ pub fn current_user_local_app_data() -> Result<PathBuf, DataPathError> {
 }
 
 #[cfg(windows)]
+pub(crate) struct ReviewFolders {
+    pub profile: PathBuf,
+    pub local: PathBuf,
+    pub roaming: PathBuf,
+    pub protected: Vec<PathBuf>,
+}
+
+#[cfg(windows)]
+pub(crate) fn review_folders() -> Result<ReviewFolders, DataPathError> {
+    native::review_folders()
+}
+#[cfg(windows)]
 mod native {
-    use super::{DataPathError, PathBuf};
+    use super::{DataPathError, PathBuf, ReviewFolders};
     use std::{ffi::OsString, os::windows::ffi::OsStringExt};
     use windows::Win32::{
         Foundation::HANDLE,
         System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
-        UI::Shell::FOLDERID_LocalAppData,
+        UI::Shell::{
+            FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_ProgramData, FOLDERID_ProgramFiles,
+            FOLDERID_ProgramFilesX86, FOLDERID_RoamingAppData, FOLDERID_Windows,
+        },
     };
     use windows::core::{GUID, HRESULT, PWSTR};
 
@@ -86,6 +101,24 @@ mod native {
     }
 
     pub(super) fn local_app_data() -> Result<PathBuf, DataPathError> {
+        known_folder(&FOLDERID_LocalAppData)
+    }
+
+    pub(super) fn review_folders() -> Result<ReviewFolders, DataPathError> {
+        Ok(ReviewFolders {
+            profile: known_folder(&FOLDERID_Profile)?,
+            local: known_folder(&FOLDERID_LocalAppData)?,
+            roaming: known_folder(&FOLDERID_RoamingAppData)?,
+            protected: vec![
+                known_folder(&FOLDERID_Windows)?,
+                known_folder(&FOLDERID_ProgramFiles)?,
+                known_folder(&FOLDERID_ProgramFilesX86)?,
+                known_folder(&FOLDERID_ProgramData)?,
+            ],
+        })
+    }
+
+    fn known_folder(id: &GUID) -> Result<PathBuf, DataPathError> {
         // SAFETY: COM is initialized on the calling background thread with no reserved pointer.
         let result = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         if result.is_err() {
@@ -98,9 +131,7 @@ mod native {
         let mut folder = KnownFolder(PWSTR::null());
         // SAFETY: static folder GUID, flags zero (not CREATE), null current-user token,
         // initialized writable PWSTR output whose guard frees it on every exit.
-        let result = unsafe {
-            SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, HANDLE::default(), &mut folder.0)
-        };
+        let result = unsafe { SHGetKnownFolderPath(id, 0, HANDLE::default(), &mut folder.0) };
         if result.is_err() {
             return Err(DataPathError::Native {
                 operation: "SHGetKnownFolderPath",

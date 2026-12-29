@@ -3920,6 +3920,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustyclear-helper"
+version = "0.1.0"
+dependencies = [
+ "rustyclear-domain",
+ "rustyclear-windows",
+]
+
+[[package]]
 name = "rustyclear-storage"
 version = "0.1.0"
 dependencies = [

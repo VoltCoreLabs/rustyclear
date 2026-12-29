@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior, limits::Limit};
 use crate::error::{StorageError, sql};
 
 pub(crate) const APPLICATION_ID: u32 = 0x52535443;
-pub(crate) const SCHEMA_VERSION: u32 = 2;
+pub(crate) const SCHEMA_VERSION: u32 = 3;
 pub(crate) const MAX_DATABASE_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const MAX_RECORD_BYTES: usize = 2 * 1024 * 1024;
 
@@ -81,6 +81,12 @@ const SCHEMA_V2: &[(&str, &str, &str)] = &[
         "CREATE INDEX source_application ON sources(application_id)",
     ),
 ];
+
+const SCHEMA_V3: &[(&str, &str, &str)] = &[(
+    "table",
+    "dry_run_reviews",
+    "CREATE TABLE dry_run_reviews (plan_id TEXT NOT NULL, revision INTEGER NOT NULL, scan_id TEXT NOT NULL REFERENCES scans(id), observed_identity BLOB NOT NULL, observed_at INTEGER NOT NULL, PRIMARY KEY(plan_id,revision), FOREIGN KEY(plan_id,revision) REFERENCES plans(id,revision))",
+)];
 
 pub(crate) fn configure(connection: &Connection) -> Result<(), StorageError> {
     sql(
@@ -222,8 +228,15 @@ pub(crate) fn initialize(connection: &mut Connection, created: bool) -> Result<(
             validate_schema(&txn, version)?;
         }
         // v1→v2 is additive, preserving all prior identity/history/plan rows.
-        for (_, _, definition) in SCHEMA_V2 {
-            sql("migration_v2", txn.execute_batch(definition))?;
+        if version < 2 {
+            for (_, _, definition) in SCHEMA_V2 {
+                sql("migration_v2", txn.execute_batch(definition))?;
+            }
+        }
+        if version < 3 {
+            for (_, _, definition) in SCHEMA_V3 {
+                sql("migration_v3", txn.execute_batch(definition))?;
+            }
         }
         sql(
             "migration_version",
@@ -262,8 +275,24 @@ pub(crate) fn create_v1_fixture(connection: &mut Connection) -> Result<(), Stora
     sql("fixture_commit", txn.commit())
 }
 
+#[cfg(test)]
+pub(crate) fn create_v2_fixture(connection: &mut Connection) -> Result<(), StorageError> {
+    let txn = sql("fixture_v2", connection.transaction())?;
+    create_v1(&txn)?;
+    for (_, _, definition) in SCHEMA_V2 {
+        sql("fixture_v2_schema", txn.execute_batch(definition))?;
+    }
+    sql(
+        "fixture_version",
+        txn.pragma_update(None, "user_version", 2),
+    )?;
+    validate_schema(&txn, 2)?;
+    sql("fixture_commit", txn.commit())
+}
+
 fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageError> {
     let additions = if version >= 2 { SCHEMA_V2 } else { &[] };
+    let review = if version >= 3 { SCHEMA_V3 } else { &[] };
     let mut statement = sql(
         "schema_read",
         connection.prepare(
@@ -283,18 +312,21 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
     let mut found = 0usize;
     for row in rows {
         let (kind, name, definition) = sql("schema_row", row)?;
-        if !SCHEMA_V1.iter().chain(additions.iter()).any(
-            |(expected_kind, expected_name, expected_definition)| {
+        if !SCHEMA_V1
+            .iter()
+            .chain(additions.iter())
+            .chain(review.iter())
+            .any(|(expected_kind, expected_name, expected_definition)| {
                 kind == *expected_kind
                     && name == *expected_name
                     && definition.as_deref() == Some(*expected_definition)
-            },
-        ) {
+            })
+        {
             return Err(StorageError::CorruptDatabase);
         }
         found += 1;
     }
-    if found != SCHEMA_V1.len() + additions.len() {
+    if found != SCHEMA_V1.len() + additions.len() + review.len() {
         return Err(StorageError::CorruptDatabase);
     }
     Ok(())

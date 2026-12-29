@@ -3,7 +3,7 @@
 use rustyclear_domain::{
     Application, ApplicationScope, Architecture, InstallationType, Protection,
 };
-use rustyclear_storage::{InventoryItem, InventorySource};
+use rustyclear_storage::{InventoryItem, InventoryObservationToken, InventorySource};
 use rustyclear_ui::components::programs::{ProgramColumn, ProgramSort};
 use std::cmp::Ordering;
 
@@ -11,6 +11,7 @@ pub(crate) struct IndexedApplication {
     pub application: Application,
     pub sources: Vec<InventorySource>,
     pub stable_id: bool,
+    pub observation: Option<InventoryObservationToken>,
     name: String,
     publisher: String,
     location: String,
@@ -23,6 +24,7 @@ impl IndexedApplication {
             application,
             sources,
             stable_id,
+            observation,
         } = item;
         let name = application.name.to_lowercase();
         let publisher = application
@@ -43,6 +45,7 @@ impl IndexedApplication {
             application,
             sources,
             stable_id,
+            observation,
             name,
             publisher,
             location,

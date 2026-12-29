@@ -42,7 +42,7 @@ pub fn publish_new_storage_db(_: &Path, _: &Path) -> Result<(), DataPathError> {
 }
 
 #[cfg(windows)]
-mod native {
+pub(crate) mod native {
     use super::{DataPathError, File, Path};
     use std::{
         ffi::OsString,
@@ -63,7 +63,7 @@ mod native {
                 FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
                 FILE_TYPE_DISK, FileIdInfo, FileStandardInfo, GetDriveTypeW,
                 GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType, MoveFileW,
-                QueryDosDeviceW,
+                QueryDosDeviceW, READ_CONTROL,
             },
         },
         core::PCWSTR,
@@ -101,7 +101,7 @@ mod native {
         true
     }
 
-    fn qualified_prefixes(path: &Path) -> Result<(u16, Vec<PathBuf>), DataPathError> {
+    pub(crate) fn qualified_prefixes(path: &Path) -> Result<(u16, Vec<PathBuf>), DataPathError> {
         let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
         // Only direct DOS disk paths and their exact canonical verbatim disk form.
         // Network, other device/extended namespaces, relative, ADS and traversal fail closed.
@@ -116,6 +116,12 @@ mod native {
             || wide[offset + 1..root_len] != [58, 92]
             || !matches!(wide[offset], 65..=90 | 97..=122)
         {
+            return Err(DataPathError::UnsafePath);
+        }
+        // Bound cumulative prefix copies before building any of them (including
+        // pure preflight calls). A 32K UTF-16 input of tiny path components
+        // would otherwise cause quadratic allocation.
+        if wide.len() > root_len && wide[root_len..].split(|unit| *unit == 92).count() > 127 {
             return Err(DataPathError::UnsafePath);
         }
         let mut current = PathBuf::from(OsString::from_wide(&wide[..root_len]));
@@ -170,7 +176,10 @@ mod native {
         }
     }
 
-    fn inspect(file: &File, directory: bool) -> Result<FILE_ID_INFO, DataPathError> {
+    pub(crate) fn inspect_details(
+        file: &File,
+        directory: bool,
+    ) -> Result<(FILE_ID_INFO, FILE_STANDARD_INFO), DataPathError> {
         let handle = HANDLE(file.as_raw_handle());
         let mut attributes = BY_HANDLE_FILE_INFORMATION::default();
         let mut standard = FILE_STANDARD_INFO::default();
@@ -211,12 +220,45 @@ mod native {
         {
             return Err(DataPathError::UnsafePath);
         }
-        Ok(identity)
+        Ok((identity, standard))
+    }
+
+    fn inspect(file: &File, directory: bool) -> Result<FILE_ID_INFO, DataPathError> {
+        inspect_details(file, directory).map(|(identity, _)| identity)
+    }
+
+    /// Retained crate-private metadata chain. Never expose handles through the
+    /// public physical-review API. Storage retains its original read mode.
+    pub(crate) struct HeldPath {
+        pub path: PathBuf,
+        pub file: File,
+        pub identity: FILE_ID_INFO,
+        pub standard: FILE_STANDARD_INFO,
     }
 
     pub(super) fn guard(path: &Path, directory: bool) -> Result<File, DataPathError> {
+        let mut held = open_chain(path, directory, true, false)?;
+        held.pop()
+            .map(|entry| entry.file)
+            .ok_or(DataPathError::UnsafePath)
+    }
+
+    pub(crate) fn guard_metadata_chain(
+        path: &Path,
+        directory: bool,
+        read_acl: bool,
+    ) -> Result<Vec<HeldPath>, DataPathError> {
+        open_chain(path, directory, false, read_acl)
+    }
+
+    fn open_chain(
+        path: &Path,
+        directory: bool,
+        read_content: bool,
+        read_acl: bool,
+    ) -> Result<Vec<HeldPath>, DataPathError> {
         let (letter, prefixes) = qualified_prefixes(path)?;
-        if !directory && prefixes.len() < 2 {
+        if (!directory && prefixes.len() < 2) || (!read_content && prefixes.len() > 128) {
             return Err(DataPathError::UnsafePath);
         }
         validate_drive(letter)?;
@@ -235,25 +277,31 @@ mod native {
                             0
                         },
                 );
-            if is_directory {
-                options.access_mode(FILE_READ_ATTRIBUTES.0);
-            } else {
+            if !is_directory && read_content {
                 options.read(true);
+            } else {
+                options.access_mode(
+                    FILE_READ_ATTRIBUTES.0 | if read_acl { READ_CONTROL.0 } else { 0 },
+                );
             }
             // No create, truncate, write, or DELETE sharing. Parents are held while
             // opening each child, so a detected junction is never traversed intentionally.
             let file = options.open(prefix).map_err(|error| DataPathError::Io {
                 win32: error.raw_os_error(),
             })?;
-            let identity = inspect(&file, is_directory)?;
+            let (identity, standard) = inspect_details(&file, is_directory)?;
             if volume.is_some_and(|expected| identity.VolumeSerialNumber != expected) {
                 return Err(DataPathError::UnsafePath);
             }
             volume = Some(identity.VolumeSerialNumber);
-            held.push(file);
+            held.push(HeldPath {
+                path: prefix.clone(),
+                file,
+                identity,
+                standard,
+            });
         }
-        // Return final guard; caller retains independent guards for original ancestors.
-        held.pop().ok_or(DataPathError::UnsafePath)
+        Ok(held)
     }
 
     fn staging_basename(name: &str) -> bool {
@@ -378,6 +426,22 @@ mod native {
             }
             assert!(qualified_prefixes(Path::new(r"C:\Users\Synthetic\Database")).is_ok());
             assert!(qualified_prefixes(Path::new(r"\\?\C:\Users\Synthetic\Database")).is_ok());
+        }
+        #[test]
+        fn prefix_depth_is_bounded_before_cumulative_allocation() {
+            let too_deep = format!(
+                "C:\\{}",
+                std::iter::repeat_n("x", 128).collect::<Vec<_>>().join("\\")
+            );
+            assert!(qualified_prefixes(Path::new(&too_deep)).is_err());
+            let bounded = format!(
+                "C:\\{}",
+                std::iter::repeat_n("x", 127).collect::<Vec<_>>().join("\\")
+            );
+            assert_eq!(
+                qualified_prefixes(Path::new(&bounded)).map(|(_, paths)| paths.len()),
+                Ok(128)
+            );
         }
     }
 }

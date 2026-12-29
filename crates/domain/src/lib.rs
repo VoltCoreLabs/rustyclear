@@ -3,6 +3,7 @@
 mod application;
 mod candidate;
 mod error;
+mod helper_protocol;
 mod id;
 mod operation;
 mod plan;
@@ -12,6 +13,7 @@ mod windows_text;
 pub use application::*;
 pub use candidate::*;
 pub use error::*;
+pub use helper_protocol::*;
 pub use id::*;
 pub use operation::*;
 pub use plan::*;

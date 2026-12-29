@@ -328,7 +328,7 @@ fn additive_v1_migration_preserves_existing_ids_theme_and_journal() {
             params![op.id().to_string(),encode(&intent).expect("intent")]).expect("v1 unresolved");
     }
     let db = store(&dir).expect("migrate v1");
-    assert_eq!(db.schema_version(), 2);
+    assert_eq!(db.schema_version(), schema::SCHEMA_VERSION);
     assert_eq!(db.load_theme().expect("theme"), ThemePreference::Dark);
     assert_eq!(
         db.load_application(app.id).expect("same app"),
@@ -349,7 +349,7 @@ fn additive_v1_migration_preserves_existing_ids_theme_and_journal() {
     drop(db);
     assert_eq!(
         store(&dir)
-            .expect("reopen v2")
+            .expect("reopen migrated database")
             .snapshot()
             .expect("snapshot"),
         snapshot
@@ -696,4 +696,230 @@ fn inventory_keeps_stable_ids_and_never_rewires_conflicting_owners() {
             .expect("durable ordinal alias"),
         Some(stable)
     );
+}
+
+#[test]
+fn v2_review_migration_binds_exact_observed_alias_revision_and_clock() {
+    use crate::{
+        DryRunRequest, InventoryCoverage, InventoryCoverageStatus, InventoryObservationToken,
+        InventorySource, PlanVersion,
+        codec::{decode, encode},
+    };
+    use rusqlite::{Connection, params};
+    use rustyclear_domain::MsiContext;
+    let dir = fixture();
+    let path = dir.path().join("state.sqlite3");
+    let code = uuid::Uuid::new_v4();
+    let scan_id = uuid::Uuid::new_v4();
+    let mut app = application();
+    app.identity = IdentityKey::Arp {
+        hive: RegistryHive::Machine,
+        view: RegistryView::View64,
+        key: WindowsText::new(
+            format!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{{{code}}}")
+                .encode_utf16()
+                .collect(),
+        )
+        .expect("key"),
+    };
+    app.observed_at = time(1000);
+    app.installation_type = InstallationType::Msi;
+    app.installation_source = InstallationSource::WindowsInstaller;
+    let observed_identity = IdentityKey::Msi {
+        product_code: code,
+        context: MsiContext::Machine,
+    };
+    let coverage = vec![
+        InventoryCoverage {
+            source: InventorySource::ArpMachine64,
+            status: InventoryCoverageStatus::Complete,
+            observed: 1,
+            emitted: 1,
+            skipped: 0,
+            issue_count: 0,
+        },
+        InventoryCoverage {
+            source: InventorySource::MsiMachine,
+            status: InventoryCoverageStatus::Complete,
+            observed: 1,
+            emitted: 1,
+            skipped: 0,
+            issue_count: 0,
+        },
+    ];
+    // Actual v2 schema with a committed historical ARP primary + MSI alias.
+    {
+        let mut connection = Connection::open(&path).expect("isolated v2");
+        schema::configure(&connection).expect("config");
+        schema::create_v2_fixture(&mut connection).expect("v2");
+        connection
+            .execute("UPDATE settings SET theme=2 WHERE singleton=1", [])
+            .expect("theme");
+        connection
+            .execute(
+                "INSERT INTO applications(id,record) VALUES(?1,?2)",
+                params![app.id.to_string(), encode(&app).expect("app")],
+            )
+            .expect("app");
+        connection
+            .execute(
+                "INSERT INTO identities(identity,application_id) VALUES(?1,?2)",
+                params![encode(&app.identity).expect("primary"), app.id.to_string()],
+            )
+            .expect("primary");
+        connection
+            .execute(
+                "INSERT INTO scans(id,observed_at,coverage,conflicts) VALUES(?1,1005,?2,0)",
+                params![scan_id.to_string(), encode(&coverage).expect("coverage")],
+            )
+            .expect("scan");
+        connection.execute("INSERT INTO identity_aliases(identity,application_id,proof,first_scan) VALUES(?1,?2,2,?3)",params![encode(&observed_identity).expect("alias"),app.id.to_string(),scan_id.to_string()]).expect("alias");
+        for (identity, source, registration) in [
+            (&app.identity, InventorySource::ArpMachine64, true),
+            (&observed_identity, InventorySource::MsiMachine, false),
+        ] {
+            connection.execute("INSERT INTO sources(identity,source,application_id,last_scan,observed_at,msi_registration) VALUES(?1,?2,?3,?4,1000,?5)",
+                params![encode(identity).expect("source"),source as u8,app.id.to_string(),scan_id.to_string(),registration]).expect("source");
+        }
+    }
+    let mut db = store(&dir).expect("migrate v2");
+    assert_eq!(db.schema_version(), 3);
+    assert_eq!(db.load_theme().expect("theme"), ThemePreference::Dark);
+    assert_eq!(
+        db.load_application(app.id).expect("application"),
+        Some(app.clone())
+    );
+    assert_eq!(
+        db.application_id_for_identity(&observed_identity)
+            .expect("alias"),
+        Some(app.id)
+    );
+    let mut request = DryRunRequest {
+        observation: InventoryObservationToken(scan_id),
+        application_id: app.id,
+        expected_identity: observed_identity.clone(),
+        expected_scope: app.scope.clone(),
+        expected_observed_at: app.observed_at,
+        previous: None,
+    };
+    // Contradictory v2 source code exists in coverage but does not match MSI identity.
+    db.connection
+        .execute(
+            "UPDATE sources SET source=?2 WHERE identity=?1",
+            params![
+                encode(&observed_identity).expect("key"),
+                InventorySource::ArpMachine64 as u8
+            ],
+        )
+        .expect("fixture contradiction");
+    assert!(db.create_dry_run_plan_at(&request, time(1100)).is_err());
+    db.connection
+        .execute(
+            "UPDATE sources SET source=?2 WHERE identity=?1",
+            params![
+                encode(&observed_identity).expect("key"),
+                InventorySource::MsiMachine as u8
+            ],
+        )
+        .expect("fixture corrected");
+    let review = db
+        .create_dry_run_plan_at(&request, time(1100))
+        .expect("review");
+    assert_eq!(review.plan.mode(), PlanMode::DryRun);
+    assert_eq!(review.plan.expires_at(), time(301_000));
+    assert_eq!(review.observed_identity, observed_identity);
+    assert_eq!(
+        review
+            .plan
+            .steps()
+            .iter()
+            .map(|step| step.action)
+            .collect::<Vec<_>>(),
+        [PlanAction::Review, PlanAction::Verify]
+    );
+    let binding:(String,Vec<u8>,i64)=db.connection.query_row(
+        "SELECT scan_id,observed_identity,observed_at FROM dry_run_reviews WHERE plan_id=?1 AND revision=1",
+        [review.plan.id().to_string()],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))
+    ).expect("actual binding");
+    assert_eq!(binding.0, scan_id.to_string());
+    assert_eq!(
+        decode::<IdentityKey>(&binding.1).expect("identity"),
+        observed_identity
+    );
+    assert_eq!(binding.2, 1000);
+    let operation = OperationHeader::new(OperationId::new(), &review.plan, time(1101))
+        .expect("fixture attempt");
+    assert!(db.begin_operation(&operation).is_err());
+    let first = PlanVersion {
+        id: review.plan.id(),
+        revision: review.plan.revision(),
+    };
+    request.previous = Some(first);
+    let second = db
+        .create_dry_run_plan_at(&request, time(1101))
+        .expect("next revision");
+    assert_eq!(second.plan.id(), first.id);
+    assert_eq!(second.plan.revision().get(), 2);
+    assert_eq!(
+        db.load_plan(first.id, first.revision).expect("immutable"),
+        Some(review.plan.clone())
+    );
+    assert!(db.create_dry_run_plan_at(&request, time(1102)).is_err());
+
+    request.previous = None;
+    // New PlanId cannot bypass previous persisted review high-water.
+    assert!(db.create_dry_run_plan_at(&request, time(1100)).is_err());
+    let forged = Plan::new(
+        first.id,
+        PlanRevision::new(3).expect("revision"),
+        app.id,
+        app.scope.clone(),
+        PlanMode::Standard,
+        time(1102),
+        time(2000),
+        review.plan.steps().to_vec(),
+    )
+    .expect("fixture promoted mode");
+    assert!(db.insert_plan(&forged).is_err());
+    let forged_op = OperationHeader::new(OperationId::new(), &forged, time(1103))
+        .expect("fixture promoted operation");
+    assert!(db.begin_operation(&forged_op).is_err());
+    assert!(db.create_dry_run_plan_at(&request, time(1004)).is_err()); // rollback before committed scan
+    assert!(db.create_dry_run_plan_at(&request, time(301_000)).is_err()); // strict expiry
+    let mut wrong = request.clone();
+    wrong.expected_identity = app.identity.clone();
+    wrong.expected_observed_at = time(1001);
+    assert!(db.create_dry_run_plan_at(&wrong, time(1102)).is_err());
+    wrong = request.clone();
+    wrong.observation = InventoryObservationToken(uuid::Uuid::new_v4());
+    assert!(db.create_dry_run_plan_at(&wrong, time(1102)).is_err());
+    wrong = request.clone();
+    wrong.application_id = ApplicationId::new();
+    assert!(db.create_dry_run_plan_at(&wrong, time(1102)).is_err());
+    db.reconcile_inventory(
+        vec![],
+        vec![InventoryCoverage {
+            source: InventorySource::ArpMachine64,
+            status: InventoryCoverageStatus::Partial,
+            observed: 0,
+            emitted: 0,
+            skipped: 0,
+            issue_count: 0,
+        }],
+    )
+    .expect("new incomplete scan");
+    assert!(db.create_dry_run_plan_at(&request, time(1102)).is_err());
+    let count: u32 = db
+        .connection
+        .query_row("SELECT COUNT(*) FROM dry_run_reviews", [], |row| row.get(0))
+        .expect("reviews");
+    assert_eq!(count, 2);
+    assert!(db.snapshot().expect("history").history.is_empty());
+    drop(db);
+    let db = store(&dir).expect("reopen v3");
+    assert_eq!(
+        db.load_plan(first.id, first.revision).expect("persisted"),
+        Some(review.plan)
+    );
+    assert!(db.snapshot().expect("history").history.is_empty());
 }

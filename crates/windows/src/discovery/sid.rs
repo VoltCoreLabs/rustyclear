@@ -1,7 +1,6 @@
 //! Own-process SID lookup; discovery rejects impersonating threads.
 use super::IssueKind;
 use rustyclear_domain::{NativeErrorCode, UserSid};
-use std::fmt::Write;
 use windows::{
     Win32::{
         Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_TOKEN, HANDLE},
@@ -132,22 +131,7 @@ pub(super) fn current_user_sid() -> Result<UserSid, ScopeFailure> {
 }
 
 fn decode_sid(bytes: &[u8]) -> Result<UserSid, ScopeFailure> {
-    if bytes.len() < 8 || bytes[0] != 1 {
-        return Err(ScopeFailure::malformed());
-    }
-    let count = usize::from(bytes[1]);
-    if count == 0 || count > 15 || bytes.len() != 8 + 4 * count {
-        return Err(ScopeFailure::malformed());
-    }
-    let authority = u64::from_be_bytes([
-        0, 0, bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-    ]);
-    let mut text = format!("S-1-{authority}");
-    for &part in bytes[8..].as_chunks::<4>().0 {
-        let subauthority = u32::from_le_bytes(part);
-        write!(&mut text, "-{subauthority}").map_err(|_| ScopeFailure::malformed())?;
-    }
-    UserSid::new(text).map_err(|_| ScopeFailure::malformed())
+    crate::token_sid::decode_sid(bytes).ok_or_else(ScopeFailure::malformed)
 }
 
 #[cfg(test)]
