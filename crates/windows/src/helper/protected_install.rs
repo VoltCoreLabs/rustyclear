@@ -18,7 +18,7 @@ use crate::{
 use rustyclear_domain::{Architecture, FileIdentity, SignatureStatus, WindowsText};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{File, OpenOptions},
+    fs::OpenOptions,
     io::{Read, Seek, SeekFrom},
     os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
     sync::atomic::{AtomicBool, Ordering},
