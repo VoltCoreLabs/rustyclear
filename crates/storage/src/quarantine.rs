@@ -364,7 +364,7 @@ fn validate_post_v16_backup_journal(
     }
     Ok(())
 }
-type ManifestRow = (String, String, String, u32, String, u32, i64, u64, Vec<u8>);
+type ManifestRow = (String, String, String, u32, String, u32, i64, i64, Vec<u8>);
 fn read_manifest(
     connection: &Connection,
     id: QuarantineId,
@@ -372,6 +372,7 @@ fn read_manifest(
     let row:Option<ManifestRow>=sql("quarantine_manifest",connection.query_row("SELECT id,backup_ref,operation_id,step_index,plan_id,plan_revision,created_at,expected_bytes,record FROM quarantine_manifests WHERE id=?1",[id.to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?))).optional())?;
     let (item, backup, operation, step, plan, revision, created, bytes, raw) =
         row.ok_or(StorageError::NotFound("quarantine item"))?;
+    let bytes = u64::try_from(bytes).map_err(|_| StorageError::CorruptDatabase)?;
     if raw.len() > MAX_MANIFEST_RECORD {
         return Err(StorageError::CorruptDatabase);
     }
@@ -437,7 +438,7 @@ fn read_record(
 ) -> Result<(QuarantineRecord, Vec<QuarantineEvent>, bool), StorageError> {
     let manifest = read_manifest(connection, id)?;
     let bound = manifest_binding(connection, &manifest, watermark)?;
-    let receipt: Option<(u64, Vec<u8>)> = sql(
+    let receipt: Option<(i64, Vec<u8>)> = sql(
         "quarantine_receipt",
         connection
             .query_row(
@@ -449,6 +450,7 @@ fn read_record(
     )?;
     let receipt = receipt
         .map(|(bytes, raw)| {
+            let bytes = u64::try_from(bytes).map_err(|_| StorageError::CorruptDatabase)?;
             let receipt: QuarantinePayloadReceipt = decode(&raw)?;
             if receipt.bytes != bytes || encode(&receipt)? != raw {
                 return Err(StorageError::CorruptDatabase);
@@ -583,9 +585,13 @@ fn accounting(connection: &Connection) -> Result<QuarantineAccounting, StorageEr
     if total > MAX_QUARANTINE_ITEMS {
         return Err(StorageError::CorruptDatabase);
     }
-    type Totals = (u32, u32, u32, u32, u64, u64, u32);
+    type Totals = (u32, u32, u32, u32, i64, i64, u32);
     let (items,pending,verified,needs_reconciliation,reserved_bytes,recorded_backup_bytes,invalid):Totals=sql("quarantine_accounting",connection.query_row(
         "SELECT COUNT(*),COALESCE(SUM(e.kind=1),0),COALESCE(SUM(e.kind=2),0),COALESCE(SUM(e.kind=3),0),COALESCE(SUM(m.expected_bytes),0),COALESCE(SUM(r.stored_bytes),0),COALESCE(SUM(CASE WHEN (r.stored_bytes IS NOT NULL AND r.stored_bytes<>m.expected_bytes) OR (e.kind=1 AND (e.revision<>1 OR r.item_id IS NOT NULL)) OR (e.kind=2 AND (e.revision<>2 OR r.item_id IS NULL)) OR (e.kind=3 AND e.revision<>2+(r.item_id IS NOT NULL)) THEN 1 ELSE 0 END),0) FROM quarantine_manifests m JOIN quarantine_events e ON e.item_id=m.id AND e.revision=(SELECT MAX(l.revision) FROM quarantine_events l WHERE l.item_id=m.id) LEFT JOIN quarantine_receipts r ON r.item_id=m.id",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))))?;
+    let reserved_bytes =
+        u64::try_from(reserved_bytes).map_err(|_| StorageError::CorruptDatabase)?;
+    let recorded_backup_bytes =
+        u64::try_from(recorded_backup_bytes).map_err(|_| StorageError::CorruptDatabase)?;
     if items != total
         || pending + verified + needs_reconciliation != items
         || invalid != 0

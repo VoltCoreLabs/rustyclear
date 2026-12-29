@@ -6,7 +6,7 @@ use super::{history::utc_label, page_title, panel};
 use crate::{
     app::{CloseDetails, Command, Desktop, ListNext, ListOpen, ListPrevious},
     evidence_scan::safe_display,
-    quarantine::{CopyCheckMode, PolicyDraft, QUOTAS, QuarantinePage, RETENTIONS, RecordStamp},
+    quarantine::{CopyCheckMode, PolicyDraft, QUOTAS, QuarantinePage, RETENTIONS},
     views::control,
 };
 use gpui::{Context, Div, ElementId, FocusHandle, SharedString, Stateful, div, prelude::*};
