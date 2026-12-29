@@ -7,6 +7,7 @@ use std::{
         mpsc::{self, Receiver, SyncSender, TryRecvError},
     },
     thread,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -14,7 +15,7 @@ use crate::{
     review::{ReviewCompletion, ReviewRequest},
 };
 use rustyclear_domain::ThemePreference;
-use rustyclear_storage::{ProgramTablePreferences, StorageSnapshot, Store};
+use rustyclear_storage::{ProgramTablePreferences, ShellPreferences, StorageSnapshot, Store};
 use rustyclear_ui::theme::ThemeMode;
 
 const WORKER_ERROR: &str = "Поток локального хранилища недоступен.";
@@ -29,6 +30,10 @@ enum Request {
         generation: u64,
         preferences: ProgramTablePreferences,
     },
+    SaveShell {
+        generation: u64,
+        preferences: ShellPreferences,
+    },
     Inventory(CommitRequest),
     Review(ReviewRequest),
 }
@@ -38,6 +43,7 @@ enum InFlight {
     Snapshot,
     SaveTheme,
     SaveLayout,
+    SaveShell,
     Inventory(u64),
     Review(u64),
 }
@@ -48,6 +54,7 @@ impl Request {
             Self::Snapshot => InFlight::Snapshot,
             Self::SaveTheme { .. } => InFlight::SaveTheme,
             Self::SaveLayout { .. } => InFlight::SaveLayout,
+            Self::SaveShell { .. } => InFlight::SaveShell,
             Self::Inventory(request) => InFlight::Inventory(request.generation),
             Self::Review(request) => InFlight::Review(request.sequence),
         }
@@ -61,6 +68,10 @@ enum Outcome {
         result: Result<(), String>,
     },
     LayoutSaved {
+        generation: u64,
+        result: Result<(), String>,
+    },
+    ShellSaved {
         generation: u64,
         result: Result<(), String>,
     },
@@ -101,6 +112,16 @@ impl Worker {
                             result: opened.and_then(|db| {
                                 db.save_program_table_preferences(&preferences)
                                     .map_err(|e| e.to_string())
+                            }),
+                        },
+                        Request::SaveShell {
+                            generation,
+                            preferences,
+                        } => Outcome::ShellSaved {
+                            generation,
+                            result: opened.and_then(|db| {
+                                db.save_shell_preferences(&preferences)
+                                    .map_err(|error| error.to_string())
                             }),
                         },
                         Request::Inventory(request) => Outcome::Inventory(CommitResult {
@@ -172,12 +193,22 @@ pub(super) enum LayoutState {
     Saved,
     Error(String),
 }
+#[derive(Debug)]
+pub(super) enum ShellState {
+    Loading,
+    Pending,
+    Saved,
+    Error(String),
+}
+
 pub(super) struct StorageState {
     pub snapshot: Option<StorageSnapshot>,
     pub read: ReadState,
     pub theme: ThemeState,
     pub layout: LayoutState,
     pub loaded_layout: Option<ProgramTablePreferences>,
+    pub shell: ShellState,
+    pub loaded_shell: Option<ShellPreferences>,
     pub polling: bool,
     worker: Option<Worker>,
     in_flight: Option<InFlight>,
@@ -190,6 +221,8 @@ pub(super) struct StorageState {
     theme_generation: u64,
     desired_layout: Option<Request>,
     layout_generation: u64,
+    desired_shell: Option<Request>,
+    shell_generation: u64,
 }
 
 impl StorageState {
@@ -200,6 +233,8 @@ impl StorageState {
             theme: ThemeState::Loading,
             layout: LayoutState::Loading,
             loaded_layout: None,
+            shell: ShellState::Loading,
+            loaded_shell: None,
             polling: false,
             worker: None,
             in_flight: None,
@@ -212,7 +247,27 @@ impl StorageState {
             theme_generation: 0,
             desired_layout: None,
             layout_generation: 0,
+            desired_shell: None,
+            shell_generation: 0,
         }
+    }
+
+    /// Called before creating any native window, not in the GPUI event loop.
+    /// Keep the same actor/connection even after the bounded wait times out.
+    pub fn startup() -> (Self, ThemeMode) {
+        let mut state = Self::new();
+        let mut theme = ThemeMode::System;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        state.refresh();
+        while state.busy() && Instant::now() < deadline {
+            if !state.poll(&mut theme) {
+                thread::sleep(
+                    Duration::from_millis(20)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
+            }
+        }
+        (state, theme)
     }
 
     pub fn refresh(&mut self) {
@@ -252,6 +307,26 @@ impl StorageState {
         });
         self.pump()
     }
+    pub fn save_shell(&mut self, preferences: ShellPreferences) {
+        self.shell_generation = self.shell_generation.wrapping_add(1);
+        self.loaded_shell = None;
+        if let Err(error) = preferences.validate() {
+            self.desired_shell = None;
+            self.shell = ShellState::Error(error.to_string());
+            return;
+        }
+        self.shell = ShellState::Pending;
+        self.desired_shell = Some(Request::SaveShell {
+            generation: self.shell_generation,
+            preferences,
+        });
+        self.pump();
+    }
+
+    pub fn shell_saving(&self) -> bool {
+        matches!(self.shell, ShellState::Pending)
+    }
+
     pub fn layout_saving(&self) -> bool {
         matches!(self.layout, LayoutState::Pending)
     }
@@ -321,6 +396,10 @@ impl StorageState {
                     self.loaded_layout = Some(snapshot.program_table_preferences);
                     self.layout = LayoutState::Saved;
                 }
+                if self.shell_generation == 0 {
+                    self.loaded_shell = Some(snapshot.shell_preferences);
+                    self.shell = ShellState::Saved;
+                }
                 self.snapshot = Some(snapshot);
                 self.read = ReadState::Ready;
             }
@@ -331,6 +410,9 @@ impl StorageState {
                 if self.layout_generation == 0 {
                     self.layout = LayoutState::Error(error.clone());
                 }
+                if self.shell_generation == 0 {
+                    self.shell = ShellState::Error(error.clone());
+                }
                 self.read = ReadState::Error(error);
             }
             Outcome::LayoutSaved { generation, result } => {
@@ -339,6 +421,14 @@ impl StorageState {
                         Ok(()) => LayoutState::Saved,
                         Err(e) => LayoutState::Error(e),
                     }
+                }
+            }
+            Outcome::ShellSaved { generation, result } => {
+                if generation == self.shell_generation {
+                    self.shell = match result {
+                        Ok(()) => ShellState::Saved,
+                        Err(error) => ShellState::Error(error),
+                    };
                 }
             }
             Outcome::Inventory(result) => self.inventory_result = Some(result),
@@ -368,6 +458,8 @@ impl StorageState {
         let next = if let Some(request) = self.desired_theme.take() {
             request
         } else if let Some(request) = self.desired_layout.take() {
+            request
+        } else if let Some(request) = self.desired_shell.take() {
             request
         } else if let Some(request) = self.inventory_queued.take() {
             Request::Inventory(request)
@@ -431,6 +523,10 @@ impl StorageState {
         self.refresh_queued = false;
         self.desired_theme = None;
         self.desired_layout = None;
+        self.desired_shell = None;
+        if self.shell_saving() || self.shell_generation == 0 {
+            self.shell = ShellState::Error(WORKER_ERROR.to_owned());
+        }
         if self.layout_saving() || self.layout_generation == 0 {
             self.layout = LayoutState::Error(WORKER_ERROR.to_owned());
         }
@@ -482,5 +578,23 @@ mod layout_tests {
             &mut theme,
         );
         assert!(matches!(state.layout, LayoutState::Saved));
+        state.shell_generation = 2;
+        state.shell = ShellState::Pending;
+        state.apply(
+            Outcome::ShellSaved {
+                generation: 1,
+                result: Ok(()),
+            },
+            &mut theme,
+        );
+        assert!(matches!(state.shell, ShellState::Pending));
+        state.apply(
+            Outcome::ShellSaved {
+                generation: 2,
+                result: Ok(()),
+            },
+            &mut theme,
+        );
+        assert!(matches!(state.shell, ShellState::Saved));
     }
 }

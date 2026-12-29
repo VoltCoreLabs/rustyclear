@@ -1043,7 +1043,7 @@ fn v3_layout_migration_preserves_existing_catalogue_review_and_journal() {
         connection.execute("INSERT INTO dry_run_reviews(plan_id,revision,scan_id,observed_identity,observed_at) VALUES(?1,1,?2,?3,1)",params![preview.id().to_string(),scan,encode(&app.identity).expect("identity")]).expect("binding");
     }
     let mut db = store(&dir).expect("migration");
-    assert_eq!(db.schema_version(), 4);
+    assert_eq!(db.schema_version(), schema::SCHEMA_VERSION);
     assert_eq!(db.load_theme().expect("theme"), ThemePreference::Dark);
     assert_eq!(
         db.application_id_for_identity(&alias).expect("alias"),
@@ -1198,5 +1198,99 @@ fn source_metadata_persists_only_safe_field_states() {
             .expect("present")
             .install_location
             .is_none()
+    );
+}
+
+#[test]
+fn shell_v4_migration_preserves_layout_theme_and_validates_geometry() {
+    use crate::{
+        CatalogDensity, CatalogSortColumn, ProgramTablePreferences, ShellPreferences,
+        SidebarPreference, WindowGeometry,
+    };
+    let dir = fixture();
+    let path = dir.path().join("state.sqlite3");
+    let mut previous = ProgramTablePreferences::default();
+    previous.widths[0] = 420;
+    previous.density = CatalogDensity::Compact;
+    previous.visible[1] = false;
+    previous.sort = CatalogSortColumn::Size;
+    previous.descending = true;
+    previous.inspector_width = 455;
+    {
+        let mut connection = rusqlite::Connection::open(&path).expect("fixture");
+        schema::configure(&connection).expect("config");
+        schema::create_v4_fixture(&mut connection).expect("v4");
+        connection
+            .execute("UPDATE settings SET theme=2 WHERE singleton=1", [])
+            .expect("theme");
+        connection.execute("UPDATE program_table_preferences SET name_width=420,density=1,visible_mask=61,sort_column=3,descending=1,inspector_width=455 WHERE singleton=1",[]).expect("layout");
+    }
+    let mut db = store(&dir).expect("migrate v4");
+    assert_eq!(db.schema_version(), 5);
+    assert_eq!(
+        db.snapshot().expect("old layout").program_table_preferences,
+        previous
+    );
+    assert_eq!(db.load_theme().expect("old theme"), ThemePreference::Dark);
+    assert_eq!(
+        db.load_shell_preferences().expect("no previous placement"),
+        ShellPreferences::default()
+    );
+    let saved = ShellPreferences {
+        window: Some(WindowGeometry::new(-1920, -120, 1440, 900, 144).expect("bounded geometry")),
+        sidebar: SidebarPreference::Wide,
+        groups_expanded: [false, true, false],
+    };
+    db.save_shell_preferences(&saved).expect("save");
+    let mut invalid = saved;
+    invalid.window.as_mut().expect("fixture").client_width = 959;
+    assert!(db.save_shell_preferences(&invalid).is_err());
+    assert!(
+        db.connection
+            .execute(
+                "UPDATE shell_preferences SET window_x=NULL WHERE singleton=1",
+                []
+            )
+            .is_err()
+    );
+    assert!(
+        db.connection
+            .execute(
+                "UPDATE shell_preferences SET sidebar=2.5 WHERE singleton=1",
+                []
+            )
+            .is_err()
+    );
+    assert!(
+        db.connection
+            .execute(
+                "UPDATE shell_preferences SET group_mask=8 WHERE singleton=1",
+                []
+            )
+            .is_err()
+    );
+    assert_eq!(
+        db.load_shell_preferences().expect("old shell unchanged"),
+        saved
+    );
+    drop(db);
+    let mut reopened = store(&dir).expect("reopen");
+    let snapshot = reopened.snapshot().expect("snapshot");
+    assert_eq!(snapshot.shell_preferences, saved);
+    assert_eq!(snapshot.program_table_preferences, previous);
+    assert_eq!(snapshot.theme, ThemePreference::Dark);
+    let reset = ShellPreferences {
+        window: None,
+        sidebar: SidebarPreference::Compact,
+        groups_expanded: [false; 3],
+    };
+    reopened
+        .save_shell_preferences(&reset)
+        .expect("explicit valid absent geometry");
+    assert_eq!(
+        reopened
+            .load_shell_preferences()
+            .expect("no saved geometry"),
+        reset
     );
 }

@@ -3893,6 +3893,7 @@ name = "rustyclear-desktop"
 version = "0.1.0"
 dependencies = [
  "gpui",
+ "raw-window-handle",
  "rustyclear-domain",
  "rustyclear-engine",
  "rustyclear-storage",

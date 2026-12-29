@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 gpui.workspace = true
+raw-window-handle = "=0.6.2"
 rustyclear-ui.workspace = true
 rustyclear-windows.workspace = true
 rustyclear-domain.workspace = true

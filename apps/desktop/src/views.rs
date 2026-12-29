@@ -13,12 +13,15 @@ use crate::{
     navigation,
     program_menu::MENU_ACTIONS,
     screens,
-    storage_worker::{LayoutState, ReadState, ThemeState},
+    storage_worker::{LayoutState, ReadState, ShellState, ThemeState},
 };
 
 pub(super) fn render(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) -> Div {
     let palette = Palette::for_appearance(desktop.theme, window.appearance());
-    let compact = window.viewport_size().width < px(geometry::COMPACT_SIDEBAR_THRESHOLD);
+    let narrow = window.viewport_size().width < px(geometry::COMPACT_SIDEBAR_THRESHOLD);
+    let compact = desktop
+        .sidebar_preference
+        .compact(window.viewport_size().width);
     let content = match desktop.page {
         Page::Overview => screens::overview(desktop, window, palette, cx),
         Page::Programs if desktop.loaded_scope.active => {
@@ -62,7 +65,7 @@ pub(super) fn render(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .child(navigation::render(desktop, palette, compact, cx))
+                    .child(navigation::render(desktop, palette, compact, narrow, cx))
                     .child(
                         div()
                             .id("page-scroll")
@@ -208,6 +211,12 @@ pub(super) fn control(
 fn status_bar(desktop: &Desktop, palette: Palette) -> Div {
     let phase = if desktop.loaded_scope.active {
         "Другой загруженный профиль · только чтение · только память"
+    } else if desktop.closing_since.is_some()
+        && desktop.shell.edited
+        && matches!(desktop.storage.shell, ShellState::Error(_))
+        && !desktop.storage.busy()
+    {
+        "Настройки не сохранены · закрытие через 5 с повторным нажатием"
     } else if desktop.closing_since.is_some() {
         "Сохранение перед выходом · повторное закрытие через 5 с — без гарантии"
     } else if desktop.review.loading() {
@@ -224,6 +233,10 @@ fn status_bar(desktop: &Desktop, palette: Palette) -> Div {
         "Каталог только в памяти · сохранение не подтверждено"
     } else if desktop.inventory.phase == ScanPhase::Saving {
         "Сохраняем локальный каталог"
+    } else if desktop.shell.dirty() || matches!(desktop.storage.shell, ShellState::Pending) {
+        "Вид окна и меню ожидает сохранения"
+    } else if matches!(desktop.storage.shell, ShellState::Error(_)) {
+        "Вид окна и меню не подтверждён хранилищем"
     } else if matches!(desktop.storage.layout, LayoutState::Pending) {
         "Сохраняем вид таблицы"
     } else if matches!(desktop.storage.layout, LayoutState::Error(_)) {

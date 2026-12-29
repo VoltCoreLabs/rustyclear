@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior, limits::Limit};
 use crate::error::{StorageError, sql};
 
 pub(crate) const APPLICATION_ID: u32 = 0x52535443;
-pub(crate) const SCHEMA_VERSION: u32 = 4;
+pub(crate) const SCHEMA_VERSION: u32 = 5;
 pub(crate) const MAX_DATABASE_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const MAX_RECORD_BYTES: usize = 2 * 1024 * 1024;
 
@@ -100,6 +100,12 @@ const SCHEMA_V4: &[(&str, &str, &str)] = &[
         "CREATE TABLE source_metadata (identity BLOB NOT NULL, source INTEGER NOT NULL, last_scan TEXT NOT NULL REFERENCES scans(id), record BLOB NOT NULL, PRIMARY KEY(identity,source), FOREIGN KEY(identity,source) REFERENCES sources(identity,source))",
     ),
 ];
+
+const SCHEMA_V5: &[(&str, &str, &str)] = &[(
+    "table",
+    "shell_preferences",
+    "CREATE TABLE shell_preferences (singleton INTEGER PRIMARY KEY CHECK(singleton=1), window_x INTEGER, window_y INTEGER, client_width INTEGER, client_height INTEGER, dpi INTEGER, sidebar INTEGER NOT NULL CHECK(typeof(sidebar)='integer' AND sidebar BETWEEN 0 AND 2), group_mask INTEGER NOT NULL CHECK(typeof(group_mask)='integer' AND group_mask BETWEEN 0 AND 7), CHECK((window_x IS NULL AND window_y IS NULL AND client_width IS NULL AND client_height IS NULL AND dpi IS NULL) OR (typeof(window_x)='integer' AND typeof(window_y)='integer' AND typeof(client_width)='integer' AND typeof(client_height)='integer' AND typeof(dpi)='integer' AND window_x BETWEEN -1000000 AND 1000000 AND window_y BETWEEN -1000000 AND 1000000 AND client_width BETWEEN 960 AND 8192 AND client_height BETWEEN 640 AND 8192 AND dpi BETWEEN 48 AND 768)))",
+)];
 
 pub(crate) fn configure(connection: &Connection) -> Result<(), StorageError> {
     sql(
@@ -257,6 +263,12 @@ pub(crate) fn initialize(connection: &mut Connection, created: bool) -> Result<(
             }
             crate::preferences::insert_default_preferences(&txn)?;
         }
+        if version < 5 {
+            for (_, _, definition) in SCHEMA_V5 {
+                sql("migration_v5", txn.execute_batch(definition))?;
+            }
+            crate::shell_preferences::insert_default_shell_preferences(&txn)?;
+        }
         sql(
             "migration_version",
             txn.pragma_update(None, "user_version", SCHEMA_VERSION),
@@ -323,10 +335,26 @@ pub(crate) fn create_v3_fixture(connection: &mut Connection) -> Result<(), Stora
     validate_schema(&txn, 3)?;
     sql("fixture_commit", txn.commit())
 }
+#[cfg(test)]
+pub(crate) fn create_v4_fixture(connection: &mut Connection) -> Result<(), StorageError> {
+    let txn = sql("fixture_v4", connection.transaction())?;
+    create_v1(&txn)?;
+    for (_, _, definition) in SCHEMA_V2.iter().chain(SCHEMA_V3).chain(SCHEMA_V4) {
+        sql("fixture_v4_schema", txn.execute_batch(definition))?;
+    }
+    crate::preferences::insert_default_preferences(&txn)?;
+    sql(
+        "fixture_version",
+        txn.pragma_update(None, "user_version", 4),
+    )?;
+    validate_schema(&txn, 4)?;
+    sql("fixture_commit", txn.commit())
+}
 fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageError> {
     let additions = if version >= 2 { SCHEMA_V2 } else { &[] };
     let review = if version >= 3 { SCHEMA_V3 } else { &[] };
     let layout = if version >= 4 { SCHEMA_V4 } else { &[] };
+    let shell = if version >= 5 { SCHEMA_V5 } else { &[] };
     let mut statement = sql(
         "schema_read",
         connection.prepare(
@@ -351,6 +379,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
             .chain(additions.iter())
             .chain(review.iter())
             .chain(layout.iter())
+            .chain(shell.iter())
             .any(|(expected_kind, expected_name, expected_definition)| {
                 kind == *expected_kind
                     && name == *expected_name
@@ -361,7 +390,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
         }
         found += 1;
     }
-    if found != SCHEMA_V1.len() + additions.len() + review.len() + layout.len() {
+    if found != SCHEMA_V1.len() + additions.len() + review.len() + layout.len() + shell.len() {
         return Err(StorageError::CorruptDatabase);
     }
     Ok(())
