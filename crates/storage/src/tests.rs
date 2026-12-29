@@ -4990,4 +4990,166 @@ fn quarantine_durable_manifest_receipt_gap_and_retention_are_recorded_not_execut
             .iter()
             .any(|row| row.record.manifest.id == first_copy.manifest.id && row.restore_unresolved)
     );
+
+    // D: read-only actual BackUp worklist over the durable records above,
+    // including gaps after a recorded completed copy, known no-copy outcomes,
+    // and filtered non-backup rows. No default filesystem check or replay.
+    use crate::{
+        RecoveryArtifactEvidence, RecoveryRestoreEvidence, RecoveryReviewReason as Reason,
+        RecoverySourceEvidence,
+    };
+    let mut db = db;
+    let review_id = OperationId::parse_str("00000000-0000-0000-0000-000000000001")
+        .expect("first canonical nonnil operation id");
+    let review_plan = Plan::new(
+        PlanId::new(),
+        PlanRevision::new(1).expect("rev"),
+        app.id,
+        app.scope.clone(),
+        PlanMode::DryRun,
+        time(1),
+        time(100),
+        vec![PlanStep {
+            index: 0,
+            action: PlanAction::Review,
+            target: PlanTarget::Application(app.id),
+            preconditions: vec![],
+        }],
+    )
+    .expect("read-only synthetic operation");
+    db.insert_plan(&review_plan).expect("review plan");
+    let review = OperationHeader::new(review_id, &review_plan, time(2)).expect("review header");
+    db.begin_operation(&review)
+        .expect("actual non-backup record");
+    db.transition_operation(review_id, OperationStatus::Preparing, time(3))
+        .expect("prepare");
+    db.record_intent(&StepIntent {
+        key: StepKey {
+            operation_id: review_id,
+            step_index: 0,
+            attempt: NonZeroU32::MIN,
+        },
+        recorded_at: time(4),
+    })
+    .expect("actual filtered step");
+    assert!(db.quarantine_recovery_worklist(None, 0).is_err());
+    assert!(db.quarantine_recovery_worklist(None, 101).is_err());
+    let first = db
+        .quarantine_recovery_worklist(None, 1)
+        .expect("empty filtered page can continue");
+    assert!(first.rows.is_empty());
+    assert_eq!(first.examined, 1);
+    let cursor = first
+        .next
+        .expect("actual continuation over examined record");
+    assert_eq!(cursor.operation_id, review_id);
+    // Real appended outcome changes the consistent page stamp.
+    db.record_outcome(&StepOutcome {
+        key: too_large,
+        recorded_at: time(9),
+        disposition: StepDisposition::Completed {
+            change: KnownChange::Changed,
+        },
+    })
+    .expect("recorded copy changed without manifest, not an actual effect");
+    assert!(matches!(
+        db.quarantine_recovery_worklist(Some(cursor), 1),
+        Err(StorageError::Conflict("recovery worklist changed"))
+    ));
+    let skipped = begin(&mut db, 128, 10, None);
+    db.record_outcome(&StepOutcome {
+        key: skipped,
+        recorded_at: time(9),
+        disposition: StepDisposition::Skipped {
+            reason: SkipReason::NotConfirmed,
+        },
+    })
+    .expect("no copy recorded");
+    let mut cursor = None;
+    let mut seen = Vec::new();
+    let mut scanned = 0;
+    let mut stamp = None;
+    loop {
+        let page = db
+            .quarantine_recovery_worklist(cursor, 2)
+            .expect("actual examined keyset page");
+        assert!(page.examined <= 2);
+        assert!(stamp.is_none_or(|value| value == page.stamp));
+        stamp = Some(page.stamp);
+        scanned += page.examined;
+        for row in page.rows {
+            assert!(
+                !seen
+                    .iter()
+                    .any(|existing: &crate::RecoveryWorklistRow| existing.intent.key
+                        == row.intent.key)
+            );
+            assert_eq!(row.artifact, RecoveryArtifactEvidence::NotChecked);
+            assert_eq!(row.source, RecoverySourceEvidence::Unknown);
+            seen.push(row);
+        }
+        cursor = page.next;
+        if cursor.is_none() {
+            break;
+        }
+        assert!(scanned <= 20);
+    }
+    assert_eq!(scanned, seen.len() as u32 + 1);
+    let old = seen
+        .iter()
+        .find(|row| row.intent.key == legacy)
+        .expect("legacy actual unresolved intent");
+    assert!(old.legacy && old.outcome.is_none() && old.manifest.is_none());
+    assert!(
+        old.reasons.contains(&Reason::LegacyJournal)
+            && old.reasons.contains(&Reason::BackupOutcomeMissing)
+    );
+    let no_manifest = seen
+        .iter()
+        .find(|row| row.intent.key == too_large)
+        .expect("recorded completed copy proof gap");
+    assert!(!no_manifest.legacy && no_manifest.manifest.is_none());
+    assert_eq!(
+        no_manifest.outcome.as_ref().map(|value| value.disposition),
+        Some(StepDisposition::Completed {
+            change: KnownChange::Changed
+        })
+    );
+    assert!(
+        no_manifest
+            .reasons
+            .contains(&Reason::MissingManifestForPossibleCopy)
+    );
+    let no_copy = seen
+        .iter()
+        .find(|row| row.intent.key == skipped)
+        .expect("legitimate skipped step");
+    assert!(no_copy.manifest.is_none() && no_copy.reasons.is_empty());
+    let recorded = seen
+        .iter()
+        .find(|row| row.intent.key == key)
+        .expect("actual uncertain backup with receipt");
+    assert!(
+        recorded
+            .manifest
+            .is_some_and(|value| value.receipt_recorded)
+    );
+    assert!(
+        recorded
+            .reasons
+            .contains(&Reason::BackupOutcomeRequiresReconciliation)
+    );
+    assert!(recorded.reasons.contains(&Reason::RecordedReconciliation));
+    for id in [first_copy.manifest.id, registry_first.manifest.id] {
+        let row = seen
+            .iter()
+            .find(|row| row.manifest.is_some_and(|manifest| manifest.id == id))
+            .expect("actual separate-copy uncertainty");
+        assert_eq!(row.restore, RecoveryRestoreEvidence::Uncertain);
+        assert!(row.reasons.contains(&Reason::RestoreOutcomeUncertain));
+        assert!(
+            !row.reasons
+                .contains(&Reason::BackupOutcomeRequiresReconciliation)
+        );
+    }
 }

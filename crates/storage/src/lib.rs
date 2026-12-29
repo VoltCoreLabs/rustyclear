@@ -38,7 +38,9 @@ pub use preferences::{CatalogDensity, CatalogSortColumn, ProgramTablePreferences
 pub use quarantine::{
     QuarantineAccounting, QuarantineCatalogPage, QuarantineCursor, QuarantineDetail,
     QuarantineExpiryStatus, QuarantineGap, QuarantineGapSummary, QuarantineInspectionMaterial,
-    QuarantineListEntry,
+    QuarantineListEntry, RecoveryArtifactEvidence, RecoveryManifestEvidence,
+    RecoveryRestoreEvidence, RecoveryReviewReason, RecoverySourceEvidence, RecoveryWorklistCursor,
+    RecoveryWorklistPage, RecoveryWorklistRow, RecoveryWorklistStamp,
 };
 pub use shell_preferences::{ShellPreferences, SidebarPreference, WindowGeometry};
 

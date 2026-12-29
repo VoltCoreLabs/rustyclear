@@ -11,7 +11,7 @@ use super::{
 };
 
 /// Separate explicit consent text for checking the selected existing copy.
-/// Phase A exposes no standalone native metadata/vault query or mutation.
+/// Metadata-only inspection and byte verification are separate read-only actions.
 pub fn quarantine_verify_consent_panel(
     mode: QuarantineCheckMode,
     recorded_bytes: u64,
@@ -19,12 +19,17 @@ pub fn quarantine_verify_consent_panel(
 ) -> Div {
     let panel = section("Проверка выбранной резервной копии", palette);
     match mode {
-        QuarantineCheckMode::InspectMetadata => panel.child(notice(
-            "Отдельная проверка хранилища недоступна",
-            "В этом режиме можно просматривать записанные метаданные манифеста. Нативная сверка выбранной копии требует записанной квитанции и отдельного подтверждения проверки байтов.",
-            true,
-            palette,
-        )),
+        QuarantineCheckMode::InspectMetadata => panel
+            .child(fact("Размер по записанной квитанции", byte_label(recorded_bytes), palette))
+            .child(notice(
+                "Предлагается только проверка метаданных копии",
+                "Будут проверены наличие, физическая привязка и доступные метаданные только существующей контролируемой резервной копии выбранной записи. Содержимое копии не читается, контрольная сумма не вычисляется. Исходный объект не читается. Это не сверка байтов и не восстановление.",
+                false,
+                palette,
+            ))
+            .child(TextStyle::Caption.apply(div().whitespace_normal().text_color(palette.color(C::TextSecondary)).child(
+                "Для проверки байтов требуется отдельное явное действие. Проверка метаданных не изменяет манифест, квитанцию, резервирование или статус операции и не запускает повторные действия.",
+            ))),
         QuarantineCheckMode::VerifyBytes => panel
             .child(fact("Размер по записанной квитанции", byte_label(recorded_bytes), palette))
             .child(notice(
@@ -132,13 +137,13 @@ pub(super) fn check_panel(
     match check {
         QuarantineCheckState::NotRequested => panel.child(notice(
             "Квитанция сохранена; текущая копия не проверялась",
-            "Для сверки байтов требуется отдельное явное действие. Состояние исходника неизвестно.",
+            "Проверка метаданных и сверка байтов требуют отдельных явных действий. Состояние исходника неизвестно.",
             false,
             palette,
         )),
         QuarantineCheckState::Inspecting => panel.child(notice(
             "Проверяем допустимые метаданные выбранной копии",
-            "Результат ещё не получен. Исходный объект не читается.",
+            "Результат ещё не получен. Содержимое копии не читается, контрольная сумма не вычисляется. Исходный объект не читается.",
             false,
             palette,
         )),

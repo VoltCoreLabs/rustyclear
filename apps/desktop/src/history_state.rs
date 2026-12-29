@@ -207,6 +207,14 @@ impl HistoryView {
         self.active = true;
         self.request(HistoryQuery::List(None))
     }
+    /// Exact persisted operation selected from the recovery worklist. Do not
+    /// fabricate a history list row or infer a step outcome.
+    pub fn enter_detail(&mut self, operation: OperationId) -> HistoryRequest {
+        self.leave();
+        self.active = true;
+        self.detail_id = Some(operation);
+        self.request(HistoryQuery::Detail(operation))
+    }
     pub fn refresh(&mut self) -> Option<HistoryRequest> {
         if !self.active || self.loading() {
             return None;

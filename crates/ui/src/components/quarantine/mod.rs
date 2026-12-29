@@ -5,6 +5,7 @@
 mod detail;
 mod lifecycle;
 mod policy;
+mod recovery;
 mod registry_lifecycle;
 mod table;
 mod verification;
@@ -15,6 +16,13 @@ pub use lifecycle::{
     QuarantineRestoreCopyOutcomeData,
 };
 pub use policy::quarantine_policy_panel;
+pub use recovery::{
+    RecoveryArtifactEvidence, RecoveryFailureData, RecoveryJournalOutcome, RecoveryManifestData,
+    RecoveryRecordedChange, RecoveryRestoreEvidence, RecoveryReviewReason, RecoverySkipReason,
+    RecoverySourceEvidence, RecoveryWorklistDetailData, RecoveryWorklistRowData,
+    recovery_worklist_detail_panel, recovery_worklist_page_notice, recovery_worklist_row,
+    recovery_worklist_table,
+};
 pub use registry_lifecycle::{
     QuarantineRegistryLifecycleData, QuarantineRestoreRegistryDisposition,
     QuarantineRestoreRegistryIntentData, QuarantineRestoreRegistryOutcomeData,
