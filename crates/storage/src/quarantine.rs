@@ -24,7 +24,9 @@ use std::{
 };
 
 mod file_lifecycle;
+mod recovery_worklist;
 mod registry_lifecycle;
+pub use recovery_worklist::*;
 
 const PAGE_MAX: u32 = 100;
 const MAX_MANIFEST_RECORD: usize = 524_288;
@@ -321,15 +323,25 @@ fn manifest_binding(
     {
         return Err(StorageError::CorruptDatabase);
     }
+    validate_post_v16_backup_journal(connection, &bound, watermark)?;
+    Ok(bound)
+}
+/// Actual post-v16 BackUp phase/audit binding, shared by manifests and
+/// recovery rows with no manifest. Legacy rows never infer a phase.
+fn validate_post_v16_backup_journal(
+    connection: &Connection,
+    bound: &BoundIntent,
+    watermark: i64,
+) -> Result<(), StorageError> {
     let intent_seq = bound.audit.ok_or(StorageError::CorruptDatabase)?;
     backing_phase(
         connection,
-        manifest.step.operation_id,
+        bound.intent.key.operation_id,
         intent_seq,
         bound.intent.recorded_at,
         watermark,
     )?;
-    let (count,seq,at):(u32,Option<i64>,Option<i64>)=sql("quarantine_outcome_audit",connection.query_row("SELECT COUNT(*),MIN(sequence),MAX(recorded_at) FROM audit WHERE operation_id=?1 AND step_index=?2 AND event=3",params![manifest.step.operation_id.to_string(),manifest.step.step_index],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))))?;
+    let (count,seq,at):(u32,Option<i64>,Option<i64>)=sql("quarantine_outcome_audit",connection.query_row("SELECT COUNT(*),MIN(sequence),MAX(recorded_at) FROM audit WHERE operation_id=?1 AND step_index=?2 AND event=3",params![bound.intent.key.operation_id.to_string(),bound.intent.key.step_index],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))))?;
     if let Some(outcome) = &bound.actual_outcome {
         let seq = seq.ok_or(StorageError::CorruptDatabase)?;
         if count != 1 || seq <= intent_seq || at != Some(outcome.recorded_at.get()) {
@@ -337,7 +349,7 @@ fn manifest_binding(
         }
         backing_phase(
             connection,
-            manifest.step.operation_id,
+            bound.intent.key.operation_id,
             seq,
             outcome.recorded_at,
             watermark,
@@ -350,7 +362,7 @@ fn manifest_binding(
     } else if count != 0 {
         return Err(StorageError::CorruptDatabase);
     }
-    Ok(bound)
+    Ok(())
 }
 type ManifestRow = (String, String, String, u32, String, u32, i64, i64, Vec<u8>);
 fn read_manifest(

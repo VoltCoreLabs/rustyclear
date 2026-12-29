@@ -105,10 +105,21 @@ pub(super) enum Command {
     QuarantineRetention(u64, rustyclear_domain::QuarantineRetention),
     QuarantineQuota(u64, rustyclear_domain::QuarantineQuota),
     QuarantinePageMove(u64, bool),
-    QuarantineShowGaps(u64),
+    QuarantineShowRecovery(u64),
+    QuarantineRecoveryMove(u64, bool),
+    QuarantineRecoveryHistory(u64, rustyclear_domain::StepKey),
+    QuarantineRecoveryManifest(u64, rustyclear_domain::StepKey),
     QuarantineSavePolicy(u64),
-    QuarantineReviewVerify(u64, crate::quarantine::RecordStamp),
-    QuarantineStartVerify(u64, crate::quarantine::RecordStamp),
+    QuarantineReviewVerify(
+        u64,
+        crate::quarantine::RecordStamp,
+        crate::quarantine::CopyCheckMode,
+    ),
+    QuarantineStartVerify(
+        u64,
+        crate::quarantine::RecordStamp,
+        crate::quarantine::CopyCheckMode,
+    ),
     PortableChoose(u64, rustyclear_domain::PortableTargetKind),
     PortableCatalog(u64),
     PortableTogglePe(u64),
@@ -277,6 +288,9 @@ pub(super) struct Desktop {
     pub quarantine_page_next_focus: FocusHandle,
     pub quarantine_back_focus: FocusHandle,
     pub quarantine_verify_focus: FocusHandle,
+    pub quarantine_inspect_focus: FocusHandle,
+    pub recovery_history_focus: FocusHandle,
+    pub recovery_manifest_focus: FocusHandle,
     pub quarantine_policy_focus: FocusHandle,
     pub quarantine_gap_focus: FocusHandle,
     pub quarantine_retention_focus: [FocusHandle; 5],
@@ -523,7 +537,10 @@ impl Desktop {
             quarantine_page_prev_focus: cx.focus_handle().tab_index(7).tab_stop(true),
             quarantine_page_next_focus: cx.focus_handle().tab_index(8).tab_stop(true),
             quarantine_back_focus: cx.focus_handle().tab_index(5).tab_stop(true),
-            quarantine_verify_focus: cx.focus_handle().tab_index(6).tab_stop(true),
+            quarantine_verify_focus: cx.focus_handle().tab_index(7).tab_stop(true),
+            quarantine_inspect_focus: cx.focus_handle().tab_index(6).tab_stop(true),
+            recovery_history_focus: cx.focus_handle().tab_index(6).tab_stop(true),
+            recovery_manifest_focus: cx.focus_handle().tab_index(7).tab_stop(true),
             quarantine_retention_focus: std::array::from_fn(|i| {
                 cx.focus_handle().tab_index(6 + i as isize).tab_stop(true)
             }),
@@ -651,6 +668,50 @@ impl Desktop {
         desktop
     }
 
+    fn open_page(
+        &mut self,
+        page: Page,
+        history_operation: Option<OperationId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.quarantine.leave();
+        self.portable.leave();
+        self.rules.leave();
+        self.evidence.leave();
+        if page != self.page {
+            self.helper_diagnostics.leave();
+        }
+        if self.loaded_scope.active {
+            self.loaded_scope.leave();
+        }
+        self.review.close();
+        self.program_menu = None;
+        self.path_actions.cancel();
+        self.inventory.layout.cancel(&mut self.inventory.columns);
+        self.history.leave();
+        self.history_row_focus.clear();
+        self.history_row_subscriptions.clear();
+        self.history_copy_focus.clear();
+        self.storage.cancel_history();
+        self.page = page;
+        if page == Page::Quarantine {
+            if let Some(job) = self.quarantine.enter() {
+                self.queue_quarantine(job, window, cx);
+            }
+        } else if page == Page::Portable {
+            if let Some(job) = self.portable.enter() {
+                self.queue_portable(job, window, cx);
+            }
+        } else if page == Page::History {
+            let request = match history_operation {
+                Some(id) => self.history.enter_detail(id),
+                None => self.history.enter(),
+            };
+            self.queue_history(request, window, cx);
+        }
+    }
+
     pub(super) fn dispatch(
         &mut self,
         command: Command,
@@ -671,15 +732,18 @@ impl Desktop {
                     | Command::Refresh
                     | Command::QuarantineRefresh(_)
                     | Command::QuarantinePageMove(_, _)
-                    | Command::QuarantineShowGaps(_)
+                    | Command::QuarantineShowRecovery(_)
+                    | Command::QuarantineRecoveryMove(_, _)
+                    | Command::QuarantineRecoveryHistory(_, _)
+                    | Command::QuarantineRecoveryManifest(_, _)
                     | Command::QuarantineBack(_)
                     | Command::QuarantineCancel(_)
                     | Command::QuarantineEditPolicy(_)
                     | Command::QuarantineRetention(_, _)
                     | Command::QuarantineQuota(_, _)
                     | Command::QuarantineSavePolicy(_)
-                    | Command::QuarantineReviewVerify(_, _)
-                    | Command::QuarantineStartVerify(_, _)
+                    | Command::QuarantineReviewVerify(_, _, _)
+                    | Command::QuarantineStartVerify(_, _, _)
             )
         {
             return;
@@ -818,40 +882,7 @@ impl Desktop {
             return;
         }
         match command {
-            Command::Open(page) => {
-                self.quarantine.leave();
-                self.portable.leave();
-                self.rules.leave();
-                self.evidence.leave();
-                if page != self.page {
-                    self.helper_diagnostics.leave();
-                }
-                if self.loaded_scope.active {
-                    self.loaded_scope.leave();
-                }
-                self.review.close();
-                self.program_menu = None;
-                self.path_actions.cancel();
-                self.inventory.layout.cancel(&mut self.inventory.columns);
-                self.history.leave();
-                self.history_row_focus.clear();
-                self.history_row_subscriptions.clear();
-                self.history_copy_focus.clear();
-                self.storage.cancel_history();
-                self.page = page;
-                if page == Page::Quarantine {
-                    if let Some(job) = self.quarantine.enter() {
-                        self.queue_quarantine(job, window, cx);
-                    }
-                } else if page == Page::Portable {
-                    if let Some(job) = self.portable.enter() {
-                        self.queue_portable(job, window, cx);
-                    }
-                } else if page == Page::History {
-                    let request = self.history.enter();
-                    self.queue_history(request, window, cx);
-                }
-            }
+            Command::Open(page) => self.open_page(page, None, window, cx),
             Command::SetTheme(mode) => {
                 if self.theme != mode || !matches!(self.storage.theme, ThemeState::Saved) {
                     self.theme = mode;
@@ -1233,9 +1264,35 @@ impl Desktop {
                     self.queue_quarantine(job, window, cx);
                 }
             }
-            Command::QuarantineShowGaps(generation) => {
-                if self.page == Page::Quarantine && self.quarantine.show_gaps(generation) {
+            Command::QuarantineShowRecovery(generation) => {
+                if self.page == Page::Quarantine
+                    && let Some(job) = self.quarantine.show_recovery(generation)
+                {
                     window.focus(&self.quarantine_back_focus);
+                    self.queue_quarantine(job, window, cx);
+                }
+            }
+            Command::QuarantineRecoveryMove(generation, next) => {
+                if self.page == Page::Quarantine
+                    && let Some(job) = self.quarantine.move_recovery(generation, next)
+                {
+                    window.focus(&self.quarantine_back_focus);
+                    self.queue_quarantine(job, window, cx);
+                }
+            }
+            Command::QuarantineRecoveryHistory(generation, key) => {
+                if self.page == Page::Quarantine
+                    && let Some(operation) = self.quarantine.recovery_history(generation, key)
+                {
+                    self.open_page(Page::History, Some(operation), window, cx);
+                }
+            }
+            Command::QuarantineRecoveryManifest(generation, key) => {
+                if self.page == Page::Quarantine
+                    && let Some(job) = self.quarantine.recovery_manifest(generation, key)
+                {
+                    window.focus(&self.quarantine_back_focus);
+                    self.queue_quarantine(job, window, cx);
                 }
             }
             Command::QuarantineBack(generation) => {
@@ -1273,14 +1330,15 @@ impl Desktop {
                     self.queue_quarantine(job, window, cx);
                 }
             }
-            Command::QuarantineReviewVerify(generation, stamp) => {
-                if self.page == Page::Quarantine && self.quarantine.review_verify(generation, stamp)
+            Command::QuarantineReviewVerify(generation, stamp, mode) => {
+                if self.page == Page::Quarantine
+                    && self.quarantine.review_verify(generation, stamp, mode)
                 {
                     window.focus(&self.quarantine_back_focus);
                 }
             }
-            Command::QuarantineStartVerify(generation, stamp) => {
-                self.quarantine_start_verify(generation, stamp, window, cx)
+            Command::QuarantineStartVerify(generation, stamp, mode) => {
+                self.quarantine_start_verify(generation, stamp, mode, window, cx)
             }
             Command::PortableChoose(generation, kind) => {
                 self.portable_choose(generation, kind, window, cx)

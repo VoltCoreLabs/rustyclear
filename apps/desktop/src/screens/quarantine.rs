@@ -1,11 +1,12 @@
 //! Actual local quarantine manifest catalogue and read-only receipt check.
 //! Only a selected persisted detail may show a sanitized original locator;
 //! neither that locator nor any contents are provided to native verification.
+mod recovery;
 use super::{history::utc_label, page_title, panel};
 use crate::{
     app::{CloseDetails, Command, Desktop, ListNext, ListOpen, ListPrevious},
     evidence_scan::safe_display,
-    quarantine::{PolicyDraft, QUOTAS, QuarantinePage, RETENTIONS},
+    quarantine::{CopyCheckMode, PolicyDraft, QUOTAS, QuarantinePage, RETENTIONS},
     views::control,
 };
 use gpui::{Context, Div, ElementId, FocusHandle, SharedString, Stateful, div, prelude::*};
@@ -314,13 +315,20 @@ fn policy_data(page: &QuarantineCatalogPage) -> QuarantinePolicyData {
         recorded_backup_bytes: accounting.recorded_backup_bytes,
     }
 }
+fn ui_mode(mode: CopyCheckMode) -> QuarantineCheckMode {
+    match mode {
+        CopyCheckMode::InspectMetadata => QuarantineCheckMode::InspectMetadata,
+        CopyCheckMode::VerifyBytes => QuarantineCheckMode::VerifyBytes,
+    }
+}
 fn check_data(
     detail: &QuarantineDetail,
+    mode: CopyCheckMode,
     artifact: Artifact,
     checked_at: Option<TimestampMs>,
 ) -> QuarantineCheckData {
     QuarantineCheckData {
-        mode: QuarantineCheckMode::VerifyBytes,
+        mode: ui_mode(mode),
         assessment: match detail.entry.record.assess_artifact(Some(artifact)) {
             Assessment::NoReceiptRecorded => QuarantineRecoveryAssessment::NoReceiptRecorded,
             Assessment::RecordedReceiptNotChecked => {
@@ -400,6 +408,9 @@ pub(crate) fn quarantine(desktop: &Desktop, palette: Palette, cx: &Context<Deskt
             else if state.writing(){"Подтверждённое сохранение будущих настроек передано базе. Оно может завершиться после выхода; файлы не удаляются."}
             else{state.pending_label().unwrap_or("Выполняется локальный запрос.")}
         ))));
+    if matches!(state.page, QuarantinePage::RecoveryList) {
+        return recovery::list_screen(desktop, screen, palette, cx);
+    }
     if matches!(state.page, QuarantinePage::Catalog) {
         screen = screen.child(
             div()
@@ -413,6 +424,15 @@ pub(crate) fn quarantine(desktop: &Desktop, palette: Palette, cx: &Context<Deskt
                     enabled,
                     &desktop.quarantine_refresh_focus,
                     Command::QuarantineRefresh(generation),
+                    ui,
+                ))
+                .child(action(
+                    "quarantine-recovery",
+                    "Список сверки журнала",
+                    ButtonVariant::Secondary,
+                    enabled,
+                    &desktop.quarantine_gap_focus,
+                    Command::QuarantineShowRecovery(generation),
                     ui,
                 ))
                 .child(action(
@@ -463,9 +483,7 @@ pub(crate) fn quarantine(desktop: &Desktop, palette: Palette, cx: &Context<Deskt
         screen=screen
             .child(TextStyle::Body.apply(div().whitespace_normal().child(format!("По локальному манифесту: {} записей · {} ожидают квитанцию · {} с сохранённой проверкой · {} требуют сверки. Зарезервировано {} байт; записано в квитанциях {} байт. Это учёт, не измерение файлов на диске.",accounting.items,accounting.pending,accounting.verified,accounting.needs_reconciliation,accounting.reserved_bytes,accounting.recorded_backup_bytes))))
             .child(TextStyle::Caption.apply(div().whitespace_normal().text_color(palette.color(ColorRole::TextSecondary)).child(format!("Будущие настройки: {} · {}. Сроки в таблице по последнему чтению БД; истечение срока не запускает удаление. Показано записей на странице: {}.",retention_label(catalog.settings.retention),quota_label(catalog.settings.quota),catalog.rows.len()))))
-            .child(div().flex().flex_wrap().gap(Spacing::S8.px()).items_center()
-                .child(TextStyle::Caption.apply(div().whitespace_normal().child(format!("Проверено записей журнала для поиска пропусков: {}. Обнаружено без манифеста: {}{}.",catalog.gaps.examined,catalog.gaps.rows.len(),if catalog.gaps.truncated{" (проверка ограничена)"}else{""}))))
-                .child(action("quarantine-gap-view","Подробности сверки журнала",ButtonVariant::Secondary,enabled,&desktop.quarantine_gap_focus,Command::QuarantineShowGaps(generation),ui)));
+            .child(TextStyle::Caption.apply(div().whitespace_normal().child(format!("Ограниченная выборка шагов без манифеста: проверено {}, получено {} строк{}. Отдельный список сверки читает фактические шаги резервирования по страницам.",catalog.gaps.examined,catalog.gaps.rows.len(),if catalog.gaps.truncated{" (выборка ограничена)"}else{""}))));
         if catalog.rows.is_empty() {
             return screen.child(TextStyle::Body.apply(div().whitespace_normal().child(if catalog.accounting.items==0{"В локальном каталоге нет манифестов карантина. Это не проверка содержимого хранилища и не доказательство отсутствия незавершённых записей журнала."}else{"На этой странице нет записей. Обновите каталог или вернитесь к предыдущей странице."})));
         }
@@ -545,8 +563,10 @@ pub(crate) fn quarantine(desktop: &Desktop, palette: Palette, cx: &Context<Deskt
         "quarantine-back",
         if state.busy() {
             "Отменить запрос"
+        } else if matches!(state.page, QuarantinePage::RecoveryDetail(_)) {
+            "К списку сверки"
         } else {
-            "Назад к каталогу / записи"
+            "Назад"
         },
         ButtonVariant::Secondary,
         true,
@@ -564,15 +584,18 @@ pub(crate) fn quarantine(desktop: &Desktop, palette: Palette, cx: &Context<Deskt
                 let data = detail_data(detail);
                 let check = state
                     .observation
-                    .map(|artifact| check_data(detail, artifact, state.checked_at));
+                    .zip(state.observation_mode)
+                    .map(|(artifact, mode)| check_data(detail, mode, artifact, state.checked_at));
                 panel(palette).child(quarantine_detail_panel(&data,check.as_ref().map_or(QuarantineCheckState::NotRequested,QuarantineCheckState::Ready),palette))
-                    .child(action("quarantine-verify-review","Проверить сохранённую копию",ButtonVariant::Primary,native&&state.can_verify(stamp),&desktop.quarantine_verify_focus,Command::QuarantineReviewVerify(generation,stamp),ui))
+                    .child(div().flex().flex_wrap().gap(Spacing::S8.px())
+                        .child(action("quarantine-inspect-review","Проверить наличие и метаданные копии",ButtonVariant::Secondary,native&&state.can_verify(stamp),&desktop.quarantine_inspect_focus,Command::QuarantineReviewVerify(generation,stamp,CopyCheckMode::InspectMetadata),ui))
+                        .child(action("quarantine-verify-review","Проверить байты копии",ButtonVariant::Primary,native&&state.can_verify(stamp),&desktop.quarantine_verify_focus,Command::QuarantineReviewVerify(generation,stamp,CopyCheckMode::VerifyBytes),ui)))
                     .when(!state.can_verify(stamp),|this|this.child(TextStyle::Caption.apply(div().whitespace_normal().text_color(palette.color(ColorRole::TextSecondary)).child("Нет допустимой существующей квитанции для проверки копии. Хранилище не будет сканироваться и отсутствующая запись не создаётся."))))
             } else {
                 panel(palette).child("Сведения о выбранном манифесте ещё не получены.")
             }
         }
-        QuarantinePage::Consent(stamp) => {
+        QuarantinePage::Consent(stamp, mode) => {
             if let Some(detail) = state.detail.as_ref().filter(|detail| {
                 detail.entry.record.manifest.id == stamp.id
                     && detail.entry.record.revision == stamp.revision
@@ -581,9 +604,12 @@ pub(crate) fn quarantine(desktop: &Desktop, palette: Palette, cx: &Context<Deskt
                 // Intentionally no original locator in this confirmation panel.
                 panel(palette)
                     .child(TextStyle::BodyEmphasis.apply(div().child(format!("Запись {} · версия {} · квитанция от {}",stamp.id,stamp.revision,utc(receipt.verified_at)))))
-                    .child(quarantine_verify_consent_panel(QuarantineCheckMode::VerifyBytes,receipt.bytes,palette))
-                    .child(TextStyle::Body.apply(div().whitespace_normal().child(format!("Будет прочитано полностью только {} байт ранее учтённой копии для сравнения контрольной суммы (предельный размер 512 МиБ). Содержимое и контрольная сумма не показываются и не записываются повторно; исходный объект не открывается. Проверка не создаёт резервную копию, не разрешает восстановление или удаление и не меняет манифест. До 30 секунд кооперативно; отдельный системный вызов может длиться дольше.",receipt.bytes))))
-                    .child(action("quarantine-verify-start","Начать проверку байтов копии",ButtonVariant::Primary,native&&state.can_verify(stamp),&desktop.quarantine_verify_focus,Command::QuarantineStartVerify(generation,stamp),ui))
+                    .child(quarantine_verify_consent_panel(ui_mode(mode),receipt.bytes,palette))
+                    .child(TextStyle::Body.apply(div().whitespace_normal().child(match mode{
+                        CopyCheckMode::InspectMetadata=>format!("Будут проверены только наличие и физические метаданные точной сохранённой копии по квитанции (учтённый размер {} байт): проверка текущего владельца и ACL, физической привязки, размера и метки изменения. Байты содержимого не читаются, контрольная сумма содержимого не вычисляется и не сверяется. Совпадение метаданных не подтверждает совпадение байтов. Исходный объект не открывается; манифест не меняется. Отдельная полная проверка байтов требует отдельного согласия.",receipt.bytes),
+                        CopyCheckMode::VerifyBytes=>format!("Будет прочитано полностью только {} байт ранее учтённой копии для сравнения контрольной суммы (предельный размер 512 МиБ). Содержимое и контрольная сумма не показываются и не записываются повторно; исходный объект не открывается. Проверка не создаёт резервную копию, не разрешает восстановление или удаление и не меняет манифест. До 30 секунд кооперативно; отдельный системный вызов может длиться дольше.",receipt.bytes),
+                    })))
+                    .child(action("quarantine-verify-start",match mode{CopyCheckMode::InspectMetadata=>"Начать проверку метаданных копии",CopyCheckMode::VerifyBytes=>"Начать проверку байтов копии"},ButtonVariant::Primary,native&&state.can_verify(stamp),&desktop.quarantine_verify_focus,Command::QuarantineStartVerify(generation,stamp,mode),ui))
             } else {
                 panel(palette).child("Точная квитанция больше недоступна: обновите каталог.")
             }
@@ -591,20 +617,8 @@ pub(crate) fn quarantine(desktop: &Desktop, palette: Palette, cx: &Context<Deskt
         QuarantinePage::Policy(draft) => {
             policy_screen(desktop, draft, generation, enabled, palette, cx)
         }
-        QuarantinePage::Gaps => {
-            if let Some(catalog) = state.catalog.as_ref() {
-                let gaps = &catalog.gaps;
-                panel(palette)
-                .child(TextStyle::SectionTitle.apply(div().child("Незавершённые шаги резервного копирования без манифеста")))
-                .child(TextStyle::Body.apply(div().whitespace_normal().child(format!("Проверено {} записей журнала; получено {} строк без манифеста. {} Записанные шаги не доказывают создание или отсутствие копии; автоматически ничего не восстанавливается и не повторяется.",gaps.examined,gaps.rows.len(),if gaps.truncated{"Выборка ограничена."}else{"Это результат ограниченной проверенной выборки."}))))
-                .when(gaps.rows.is_empty(),|this|this.child(TextStyle::Caption.apply(div().child("В проверенной выборке строки без манифестов не получены."))))
-                .children(gaps.rows.iter().map(|gap|div().flex().flex_col().gap(Spacing::S4.px()).p(Spacing::S8.px()).bg(palette.color(ColorRole::SurfaceSubtle))
-                    .child(TextStyle::BodyEmphasis.apply(div().whitespace_normal().child(format!("Операция {} · индекс шага {} · версия плана {}",gap.step.operation_id,gap.step.step_index,gap.plan_revision.get()))))
-                    .child(TextStyle::Caption.apply(div().whitespace_normal().child(format!("{} · {}",utc(gap.recorded_at),if gap.legacy{"Историческая запись; точный результат неизвестен"}else{"Записанный шаг без манифеста"}))))))
-            } else {
-                panel(palette).child("Выборка журнала недоступна; обновите каталог.")
-            }
-        }
+        QuarantinePage::RecoveryDetail(key) => recovery::selected_detail(desktop, key, palette, cx),
+        QuarantinePage::RecoveryList => div(),
         QuarantinePage::Catalog => div(),
     };
     screen.child(

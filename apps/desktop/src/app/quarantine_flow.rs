@@ -1,6 +1,9 @@
 use super::{Desktop, Page};
-use crate::quarantine::{QuarantineNativeJob, QuarantinePage, QuarantineStorageJob, RecordStamp};
+use crate::quarantine::{
+    CopyCheckMode, QuarantineNativeJob, QuarantinePage, QuarantineStorageJob, RecordStamp,
+};
 use gpui::{Context, ScrollStrategy, Window};
+use rustyclear_domain::StepKey;
 
 impl Desktop {
     pub(super) fn queue_quarantine(
@@ -17,6 +20,7 @@ impl Desktop {
         &mut self,
         generation: u64,
         stamp: RecordStamp,
+        mode: CopyCheckMode,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -26,7 +30,7 @@ impl Desktop {
         {
             return;
         }
-        if let Some(job) = self.quarantine.start_verify(generation, stamp) {
+        if let Some(job) = self.quarantine.start_verify(generation, stamp, mode) {
             window.focus(&self.quarantine_back_focus);
             self.queue_quarantine(job, window, cx);
         }
@@ -91,6 +95,19 @@ impl Desktop {
             return;
         }
         let focus = match self.quarantine.page {
+            QuarantinePage::RecoveryList => {
+                if self
+                    .quarantine
+                    .recovery
+                    .page
+                    .as_ref()
+                    .is_some_and(|page| !page.rows.is_empty())
+                {
+                    &self.quarantine_list_focus
+                } else {
+                    &self.quarantine_back_focus
+                }
+            }
             QuarantinePage::Catalog => {
                 if self
                     .quarantine
@@ -129,6 +146,35 @@ impl Desktop {
             self.quarantine
                 .scroll
                 .scroll_to_item(index, ScrollStrategy::Top);
+            cx.notify();
+        }
+    }
+    pub(crate) fn recovery_inspect(
+        &mut self,
+        generation: u64,
+        key: StepKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.page == Page::Quarantine && self.quarantine.recovery_inspect(generation, key) {
+            window.focus(&self.quarantine_back_focus);
+            cx.notify();
+        }
+    }
+    pub(crate) fn recovery_step(&mut self, down: bool, cx: &mut Context<Self>) {
+        if self.page == Page::Quarantine
+            && let Some(index) = self.quarantine.recovery_step(down)
+        {
+            self.quarantine
+                .recovery
+                .scroll
+                .scroll_to_item(index, ScrollStrategy::Top);
+            cx.notify();
+        }
+    }
+    pub(crate) fn recovery_open_focused(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page == Page::Quarantine && self.quarantine.recovery_open_focused() {
+            window.focus(&self.quarantine_back_focus);
             cx.notify();
         }
     }

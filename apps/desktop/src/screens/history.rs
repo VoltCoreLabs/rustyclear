@@ -635,6 +635,18 @@ fn failure_data(
             key,
             focus: focus.clone(),
         });
+    let (kind, stage) = failure_labels(failure);
+    HistoryFailureData {
+        kind: kind.into(),
+        stage: stage.into(),
+        code,
+        copy,
+    }
+}
+
+/// Shared typed, redacted failure labels for history and the recovery
+/// worklist. Neither label decodes a native error payload or grants authority.
+pub(super) fn failure_labels(failure: OperationFailure) -> (&'static str, &'static str) {
     let kind = match failure.kind {
         FailureKind::AccessDenied => "Отказано в доступе",
         FailureKind::NotFound => "Не найдено",
@@ -658,12 +670,7 @@ fn failure_data(
         FailureStage::Verifying => "Проверка",
         FailureStage::Recovery => "Восстановление",
     };
-    HistoryFailureData {
-        kind: kind.into(),
-        stage: stage.into(),
-        code,
-        copy,
-    }
+    (kind, stage)
 }
 
 /// Unix milliseconds to an unambiguous UTC calendar label, without probing OS
