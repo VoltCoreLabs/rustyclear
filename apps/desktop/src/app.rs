@@ -16,6 +16,7 @@ use rustyclear_windows::{HostStatus, probe_host};
 
 use crate::{
     inventory::{Inventory, ScanPhase, query::Filter},
+    review::{ReviewContent, ReviewState},
     storage_worker::{StorageState, ThemeState},
     views,
 };
@@ -57,6 +58,9 @@ pub(super) enum Command {
     ClearSelection,
     ToggleCoverage,
     CycleSort,
+    StartReview,
+    RecheckReview,
+    CloseReview,
 }
 
 pub(super) struct Desktop {
@@ -69,6 +73,10 @@ pub(super) struct Desktop {
     pub probing: bool,
     pub storage: StorageState,
     pub inventory: Inventory,
+    pub review: ReviewState,
+    pub review_open_focus: FocusHandle,
+    pub review_back_focus: FocusHandle,
+    pub review_recheck_focus: FocusHandle,
     pub search: Entity<SearchInput>,
     search_palette: Palette,
     pub programs_focus: FocusHandle,
@@ -121,6 +129,10 @@ impl Desktop {
             probing: false,
             storage: StorageState::new(),
             inventory: Inventory::new(),
+            review: ReviewState::default(),
+            review_open_focus: cx.focus_handle().tab_index(17).tab_stop(true),
+            review_back_focus: cx.focus_handle().tab_index(5).tab_stop(true),
+            review_recheck_focus: cx.focus_handle().tab_index(6).tab_stop(true),
             search,
             search_palette,
             programs_focus: cx.focus_handle().tab_index(2).tab_stop(true),
@@ -184,6 +196,7 @@ impl Desktop {
     ) {
         match command {
             Command::Open(page) => {
+                self.review.close();
                 self.page = page;
                 if page == Page::History {
                     self.storage.refresh();
@@ -197,7 +210,24 @@ impl Desktop {
             }
             Command::Refresh => {
                 if self.page == Page::Programs {
-                    self.start_inventory(window, cx);
+                    if self.review.active.is_some() {
+                        let current = self.inventory.review_target();
+                        if !self.review.invalidated()
+                            && current.as_ref().is_some_and(|target| {
+                                self.review.eligible(target) && self.review.current(Some(target))
+                            })
+                        {
+                            self.start_review(true, window, cx);
+                        } else {
+                            // Explicit Refresh on an invalid preview refreshes the
+                            // actual inventory, rather than retrying stale evidence.
+                            self.review.close();
+                            window.focus(&self.refresh_focus);
+                            self.start_inventory(window, cx);
+                        }
+                    } else {
+                        self.start_inventory(window, cx);
+                    }
                 } else {
                     if self.page == Page::Overview {
                         self.refresh_host(cx);
@@ -210,7 +240,10 @@ impl Desktop {
                 self.inventory.filter(filter);
                 self.queue_query(window, cx);
             }
-            Command::ClearSelection => self.inventory.selection.clear(),
+            Command::ClearSelection => {
+                self.inventory.selection.clear();
+                self.validate_review_target();
+            }
             Command::ToggleCoverage => self.inventory.show_coverage = !self.inventory.show_coverage,
             Command::CycleSort => {
                 let sort = self.inventory.query.sort;
@@ -225,6 +258,9 @@ impl Desktop {
                 };
                 self.sort_programs(column, window, cx);
             }
+            Command::StartReview => self.start_review(false, window, cx),
+            Command::RecheckReview => self.start_review(true, window, cx),
+            Command::CloseReview => self.close_review(window, cx),
         }
         self.poll_storage(window, cx);
         cx.notify();
@@ -242,6 +278,7 @@ impl Desktop {
                 let result = view.update_in(cx, |this, window, cx| {
                     let changed = this.storage.poll(&mut this.theme);
                     this.accept_inventory_commit(window, cx);
+                    this.accept_review_result(window, cx);
                     let busy = this.storage.busy();
                     if !busy {
                         this.storage.polling = false;
@@ -275,6 +312,8 @@ impl Desktop {
         if self.inventory.busy() {
             return;
         }
+        self.review
+            .invalidate("Список программ обновляется. Прежняя проверка недействительна.");
         self.inventory.start();
         if !self.inventory.scanning() {
             return;
@@ -288,6 +327,7 @@ impl Desktop {
                     if let Some(commit) = commit {
                         this.storage.queue_inventory(commit);
                         this.accept_inventory_commit(window, cx);
+                        this.accept_review_result(window, cx);
                         this.poll_storage(window, cx);
                     }
                     if changed {
@@ -342,6 +382,7 @@ impl Desktop {
                 let applied = view.update_in(cx, |this, window, cx| {
                     if this.inventory.apply_query(revision, visible) {
                         this.inventory.query_running = false;
+                        this.validate_review_target();
                         if this.inventory.selection.inspector.is_none()
                             && this.details_focus.is_focused(window)
                         {
@@ -369,6 +410,7 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         self.inventory.row_event(id, event);
+        self.validate_review_target();
         if matches!(
             event,
             ProgramRowEvent::Details
@@ -395,6 +437,7 @@ impl Desktop {
 
     pub(crate) fn open_focused(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.inventory.open_focused();
+        self.validate_review_target();
         if self.inventory.selection.inspector.is_some() {
             window.focus(&self.details_focus);
         }
@@ -403,6 +446,7 @@ impl Desktop {
 
     pub(crate) fn close_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.inventory.selection.inspector.take().is_some() {
+            self.validate_review_target();
             window.focus(&self.table_focus);
             cx.notify();
         }
@@ -410,8 +454,98 @@ impl Desktop {
 
     pub(crate) fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.inventory.selection.inspector = None;
+        self.validate_review_target();
         cx.notify();
         window.focus(&self.search.read(cx).focus_handle(cx));
+    }
+
+    fn start_review(&mut self, recheck: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.review.loading() {
+            return;
+        }
+        let Some(target) = self.inventory.review_target() else {
+            self.review.invalidate("Выбранная запись больше не подтверждена текущим каталогом. Вернитесь к списку программ.");
+            cx.notify();
+            return;
+        };
+        if recheck && (self.review.invalidated() || !self.review.current(Some(&target))) {
+            self.review
+                .invalidate("Наблюдение устарело или изменилось. Обновите список программ.");
+            cx.notify();
+            return;
+        }
+        let Some(request) = self.review.begin(target, recheck) else {
+            cx.notify();
+            return;
+        };
+        self.storage.queue_review(request);
+        self.accept_review_result(window, cx);
+        self.poll_storage(window, cx);
+        window.focus(&self.review_back_focus);
+        cx.notify();
+    }
+
+    fn validate_review_target(&mut self) {
+        if self.review.active.is_some()
+            && !self.review.current(self.inventory.review_target().as_ref())
+        {
+            self.review.invalidate(
+                "Выбранное приложение или наблюдение изменилось. Прежняя проверка недействительна.",
+            );
+        }
+    }
+
+    fn accept_review_result(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(result) = self.storage.review_result.take() else {
+            return;
+        };
+        self.validate_review_target();
+        let sequence = result.sequence;
+        if !self.review.accept(result) {
+            return;
+        }
+        cx.notify();
+        if !self
+            .review
+            .active
+            .as_ref()
+            .is_some_and(|session| matches!(session.content, ReviewContent::Ready(_)))
+        {
+            return;
+        }
+        let timer = cx.background_executor().clone();
+        cx.spawn_in(window, async move |view, cx| {
+            loop {
+                timer.timer(Duration::from_millis(500)).await;
+                let update = view.update_in(cx, |this, _, cx| {
+                    let fresh = this.review.check_expiry(sequence);
+                    if !fresh {
+                        cx.notify();
+                    }
+                    fresh
+                });
+                if !matches!(update, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn close_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.review.close();
+        if self
+            .inventory
+            .review_target()
+            .is_some_and(|target| self.review.eligible(&target))
+        {
+            window.focus(&self.review_open_focus);
+        } else if self.inventory.inspected().is_some() {
+            window.focus(&self.details_focus);
+        } else {
+            window.focus(&self.table_focus);
+        }
+        cx.notify();
     }
 
     fn refresh_host(&mut self, cx: &mut Context<Self>) {

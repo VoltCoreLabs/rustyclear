@@ -1,6 +1,7 @@
 mod history;
 mod overview;
 mod programs;
+mod review;
 mod settings;
 
 use gpui::{Div, div, prelude::*, px};

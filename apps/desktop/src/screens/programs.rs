@@ -34,6 +34,9 @@ pub(crate) fn programs(
     palette: Palette,
     cx: &Context<Desktop>,
 ) -> Div {
+    if desktop.review.active.is_some() {
+        return super::review::review_screen(desktop, palette, cx);
+    }
     let inventory = &desktop.inventory;
     let busy = inventory.busy();
     let refresh = button(
@@ -203,10 +206,16 @@ pub(crate) fn programs(
     let details = inventory.inspected().map(|row| {
         let data = detail_data(row);
         let view = cx.weak_entity();
+        let review_ready = inventory.review_target().is_some_and(|target| desktop.review.eligible(&target));
         div()
             .key_context("RustyClearDetails")
+            .w(px(geometry::INSPECTOR_WIDTH))
+            .max_w_full()
             .min_h_0()
+            .flex_shrink_0()
             .flex()
+            .flex_col()
+            .gap(Spacing::S8.px())
             .child(program_details(
                 &data,
                 palette,
@@ -216,7 +225,16 @@ pub(crate) fn programs(
                         view.update(cx, |this, cx| this.close_details(window, cx));
                     }
                 },
-            ))
+            ).flex_1().min_h_0())
+            .child(if review_ready {
+                div().flex_shrink_0().child(control(
+                    button("preview-app", "Предварительная проверка", ButtonVariant::Secondary, ButtonState::Enabled, palette),
+                    &desktop.review_open_focus, Command::StartReview, cx,
+                ))
+                .child(TextStyle::Caption.apply(div().text_color(palette.color(ColorRole::TextSecondary)).child("Только сверка локальной записи и условий безопасности.")))
+            } else {
+                TextStyle::Caption.apply(div().flex_shrink_0().text_color(palette.color(ColorRole::TextSecondary)).child("Предварительная проверка требует свежей, сохранённой записи. Обновите список программ."))
+            })
     });
     // On small windows the inspector is a separate detail surface. The actual
     // catalog remains in state, and closing details restores focus to the list.
@@ -637,7 +655,7 @@ fn detail_data(row: &IndexedApplication) -> ProgramDetailsData {
 }
 /// Render untrusted registry/MSI metadata without hidden controls or bidi
 /// overrides, preserving exact identities and stored strings unchanged.
-fn visual_text(value: &str) -> String {
+pub(super) fn visual_text(value: &str) -> String {
     value.chars().map(|character| {
         if character.is_control() || matches!(character, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{206f}') {
             '\u{fffd}'

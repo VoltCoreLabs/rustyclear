@@ -1,0 +1,11 @@
+[package]
+name = "rustyclear-helper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+rustyclear-domain.workspace = true
+rustyclear-windows.workspace = true

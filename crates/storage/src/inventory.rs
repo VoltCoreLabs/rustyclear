@@ -51,7 +51,7 @@ impl InventorySource {
             Self::MsiUserUnmanaged => "MSI · пользователь",
         }
     }
-    fn matches(self, key: &IdentityKey) -> bool {
+    pub(crate) fn matches(self, key: &IdentityKey) -> bool {
         matches!(
             (self, key),
             (
@@ -141,11 +141,16 @@ pub struct InventoryRecord {
     pub observations: Vec<InventoryObservation>,
 }
 
+/// Opaque identifier of an actual committed scan, not authorization.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct InventoryObservationToken(pub(crate) Uuid);
+
 #[derive(Clone)]
 pub struct InventoryItem {
     pub application: Application,
     pub sources: Vec<InventorySource>,
     pub stable_id: bool,
+    pub observation: Option<InventoryObservationToken>,
 }
 
 pub struct InventoryCommit {
@@ -165,6 +170,7 @@ impl InventoryRecord {
             application: self.application.clone(),
             sources,
             stable_id: false,
+            observation: None,
         }
     }
 
@@ -261,7 +267,8 @@ impl Store {
             .and_then(|duration| i64::try_from(duration.as_millis()).ok())
             .and_then(|value| TimestampMs::new(value).ok())
             .ok_or(StorageError::InvalidRecord("scan time"))?;
-        let scan = Uuid::new_v4().to_string();
+        let observation = InventoryObservationToken(Uuid::new_v4());
+        let scan = observation.0.to_string();
         let txn = sql(
             "inventory_begin",
             self.connection
@@ -359,6 +366,7 @@ impl Store {
                 }
             }
             item.stable_id = true;
+            item.observation = Some(observation);
             applications.push(item);
         }
         sql(

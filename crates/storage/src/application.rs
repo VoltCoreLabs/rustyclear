@@ -144,6 +144,19 @@ impl Store {
             self.connection
                 .transaction_with_behavior(TransactionBehavior::Immediate),
         )?;
+        let review_family: bool = sql(
+            "plan_review_family",
+            txn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM dry_run_reviews WHERE plan_id=?1)",
+                [plan.id().to_string()],
+                |row| row.get(0),
+            ),
+        )?;
+        if review_family {
+            return Err(StorageError::Conflict(
+                "preview family requires review binding",
+            ));
+        }
         let owner: Option<Vec<u8>> = sql(
             "plan_owner",
             txn.query_row(

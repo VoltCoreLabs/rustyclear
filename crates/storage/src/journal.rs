@@ -26,6 +26,17 @@ impl Store {
             self.connection
                 .transaction_with_behavior(TransactionBehavior::Immediate),
         )?;
+        let review_only: bool = sql(
+            "operation_review_only",
+            txn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM dry_run_reviews WHERE plan_id=?1)",
+                [header.plan_id().to_string()],
+                |row| row.get(0),
+            ),
+        )?;
+        if review_only {
+            return Err(StorageError::Conflict("preview is review only"));
+        }
         let plan = read_plan(&txn, header.plan_id(), header.plan_revision())?
             .ok_or(StorageError::NotFound("plan"))?;
         if OperationHeader::new(header.id(), &plan, header.created_at())

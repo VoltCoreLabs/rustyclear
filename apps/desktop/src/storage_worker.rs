@@ -3,12 +3,16 @@
 use std::{
     sync::{
         Arc,
+        atomic::Ordering,
         mpsc::{self, Receiver, SyncSender, TryRecvError},
     },
     thread,
 };
 
-use crate::inventory::{CommitRequest, CommitResult, query::IndexedApplication};
+use crate::{
+    inventory::{CommitRequest, CommitResult, query::IndexedApplication},
+    review::{ReviewCompletion, ReviewRequest},
+};
 use rustyclear_domain::ThemePreference;
 use rustyclear_storage::{StorageSnapshot, Store};
 use rustyclear_ui::theme::ThemeMode;
@@ -22,6 +26,7 @@ enum Request {
         mode: ThemePreference,
     },
     Inventory(CommitRequest),
+    Review(ReviewRequest),
 }
 
 #[derive(Clone, Copy)]
@@ -29,6 +34,7 @@ enum InFlight {
     Snapshot,
     SaveTheme,
     Inventory(u64),
+    Review(u64),
 }
 
 impl Request {
@@ -37,6 +43,7 @@ impl Request {
             Self::Snapshot => InFlight::Snapshot,
             Self::SaveTheme { .. } => InFlight::SaveTheme,
             Self::Inventory(request) => InFlight::Inventory(request.generation),
+            Self::Review(request) => InFlight::Review(request.sequence),
         }
     }
 }
@@ -48,6 +55,7 @@ enum Outcome {
         result: Result<(), String>,
     },
     Inventory(CommitResult),
+    Review(Box<ReviewCompletion>),
 }
 
 struct Worker {
@@ -94,6 +102,16 @@ impl Worker {
                                     .map_err(|error| error.to_string())
                             }),
                         }),
+                        Request::Review(request) => Outcome::Review(Box::new(ReviewCompletion {
+                            sequence: request.sequence,
+                            result: opened.and_then(|db| {
+                                if request.cancelled.load(Ordering::Acquire) {
+                                    return Err("Предварительная проверка отменена.".into());
+                                }
+                                rustyclear_engine::review::preview(db, &request.input)
+                                    .map_err(|error| error.to_string())
+                            }),
+                        })),
                     };
                     if outgoing.send(response).is_err() {
                         break;
@@ -136,6 +154,8 @@ pub(super) struct StorageState {
     in_flight: Option<InFlight>,
     inventory_queued: Option<CommitRequest>,
     pub inventory_result: Option<CommitResult>,
+    review_queued: Option<ReviewRequest>,
+    pub review_result: Option<ReviewCompletion>,
     refresh_queued: bool,
     desired_theme: Option<Request>,
     theme_generation: u64,
@@ -152,6 +172,8 @@ impl StorageState {
             in_flight: None,
             inventory_queued: None,
             inventory_result: None,
+            review_queued: None,
+            review_result: None,
             refresh_queued: false,
             desired_theme: None,
             theme_generation: 0,
@@ -190,6 +212,15 @@ impl StorageState {
             return;
         }
         self.inventory_queued = Some(request);
+        self.pump();
+    }
+
+    pub fn queue_review(&mut self, request: ReviewRequest) {
+        // Only one pending UI review is kept; an older queued preview is
+        // cancelled when its panel closes. No second SQLite connection.
+        if let Some(previous) = self.review_queued.replace(request) {
+            previous.cancelled.store(true, Ordering::Release);
+        }
         self.pump();
     }
 
@@ -243,6 +274,7 @@ impl StorageState {
                 self.read = ReadState::Error(error);
             }
             Outcome::Inventory(result) => self.inventory_result = Some(result),
+            Outcome::Review(result) => self.review_result = Some(*result),
             Outcome::Saved { generation, result } => {
                 if generation != self.theme_generation {
                     return;
@@ -269,6 +301,8 @@ impl StorageState {
             request
         } else if let Some(request) = self.inventory_queued.take() {
             Request::Inventory(request)
+        } else if let Some(request) = self.review_queued.take() {
+            Request::Review(request)
         } else if std::mem::take(&mut self.refresh_queued) {
             Request::Snapshot
         } else {
@@ -295,7 +329,8 @@ impl StorageState {
 
     fn fail_worker(&mut self) {
         self.worker = None;
-        let pending_inventory = match self.in_flight.take() {
+        let in_flight = self.in_flight.take();
+        let pending_inventory = match in_flight {
             Some(InFlight::Inventory(generation)) => Some(generation),
             _ => self
                 .inventory_queued
@@ -306,6 +341,20 @@ impl StorageState {
         if let Some(generation) = pending_inventory {
             self.inventory_result = Some(CommitResult {
                 generation,
+                result: Err(WORKER_ERROR.to_owned()),
+            });
+        }
+        let pending_review = self
+            .review_queued
+            .take()
+            .map(|request| request.sequence)
+            .or(match in_flight {
+                Some(InFlight::Review(sequence)) => Some(sequence),
+                _ => None,
+            });
+        if let Some(sequence) = pending_review {
+            self.review_result = Some(ReviewCompletion {
+                sequence,
                 result: Err(WORKER_ERROR.to_owned()),
             });
         }

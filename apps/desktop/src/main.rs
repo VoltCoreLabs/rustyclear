@@ -1,6 +1,7 @@
 mod app;
 mod inventory;
 mod navigation;
+mod review;
 mod screens;
 mod storage_worker;
 mod views;

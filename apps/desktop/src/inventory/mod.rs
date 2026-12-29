@@ -52,6 +52,7 @@ pub(crate) struct Inventory {
     pub omitted_records: u32,
     pub conflicts: u32,
     pub finished_at: Option<Instant>,
+    started_at: Option<Instant>,
     pub error: Option<String>,
     pub persisted: bool,
     pub catalog: Catalog,
@@ -82,6 +83,7 @@ impl Inventory {
             omitted_records: 0,
             conflicts: 0,
             finished_at: None,
+            started_at: None,
             error: None,
             persisted: false,
             catalog: Arc::new(Vec::new()),
@@ -115,6 +117,7 @@ impl Inventory {
             return;
         }
         self.generation = self.generation.wrapping_add(1);
+        self.started_at = Some(Instant::now());
         self.current_source = None;
         self.coverage.clear();
         self.observed = 0;
@@ -283,6 +286,25 @@ impl Inventory {
 
     pub fn row(&self, index: usize) -> Option<&IndexedApplication> {
         self.visible.get(index).and_then(|ix| self.catalog.get(*ix))
+    }
+    pub fn review_target(&self) -> Option<crate::review::ReviewTarget> {
+        if self.phase != ScanPhase::Ready || !self.persisted {
+            return None;
+        }
+        let row = self.inspected()?;
+        if !row.stable_id || !self.visible_ids.contains(&row.application.id) {
+            return None;
+        }
+        Some(crate::review::ReviewTarget {
+            catalog_generation: self.generation,
+            catalog_started_at: self.started_at?,
+            application_id: row.application.id,
+            name: row.application.name.clone(),
+            observation: row.observation?,
+            identity: row.application.identity.clone(),
+            scope: row.application.scope.clone(),
+            observed_at: row.application.observed_at,
+        })
     }
     pub fn inspected(&self) -> Option<&IndexedApplication> {
         let id = self.selection.inspector?;

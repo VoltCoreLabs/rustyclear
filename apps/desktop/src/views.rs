@@ -90,6 +90,8 @@ pub(super) fn control(
 fn status_bar(desktop: &Desktop, palette: Palette) -> Div {
     let phase = if desktop.closing_since.is_some() {
         "Сохранение перед выходом · повторное закрытие через 5 с — без гарантии"
+    } else if desktop.review.loading() {
+        "Предварительная проверка · без изменения Windows"
     } else if desktop.inventory.phase == ScanPhase::Running {
         "Обнаружение программ · только чтение"
     } else if desktop.inventory.phase == ScanPhase::Cancelling {

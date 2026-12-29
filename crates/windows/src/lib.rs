@@ -4,9 +4,13 @@
 
 mod data_path;
 pub mod discovery;
+pub mod helper;
 mod host;
 mod query_clipboard;
+pub mod security;
 mod storage_guard;
+#[cfg(windows)]
+mod token_sid;
 
 pub use host::{Architecture, HostError, HostStatus, probe_host};
 
