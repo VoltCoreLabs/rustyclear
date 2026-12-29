@@ -64,6 +64,14 @@ pub(crate) fn quarantine_base_unverified(
 ) -> Result<(PathBuf, PathBuf), DataPathError> {
     native::quarantine_base_unverified(checkpoint)
 }
+/// D-only current Profile/LocalAppData DONT_VERIFY metadata. Reuse the exact
+/// existing bounded two-folder query without probing or creating directories.
+#[cfg(windows)]
+pub(crate) fn package_family_base_unverified(
+    checkpoint: &mut impl FnMut() -> bool,
+) -> Result<(PathBuf, PathBuf), DataPathError> {
+    native::quarantine_base_unverified(checkpoint)
+}
 /// Fixed portable exclusion/own-profile roots from Known Folder metadata only.
 /// No directory creation, existence probe or remote/redirected folder traversal.
 #[cfg(windows)]

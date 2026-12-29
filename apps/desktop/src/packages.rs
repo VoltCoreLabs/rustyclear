@@ -1,6 +1,8 @@
 //! Owner-bound package inventory. No native enumeration on startup or route entry.
 mod dependencies;
+mod family_data;
 use dependencies::{DependencyFailure, DependencyRequest, DependencyResponse, DependencyView};
+use family_data::{FamilyDataFailure, FamilyDataRequest, FamilyDataResponse, FamilyDataView};
 use gpui::{ScrollHandle, UniformListScrollHandle};
 use rustyclear_domain::{
     PackageCatalogEntry, PackageCatalogSnapshot, PackageDependencyStatus, PackageDependencyTarget,
@@ -70,6 +72,8 @@ enum Stage {
     Save,
     DependencyLoad,
     DependencyInspect,
+    FamilyDataLoad,
+    FamilyDataInspect,
 }
 struct Pending {
     generation: u64,
@@ -79,6 +83,7 @@ struct Pending {
 pub(crate) struct PackageState {
     pub active: bool,
     pub dependencies: DependencyView,
+    pub family_data: FamilyDataView,
     generation: u64,
     pub page: PackagePage,
     pub snapshot: Option<PackageCatalogSnapshot>,
@@ -101,6 +106,7 @@ impl Default for PackageState {
         Self {
             active: false,
             dependencies: DependencyView::default(),
+            family_data: FamilyDataView::default(),
             generation: 0,
             page: PackagePage::List,
             snapshot: None,
@@ -124,10 +130,12 @@ enum StorageKind {
     Load,
     Save(Box<PackageScanResult>, Option<u32>, Instant),
     Dependency(DependencyRequest),
+    FamilyData(FamilyDataRequest),
 }
 enum StorageData {
     Loaded(Option<PackageCatalogSnapshot>),
     Dependency(Box<DependencyResponse>),
+    FamilyData(Box<FamilyDataResponse>),
     Saved {
         snapshot: PackageCatalogSnapshot,
         paths: HashMap<RegisteredPackageId, WindowsText>,
@@ -175,6 +183,9 @@ impl PackageStorageJob {
                 }
                 match self.kind {
                     StorageKind::Dependency(request) => Ok(StorageData::Dependency(Box::new(
+                        request.run(db, &self.cancel),
+                    ))),
+                    StorageKind::FamilyData(request) => Ok(StorageData::FamilyData(Box::new(
                         request.run(db, &self.cancel),
                     ))),
                     StorageKind::Load => db
@@ -250,9 +261,12 @@ impl PackageState {
         self.pending.is_some()
     }
     pub fn writing(&self) -> bool {
-        self.pending
-            .as_ref()
-            .is_some_and(|p| matches!(p.stage, Stage::Save | Stage::DependencyInspect))
+        self.pending.as_ref().is_some_and(|p| {
+            matches!(
+                p.stage,
+                Stage::Save | Stage::DependencyInspect | Stage::FamilyDataInspect
+            )
+        })
     }
     pub fn cancel_requested(&self) -> bool {
         self.pending
@@ -264,6 +278,12 @@ impl PackageState {
             return Some("Отмена запрошена; ожидаем завершения текущего вызова.");
         }
         Some(match self.pending.as_ref()?.stage {
+            Stage::FamilyDataLoad => {
+                "Читаем сохранённый отчёт семейства; каталоги и файлы не открываются."
+            }
+            Stage::FamilyDataInspect => {
+                "Наблюдаем только выбранные категории семейства. Вызов кооперативный; другие локальные запросы могут ждать."
+            }
             Stage::DependencyLoad => {
                 "Читаем сохранённый отчёт по выбранной регистрации, без обращения к графу Windows."
             }
@@ -305,6 +325,7 @@ impl PackageState {
     }
     fn invalidate_view(&mut self) {
         self.dependencies.clear();
+        self.family_data.clear();
         self.generation = self.generation.wrapping_add(1);
         self.page = PackagePage::List;
         self.selected = None;
@@ -379,8 +400,17 @@ impl PackageState {
             .pending
             .as_ref()
             .is_some_and(|p| matches!(p.stage, Stage::DependencyLoad | Stage::DependencyInspect));
+        let family = self
+            .pending
+            .as_ref()
+            .is_some_and(|p| matches!(p.stage, Stage::FamilyDataLoad | Stage::FamilyDataInspect));
         if let Some(p) = &self.pending {
             p.cancel.store(true, Ordering::Release)
+        }
+        if family {
+            self.generation = self.generation.wrapping_add(1);
+            self.family_data.cancel(writing);
+            return;
         }
         if dependency {
             self.generation = self.generation.wrapping_add(1);
@@ -451,6 +481,30 @@ impl PackageState {
         if stage == Stage::Scan || !self.finish(completion.generation, stage) {
             return;
         }
+        if matches!(stage, Stage::FamilyDataLoad | Stage::FamilyDataInspect) {
+            match completion.result {
+                Ok(StorageData::FamilyData(response))
+                    if matches!(
+                        (stage, response.as_ref()),
+                        (Stage::FamilyDataLoad, FamilyDataResponse::Loaded { .. })
+                            | (
+                                Stage::FamilyDataInspect,
+                                FamilyDataResponse::Inspected { .. }
+                            )
+                    ) =>
+                {
+                    self.accept_family_data(*response)
+                }
+                Err(error) => self.family_data_failure(match error {
+                    StoreFailure::Owner => FamilyDataFailure::Owner,
+                    StoreFailure::Stale => FamilyDataFailure::Stale,
+                    StoreFailure::Cancelled => FamilyDataFailure::Cancelled,
+                    StoreFailure::Unavailable => FamilyDataFailure::Unavailable,
+                }),
+                _ => self.family_data_failure(FamilyDataFailure::Stale),
+            }
+            return;
+        }
         if matches!(stage, Stage::DependencyLoad | Stage::DependencyInspect) {
             match completion.result {
                 Ok(StorageData::Dependency(response))
@@ -476,7 +530,7 @@ impl PackageState {
             return;
         }
         match completion.result {
-            Ok(StorageData::Dependency(_)) => {
+            Ok(StorageData::Dependency(_) | StorageData::FamilyData(_)) => {
                 self.error = Some("Получен несогласованный ответ хранилища.");
             }
             Ok(StorageData::Loaded(snapshot)) => {
@@ -583,6 +637,7 @@ impl PackageState {
             return false;
         }
         self.dependencies.clear();
+        self.family_data.clear();
         self.selected = Some(id);
         self.page = PackagePage::Detail(id);
         self.generation = self.generation.wrapping_add(1);
@@ -621,7 +676,14 @@ impl PackageState {
         if !self.current(generation) || self.page == PackagePage::List {
             return false;
         }
-        if self.dependencies.consent {
+        if self.family_data.open {
+            if self.family_data.consent {
+                self.family_data.consent = false;
+                self.family_data.scope = rustyclear_domain::PackageDataScope::default();
+            } else {
+                self.family_data.clear();
+            }
+        } else if self.dependencies.consent {
             self.dependencies.consent = false;
         } else {
             self.dependencies.clear();
@@ -649,7 +711,10 @@ impl PackageState {
         generation: u64,
         target: PackageDependencyTarget,
     ) -> Option<PackageStorageJob> {
-        if !self.current(generation) || self.dependency_target() != Some(target) {
+        if !self.current(generation)
+            || self.family_data.open
+            || self.dependency_target() != Some(target)
+        {
             return None;
         }
         self.dependencies.loaded = false;
@@ -666,6 +731,7 @@ impl PackageState {
     }
     pub fn dependency_review(&mut self, generation: u64, target: PackageDependencyTarget) -> bool {
         if !self.current(generation)
+            || self.family_data.open
             || self.dependency_target() != Some(target)
             || !self.dependencies.loaded
             || self.dependencies.consent
@@ -685,6 +751,7 @@ impl PackageState {
         target: PackageDependencyTarget,
     ) -> Option<PackageStorageJob> {
         if !self.current(generation)
+            || self.family_data.open
             || self.dependency_target() != Some(target)
             || !self.dependencies.loaded
             || !self.dependencies.consent
@@ -1013,5 +1080,93 @@ mod tests {
         }
         assert!(state.back(state.generation()));
         assert!(state.dependency_target().is_none());
+        assert!(state.inspect(state.generation(), id));
+        let target = state.family_data_target().unwrap();
+        let load = state.family_data_open(state.generation(), target).unwrap();
+        state.accept_storage(PackageStorageCompletion {
+            generation: load.generation,
+            result: Ok(StorageData::FamilyData(Box::new(
+                FamilyDataResponse::Loaded {
+                    target,
+                    result: Ok(None),
+                },
+            ))),
+        });
+        assert!(state.family_data_review(state.generation(), target));
+        let empty = rustyclear_domain::PackageDataScope::default();
+        let before = state.generation();
+        assert!(state.family_data_start(before, target, empty).is_none());
+        assert!(state.family_data_toggle(
+            before,
+            target,
+            rustyclear_domain::PackageDataCategory::LocalState
+        ));
+        let selected = state.family_data.scope;
+        assert!(
+            selected.local_state
+                && !selected.local_cache
+                && !selected.roaming_state
+                && !selected.temp_state
+        );
+        assert!(state.family_data_start(before, target, selected).is_none());
+        assert!(
+            state
+                .family_data_start(state.generation(), target, empty)
+                .is_none()
+        );
+        let job = state
+            .family_data_start(state.generation(), target, selected)
+            .unwrap();
+        state.cancel(job.generation);
+        assert!(job.cancel.load(Ordering::Acquire));
+        state.accept_storage(PackageStorageCompletion {
+            generation: job.generation,
+            result: Ok(StorageData::FamilyData(Box::new(
+                FamilyDataResponse::Inspected {
+                    target,
+                    scope: selected,
+                    attempt: None,
+                    result: Ok(None),
+                },
+            ))),
+        });
+        assert!(!state.busy() && !state.family_data.loaded && state.family_data.report.is_none());
+        let load = state.family_data_load(state.generation(), target).unwrap();
+        state.accept_storage(PackageStorageCompletion {
+            generation: load.generation,
+            result: Ok(StorageData::FamilyData(Box::new(
+                FamilyDataResponse::Loaded {
+                    target,
+                    result: Ok(None),
+                },
+            ))),
+        });
+        assert!(state.family_data_review(state.generation(), target));
+        assert!(state.family_data.scope.is_empty());
+        assert!(state.family_data_toggle(
+            state.generation(),
+            target,
+            rustyclear_domain::PackageDataCategory::LocalState
+        ));
+        let job = state
+            .family_data_start(state.generation(), target, selected)
+            .unwrap();
+        state.accept_storage(PackageStorageCompletion {
+            generation: job.generation,
+            result: Ok(StorageData::FamilyData(Box::new(
+                FamilyDataResponse::Inspected {
+                    target,
+                    scope: selected,
+                    attempt: None,
+                    result: Ok(None),
+                },
+            ))),
+        });
+        assert!(
+            !state.family_data.current_session
+                && !state.family_data.loaded
+                && state.family_data.report.is_none()
+                && state.family_data.error.is_some()
+        );
     }
 }

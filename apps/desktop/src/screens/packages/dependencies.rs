@@ -133,6 +133,7 @@ pub(super) fn detail(
                 .child(report_data(state,report).map_or_else(||panel(palette).child("Сохранённый отчёт не относится к точному текущему снимку; перечитайте локальный каталог."),|data|package_dependency_report_panel(&data,palette))),
             None=>panel(palette).child(if deps.loaded{"Сохранённого отчёта пока нет. Это не означает отсутствие зависимостей."}else{"Сохранённый отчёт не получен или не подтверждён."}),
         })
+        .child(TextStyle::Caption.apply(div().whitespace_normal().child(if state.family_data_target().is_none(){"Наблюдение данных семейства недоступно: допустимость по сохранённым признакам пакета не подтверждена."}else if deps.invalidated{"Наблюдение данных семейства требует обновления регистрации."}else{"Данные семейства доступны в отдельной области; до явного выбора категорий файлы не читаются."})))
         .child(package_detail_panel(&detail_data(desktop,entry),palette));
     screen
         .child(
@@ -167,6 +168,17 @@ pub(super) fn detail(
                     Command::PackagesDependencyReview(generation, target),
                     ui,
                 ))
+                .when_some(state.family_data_target(), |this, target| {
+                    this.child(action(
+                        "packages-family-open",
+                        "Данные семейства",
+                        ButtonVariant::Secondary,
+                        enabled && !deps.invalidated,
+                        &desktop.package_family_open_focus,
+                        Command::PackagesFamilyOpen(generation, target),
+                        ui,
+                    ))
+                })
                 .when(state.busy() && !state.cancel_requested(), |this| {
                     this.child(action(
                         "packages-dependency-cancel",

@@ -541,6 +541,86 @@ pub(super) fn quarantine_payload(
     Ok(item)
 }
 
+/// D-only literal fixed package-family directory children. Neither a caller
+/// path nor a general relative name. The actual validated HEAD identity is
+/// the sole source of PFN spelling, no fallback to another path or spelling.
+pub(super) enum FamilyDataChild<'a> {
+    Packages,
+    Family(&'a rustyclear_domain::PackageIdentity),
+    Category(rustyclear_domain::PackageDataCategory),
+}
+#[derive(Clone, Copy)]
+pub(super) enum FamilyDataOpenError {
+    Missing,
+    Unavailable,
+    Unsafe,
+}
+/// Exact existing metadata/traverse-only child, independent held parent.
+/// Distinguish only the actual single-component NAME_NOT_FOUND, never generic
+/// denial/reparse/alias as an absent family/category. No LIST rights here.
+pub(super) fn family_data_child(
+    parent: &HeldPath,
+    child: FamilyDataChild<'_>,
+    mut checkpoint: impl FnMut() -> bool,
+) -> Result<HeldPath, FamilyDataOpenError> {
+    use FamilyDataOpenError as E;
+    use rustyclear_domain::PackageDataCategory as C;
+    let basename: &str = match child {
+        FamilyDataChild::Packages => "Packages",
+        FamilyDataChild::Family(identity) => {
+            identity.validate().map_err(|_| E::Unsafe)?;
+            &identity.family_name
+        }
+        FamilyDataChild::Category(category) => match category {
+            C::LocalState => "LocalState",
+            C::LocalCache => "LocalCache",
+            C::RoamingState => "RoamingState",
+            C::TempState => "TempState",
+        },
+    };
+    let name: Vec<_> = basename.encode_utf16().collect();
+    if !proper_component(&name) {
+        return Err(E::Unsafe);
+    }
+    if !checkpoint() {
+        return Err(E::Unavailable);
+    }
+    recheck(parent, true).ok_or(E::Unsafe)?;
+    if !checkpoint() {
+        return Err(E::Unavailable);
+    }
+    let opened = open_native_checked(
+        HANDLE(parent.file.as_raw_handle()),
+        &name,
+        false,
+        Access::Traverse,
+    );
+    if !checkpoint() {
+        return Err(E::Unavailable);
+    }
+    // Recheck the retained parent even when exact child absence was returned.
+    recheck(parent, true).ok_or(E::Unsafe)?;
+    if !checkpoint() {
+        return Err(E::Unavailable);
+    }
+    let file = opened.map_err(|failure| match failure {
+        NativeOpenFailure::Status(code) if code == STATUS_OBJECT_NAME_NOT_FOUND.0 => E::Missing,
+        NativeOpenFailure::Invalid => E::Unsafe,
+        _ => E::Unavailable,
+    })?;
+    let item = entry(parent.path.join(basename), file, true).ok_or(E::Unsafe)?;
+    if id(&item).volume_serial != id(parent).volume_serial {
+        return Err(E::Unsafe);
+    }
+    if !checkpoint() {
+        return Err(E::Unavailable);
+    }
+    recheck(parent, true).ok_or(E::Unsafe)?;
+    if !checkpoint() {
+        return Err(E::Unavailable);
+    }
+    Ok(item)
+}
 /// Portable: exact user-selected one literal file leaf, metadata-only,
 /// beneath its retained already qualified parent. Never enumerate siblings.
 pub(super) fn portable_file(

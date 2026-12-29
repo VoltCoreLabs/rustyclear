@@ -91,6 +91,16 @@ fn inspect_dacl_with_mask(
     ignore_inherit_only: bool,
     deny_mask: u32,
 ) -> Result<(), FileSecurityError> {
+    // Every existing generic/confidential policy has exactly no exception.
+    inspect_dacl_with_exception(bytes, allowed, ignore_inherit_only, deny_mask, |_, _| false)
+}
+fn inspect_dacl_with_exception(
+    bytes: &[u8],
+    allowed: impl Fn(&UserSid) -> bool,
+    ignore_inherit_only: bool,
+    deny_mask: u32,
+    exception: impl Fn(&[u8], u32) -> bool,
+) -> Result<(), FileSecurityError> {
     if bytes.len() < 8 || !matches!(bytes[0], 2 | 4) {
         return Err(FileSecurityError::UnsafeAcl);
     }
@@ -125,6 +135,7 @@ fn inspect_dacl_with_mask(
             && mask & deny_mask != 0
             && !allowed(&sid)
             && !(ignore_inherit_only && header[1] & 8 != 0)
+            && !exception(&ace[8..], mask)
         {
             return Err(FileSecurityError::UnsafeAcl);
         }
@@ -150,6 +161,7 @@ fn check_with_policy(
 #[derive(Clone, Copy)]
 enum DaclPolicy {
     WritersOnly,
+    PackageFamilyData([u8; 40]),
     ProtectedConfidential,
     #[cfg(all(windows, test))]
     InheritedConfidentialFixture,
@@ -212,7 +224,13 @@ fn check_with_descriptor_policy(
         return Err(FileSecurityError::UnsafeAcl);
     }
     let ace_bytes = &bytes[offset..offset + size];
-    if !matches!(policy, DaclPolicy::WritersOnly) {
+    if let DaclPolicy::PackageFamilyData(package_sid) = policy {
+        // Only this D-specific physical subtree policy can make the exact
+        // package SID exception. No inheritable or generic policy bypass.
+        inspect_dacl_with_exception(ace_bytes, allowed, false, MUTATING_MASK, |binary, mask| {
+            family_data_write(&package_sid, binary, mask)
+        })?;
+    } else if !matches!(policy, DaclPolicy::WritersOnly) {
         let mut control = 0u16;
         let mut revision = 0u32;
         // SAFETY: already validated owned security descriptor, initialized
@@ -240,6 +258,97 @@ fn check_with_descriptor_policy(
     Ok(actual_owner)
 }
 
+// D only: the exact binary SID derived from the actual registered package
+// family. No public constructor, raw SID output, profile creation or ACL edit.
+pub(crate) struct PackageFamilyDataSid([u8; 40]);
+fn family_sid_shape(bytes: &[u8; 40]) -> bool {
+    bytes[0] == 1
+        && bytes[1] == 8
+        && bytes[2..8] == [0, 0, 0, 0, 0, 15]
+        && bytes[8..12] == 2u32.to_le_bytes()
+}
+fn family_data_write(expected: &[u8; 40], actual: &[u8], mask: u32) -> bool {
+    // Exact SID and ordinary file data modifications only. DELETE and
+    // DELETE_CHILD are part of ordinary file modification. GENERIC_WRITE
+    // maps to ordinary file-specific write rights, never GENERIC_ALL.
+    const ORDINARY_MUTATING: u32 = 0x2 | 0x4 | 0x10 | 0x40 | 0x100 | 0x10000 | 0x4000_0000;
+    actual == expected
+        && family_sid_shape(expected)
+        && mask & !KNOWN_FILE_RIGHTS == 0
+        && mask & MUTATING_MASK & !ORDINARY_MUTATING == 0
+}
+struct DerivedFamilySid(PSID);
+impl Drop for DerivedFamilySid {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: exactly the allocation returned by the documented
+            // DeriveAppContainerSidFromAppContainerName; FreeSid, not LocalFree.
+            let _ = unsafe { windows::Win32::Security::FreeSid(self.0) };
+        }
+    }
+}
+/// Exact actual selected package-family name, after D's current registration
+/// and owner proof. The result is a private bounded binary ACL comparison key.
+/// No AppContainer profile creation, impersonation, launch or permission edit.
+pub(crate) fn derive_package_family_data_sid(
+    identity: &rustyclear_domain::PackageIdentity,
+    expected_owner: &UserSid,
+) -> Result<PackageFamilyDataSid, FileSecurityError> {
+    use windows::{
+        Win32::Security::{
+            GetLengthSid, IsValidSid, Isolation::DeriveAppContainerSidFromAppContainerName,
+        },
+        core::PCWSTR,
+    };
+    identity
+        .validate_owner(expected_owner)
+        .map_err(|_| FileSecurityError::InvalidRecord)?;
+    let name: Vec<u16> = identity.family_name.encode_utf16().chain([0]).collect();
+    // SAFETY: validated bounded literal actual PFN, NUL-terminated. Native
+    // returns allocated SID only, no profile creation or filesystem access.
+    let sid = DerivedFamilySid(
+        unsafe { DeriveAppContainerSidFromAppContainerName(PCWSTR(name.as_ptr())) }.map_err(
+            |error| FileSecurityError::Native {
+                operation: "DeriveAppContainerSidFromAppContainerName",
+                hresult: error.code().0,
+            },
+        )?,
+    );
+    // SAFETY: successful documented owned SID output; validate native SID and
+    // actual extent before copying exact SID revision/authority/subauthorities.
+    if sid.0.is_invalid()
+        || !unsafe { IsValidSid(sid.0) }.as_bool()
+        || unsafe { GetLengthSid(sid.0) } != 40
+    {
+        return Err(FileSecurityError::UnsafeAcl);
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(sid.0.0.cast::<u8>(), 40) };
+    let bytes: [u8; 40] = bytes.try_into().map_err(|_| FileSecurityError::UnsafeAcl)?;
+    if !family_sid_shape(&bytes)
+        || crate::token_sid::decode_sid(&bytes).as_ref() == Some(expected_owner)
+    {
+        return Err(FileSecurityError::UnsafeAcl);
+    }
+    Ok(PackageFamilyDataSid(bytes))
+}
+/// D-only exact package-family root/category/direct child. Actual owner must
+/// remain the current user; reject all other writer grants and any package SID
+/// WRITE_DAC/WRITE_OWNER/GENERIC_ALL grant, including inherit-only. No authority
+/// to alter ACLs or delete data; sampled metadata only.
+pub(crate) fn check_package_family_data(
+    handle: HANDLE,
+    expected_owner: &UserSid,
+    family: &PackageFamilyDataSid,
+) -> Result<(), FileSecurityError> {
+    check_with_descriptor_policy(
+        handle,
+        |sid| sid == expected_owner,
+        |sid| trusted_writer(sid, expected_owner),
+        false,
+        DaclPolicy::PackageFamilyData(family.0),
+    )
+    .map(|_| ())
+}
 /// Only for the existing fixed per-user quarantine vault/payload. Exact
 /// owner, protected DACL, and no unrelated read/list/execute/write grant.
 /// This observes confidentiality metadata; it never creates/repairs ACLs.
@@ -353,6 +462,50 @@ mod tests {
         bytes.extend(mask.to_le_bytes());
         bytes.extend(sid);
         bytes
+    }
+    #[test]
+    fn exact_family_data_writer_exception_never_changes_generic_policy() {
+        let owner = UserSid::new("S-1-5-21-1".into()).expect("synthetic owner");
+        let mut package = [0u8; 40];
+        package[..12].copy_from_slice(&[1, 8, 0, 0, 0, 0, 0, 15, 2, 0, 0, 0]);
+        package[12] = 1;
+        let mut other = package;
+        other[12] = 2;
+        let ordinary = 0x2 | 0x4 | 0x10 | 0x40 | 0x100 | 0x10000 | 0x4000_0000;
+        let inspect = |binary: &[u8], mask| {
+            inspect_dacl_with_exception(
+                &acl(0, mask, binary),
+                |sid| trusted_writer(sid, &owner),
+                false,
+                MUTATING_MASK,
+                |actual, rights| family_data_write(&package, actual, rights),
+            )
+        };
+        assert!(inspect(&package, ordinary).is_ok());
+        assert!(
+            inspect_dacl_with_policy(
+                &acl(0, ordinary, &package),
+                |sid| trusted_writer(sid, &owner),
+                false
+            )
+            .is_err()
+        );
+        assert!(inspect(&other, ordinary).is_err());
+        for forbidden in [0x40000, 0x80000, 0x1000_0000, 0x0200_0000] {
+            assert!(inspect(&package, ordinary | forbidden).is_err());
+        }
+        let mut inherited = acl(0, 0x40000, &package);
+        inherited[9] = 8;
+        assert!(
+            inspect_dacl_with_exception(
+                &inherited,
+                |sid| trusted_writer(sid, &owner),
+                false,
+                MUTATING_MASK,
+                |actual, mask| family_data_write(&package, actual, mask)
+            )
+            .is_err()
+        );
     }
     #[test]
     fn quarantine_rejects_unrelated_read_grant_not_only_write() {
