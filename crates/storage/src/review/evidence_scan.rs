@@ -2,10 +2,12 @@
 //! persistence, not an operation or a privilege authorization.
 use super::*;
 use rustyclear_domain::{
-    Candidate, Evidence, EvidenceCoverage, EvidenceDeclaredRoot, EvidenceGraphRow,
-    EvidenceObjectKind, EvidenceOwnerEdge, EvidenceRelationship, EvidenceScanId,
-    EvidenceScanResult, EvidenceScanScope, EvidenceSourceKind, MAX_EVIDENCE_COMPETING_ROOTS,
-    MAX_EVIDENCE_OBJECTS, MAX_EVIDENCE_PATH_UNITS, ObjectLocation, WindowsText,
+    Candidate, Evidence, EvidenceCoverage, EvidenceDeclaredRoot, EvidenceExecutableHint,
+    EvidenceGraphRow, EvidenceObjectKind, EvidenceOrigin, EvidenceOriginCoverage,
+    EvidenceOriginReason, EvidenceOwnerEdge, EvidenceRelationship, EvidenceScanId,
+    EvidenceScanMode, EvidenceScanResult, EvidenceScanScope, EvidenceSourceKind, EvidenceValueRead,
+    MAX_EVIDENCE_COMPETING_ROOTS, MAX_EVIDENCE_OBJECTS, MAX_EVIDENCE_PATH_UNITS, ObjectLocation,
+    RegistryHive, RegistryLinkProof, RegistryValueName, RegistryView, WindowsText,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -20,6 +22,8 @@ const GRAPH_BYTES: usize = 40 * 1024 * 1024;
 pub struct EvidencePrepareRequest {
     pub review: DryRunRequest,
     pub version: PlanVersion,
+    pub mode: EvidenceScanMode,
+    pub executable_hint: Option<EvidenceExecutableHint>,
     pub declared_install_location: Option<WindowsText>,
     pub competing_roots: Vec<EvidenceDeclaredRoot>,
 }
@@ -65,6 +69,9 @@ pub struct EvidenceScanHeader {
     pub finished_at: TimestampMs,
     pub row_count: u32,
     pub coverage: Vec<EvidenceCoverage>,
+    /// None means exact historical v8 broad-only mode; no invented origins.
+    pub mode: Option<EvidenceScanMode>,
+    pub origin_coverage: Vec<EvidenceOriginCoverage>,
 }
 pub struct EvidenceScanPage {
     pub header: EvidenceScanHeader,
@@ -137,6 +144,93 @@ pub fn evidence_path_contains(
         .map_err(|_| StorageError::InvalidRecord("evidence child"))?;
     Ok(compare_text(&root, &prefix)? == Ordering::Equal)
 }
+/// Lexical expected App Paths key only; native still must establish a current
+/// actual executable FileID and literal registry reference under held root.
+pub fn evidence_app_paths_key(hint: &EvidenceExecutableHint) -> Result<WindowsText, StorageError> {
+    let path =
+        dos_path(&hint.path).ok_or(StorageError::InvalidRecord("evidence executable path"))?;
+    let leaf = path
+        .rsplit(|unit| *unit == u16::from(b'\\'))
+        .next()
+        .ok_or(StorageError::InvalidRecord("evidence executable leaf"))?;
+    let suffix = WindowsText::new(".exe".encode_utf16().collect())
+        .map_err(|_| StorageError::CorruptDatabase)?;
+    if leaf.len() <= 4
+        || leaf.len() > 255
+        || compare_text(
+            &WindowsText::new(leaf[leaf.len() - 4..].to_vec())
+                .map_err(|_| StorageError::InvalidRecord("evidence executable leaf"))?,
+            &suffix,
+        )? != Ordering::Equal
+    {
+        return Err(StorageError::InvalidRecord("evidence executable leaf"));
+    }
+    let mut key: Vec<u16> = r"Software\Microsoft\Windows\CurrentVersion\App Paths\"
+        .encode_utf16()
+        .collect();
+    key.extend_from_slice(leaf);
+    WindowsText::new(key).map_err(|_| StorageError::InvalidRecord("evidence app paths key"))
+}
+#[derive(Deserialize)]
+struct SourceExecutableProjection {
+    executable_source: Option<crate::ExecutableOrigin>,
+}
+fn current_executable_provenance(
+    connection: &Connection,
+    evidence: &CurrentEvidence,
+) -> Result<bool, StorageError> {
+    // F03 retains typed executable provenance but deliberately no path/FileID.
+    // The RAM hint still needs independent actual native physical proof.
+    use crate::ExecutableOrigin as O;
+    let mut statement=sql("evidence_executable_sources",connection.prepare(
+        "SELECT m.record,s.source FROM source_metadata m JOIN sources s ON s.identity=m.identity AND s.source=m.source WHERE s.identity=?1 AND s.application_id=?2 AND s.last_scan=?3 AND m.last_scan=?3 AND s.observed_at=?4 ORDER BY s.source LIMIT 8"
+    ))?;
+    let records = sql(
+        "evidence_executable_rows",
+        statement.query_map(
+            params![
+                &evidence.identity,
+                evidence.application.id.to_string(),
+                &evidence.scan,
+                evidence.observed.get()
+            ],
+            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, u8>(1)?)),
+        ),
+    )?;
+    let mut chosen = None;
+    let mut count = 0usize;
+    for record in records {
+        let (record, source) = sql("evidence_executable_row", record)?;
+        count += 1;
+        if count > 7 {
+            return Err(StorageError::CorruptDatabase);
+        }
+        if !evidence.coverage.iter().any(|entry| {
+            entry.source as u8 == source && entry.status == InventoryCoverageStatus::Complete
+        }) {
+            continue;
+        }
+        let projection: SourceExecutableProjection = decode(&record)?;
+        let Some(origin) = projection.executable_source else {
+            return Ok(false);
+        };
+        let compatible = matches!(
+            (&evidence.application.scope, origin),
+            (
+                ApplicationScope::Machine,
+                O::AppPathsMachine | O::StartMenuCommon | O::DesktopCommon
+            ) | (
+                ApplicationScope::User(_),
+                O::AppPathsCurrentUser | O::StartMenuCurrentUser | O::DesktopCurrentUser
+            )
+        );
+        if !compatible || chosen.is_some_and(|prior| prior != origin) {
+            return Ok(false);
+        }
+        chosen = Some(origin);
+    }
+    Ok(chosen.is_some())
+}
 fn current_scope(
     connection: &Connection,
     request: &EvidencePrepareRequest,
@@ -169,6 +263,9 @@ fn current_scope(
         now,
         effective,
     )?;
+    let has_executable_provenance = request.mode == EvidenceScanMode::ExpandedRegistry
+        && request.executable_hint.is_some()
+        && current_executable_provenance(connection, &evidence)?;
     let mut application = evidence.application;
     application.identity = request.review.expected_identity.clone();
     application.install_location = request.declared_install_location.clone();
@@ -248,10 +345,32 @@ fn current_scope(
         }
         competing_roots.push(root.path.clone());
     }
+    let executable_hint = if has_executable_provenance
+        && let (Some(root), Some(hint)) = (
+            application.install_location.as_ref(),
+            request.executable_hint.as_ref(),
+        )
+        && hint.identity.file_id != [0; 16]
+        && evidence_app_paths_key(hint).is_ok()
+        && evidence_path_contains(root, &hint.path)?
+    {
+        let mut excluded = false;
+        for other in &competing_roots {
+            if evidence_path_contains(other, &hint.path)? {
+                excluded = true;
+                break;
+            }
+        }
+        if excluded { None } else { Some(hint.clone()) }
+    } else {
+        None
+    };
     let scope = EvidenceScanScope {
+        mode: request.mode,
         application,
         registrations,
         competing_roots,
+        executable_hint,
     };
     scope
         .validate()
@@ -286,23 +405,53 @@ fn check_scope_row(
         | ObjectLocation::RegistryValue {
             hive, view, key, ..
         } => {
-            let mut found = false;
-            for identity in &anchor.scope.registrations {
-                if let IdentityKey::Arp {
-                    hive: expected_hive,
-                    view: expected_view,
-                    key: expected_key,
-                } = identity
-                    && hive == expected_hive
-                    && view == expected_view
-                    && compare_text(key, expected_key)? == Ordering::Equal
+            if row.registry_proof == Some(RegistryLinkProof::ExactExecutableReference) {
+                let hint = anchor
+                    .scope
+                    .executable_hint
+                    .as_ref()
+                    .ok_or(StorageError::Conflict("evidence executable anchor absent"))?;
+                let expected_hive = match &anchor.scope.application.scope {
+                    ApplicationScope::Machine => RegistryHive::Machine,
+                    ApplicationScope::User(sid) => RegistryHive::User(sid.clone()),
+                    _ => return Err(StorageError::Conflict("evidence scope")),
+                };
+                if anchor.scope.mode != EvidenceScanMode::ExpandedRegistry
+                    || !evidence_path_contains(
+                        anchor
+                            .scope
+                            .application
+                            .install_location
+                            .as_ref()
+                            .ok_or(StorageError::Conflict("evidence root absent"))?,
+                        &hint.path,
+                    )?
+                    || hive != &expected_hive
+                    || *view != RegistryView::Shared
+                    || compare_text(key, &evidence_app_paths_key(hint)?)? != Ordering::Equal
+                    || matches!(&row.candidate.object.location,ObjectLocation::RegistryValue{value,value_type,..} if *value!=RegistryValueName::Default || *value_type!=1)
                 {
-                    found = true;
-                    break;
+                    return Err(StorageError::Conflict("evidence App Paths scope"));
                 }
-            }
-            if !found {
-                return Err(StorageError::Conflict("evidence registration mismatch"));
+            } else {
+                let mut found = false;
+                for identity in &anchor.scope.registrations {
+                    if let IdentityKey::Arp {
+                        hive: expected_hive,
+                        view: expected_view,
+                        key: expected_key,
+                    } = identity
+                        && hive == expected_hive
+                        && view == expected_view
+                        && compare_text(key, expected_key)? == Ordering::Equal
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    return Err(StorageError::Conflict("evidence registration mismatch"));
+                }
             }
         }
         ObjectLocation::Native { .. } => {
@@ -457,6 +606,23 @@ impl Store {
         result
             .validate()
             .map_err(|_| StorageError::InvalidRecord("evidence scan"))?;
+        if let Some(proof) = result
+            .origin_coverage
+            .iter()
+            .find(|entry| entry.origin == EvidenceOrigin::AppPaths)
+        {
+            let refs: Vec<_> = result
+                .rows
+                .iter()
+                .filter(|row| row.origins.contains(&EvidenceOrigin::AppPaths))
+                .collect();
+            rustyclear_domain::validate_app_paths_pair(
+                &refs,
+                proof,
+                Some(&anchor.scope.application.scope),
+            )
+            .map_err(|_| StorageError::InvalidRecord("evidence app paths pair"))?;
+        }
         // Validation may take time; recheck cancellation and actual effective
         // clock before the transaction can begin, not just at queue receipt.
         check_save(anchor, cancel)?;
@@ -464,6 +630,7 @@ impl Store {
             (now, effective) = self.review_clock.now().map_err(binding_error)?;
         }
         if result.id != anchor.id
+            || result.mode != anchor.scope.mode
             || result.application_id != anchor.scope.application.id
             || result.cancelled()
             || result.started_at < anchor.prepared_at
@@ -475,6 +642,8 @@ impl Store {
         let request = EvidencePrepareRequest {
             review: anchor.request.clone(),
             version: anchor.version,
+            mode: anchor.scope.mode,
+            executable_hint: anchor.scope.executable_hint.clone(),
             declared_install_location: anchor.scope.application.install_location.clone(),
             competing_roots: anchor.declared_roots.clone(),
         };
@@ -488,6 +657,8 @@ impl Store {
         if seal != anchor.seal
             || expires != anchor.expires_at
             || scope.application != anchor.scope.application
+            || scope.mode != anchor.scope.mode
+            || scope.executable_hint != anchor.scope.executable_hint
             || scope.registrations != anchor.scope.registrations
             || scope.competing_roots != anchor.scope.competing_roots
         {
@@ -499,6 +670,26 @@ impl Store {
         let coverage = encode(&result.coverage)?;
         sql("evidence_scan_insert",txn.execute(
             "INSERT INTO evidence_scans(id,application_id,plan_id,revision,inventory_scan_id,started_at,finished_at,row_count,coverage) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![&scan_id,result.application_id.to_string(),anchor.version.id.to_string(),anchor.version.revision.get(),anchor.request.observation.0.to_string(),result.started_at.get(),result.finished_at.get(),result.rows.len() as u32,coverage]))?;
+        let mode = match result.mode {
+            EvidenceScanMode::Quick => 1,
+            EvidenceScanMode::ExpandedRegistry => 2,
+        };
+        sql(
+            "evidence_mode_insert",
+            txn.execute(
+                "INSERT INTO evidence_scan_modes(scan_id,mode) VALUES(?1,?2)",
+                params![&scan_id, mode],
+            ),
+        )?;
+        for origin in &result.origin_coverage {
+            sql(
+                "evidence_origin_coverage_insert",
+                txn.execute(
+                    "INSERT INTO evidence_origin_coverage(scan_id,origin,record) VALUES(?1,?2,?3)",
+                    params![&scan_id, origin.origin as u8, encode(origin)?],
+                ),
+            )?;
+        }
         let mut bytes = 0usize;
         for (ordinal, row) in result.rows.iter().enumerate() {
             check_save(anchor, cancel)?;
@@ -519,6 +710,17 @@ impl Store {
                 return Err(StorageError::Limit("evidence graph bytes"));
             }
             sql("evidence_object_insert",txn.execute("INSERT INTO evidence_objects(scan_id,ordinal,object_id,candidate_id,source,record) VALUES(?1,?2,?3,?4,?5,?6)",params![&scan_id,ordinal as u32,row.candidate.object.id.to_string(),row.candidate.id.to_string(),source_code(row.source),record]))?;
+            let proof = row.registry_proof.map(|proof| match proof {
+                RegistryLinkProof::SelectedRegistration => 1,
+                RegistryLinkProof::ExactExecutableReference => 2,
+            });
+            let value_read = row.value_read.map(|read| match read {
+                EvidenceValueRead::MetadataOnly => 1,
+                EvidenceValueRead::RawBytesValidated => 2,
+            });
+            for origin in &row.origins {
+                sql("evidence_object_origin_insert",txn.execute("INSERT INTO evidence_object_origins(scan_id,ordinal,origin,proof,value_read) VALUES(?1,?2,?3,?4,?5)",params![&scan_id,ordinal as u32,*origin as u8,proof,value_read]))?;
+            }
             for (index, fact) in row.candidate.evidence.iter().enumerate() {
                 let record = encode(fact)?;
                 bytes = bytes
@@ -647,7 +849,15 @@ fn read_header(
     {
         return Err(StorageError::CorruptDatabase);
     }
-    Ok(EvidenceScanHeader {
+    let (mode, origin_coverage) = read_origins_header(connection, id, row_count)?;
+    if mode.is_some() {
+        for entry in &coverage {
+            entry
+                .validate_origin_rollup(&origin_coverage)
+                .map_err(|_| StorageError::CorruptDatabase)?;
+        }
+    }
+    let header = EvidenceScanHeader {
         id,
         application_id,
         version,
@@ -655,8 +865,121 @@ fn read_header(
         finished_at,
         row_count,
         coverage,
-    })
+        mode,
+        origin_coverage,
+    };
+    if let Some(proof) = header
+        .origin_coverage
+        .iter()
+        .find(|entry| entry.origin == EvidenceOrigin::AppPaths)
+    {
+        let mut stmt=sql("evidence_app_paths_pair",connection.prepare(
+            "SELECT ordinal FROM evidence_object_origins WHERE scan_id=?1 AND origin=3 ORDER BY ordinal LIMIT 3"
+        ))?;
+        let results = sql(
+            "evidence_app_paths_ordinals",
+            stmt.query_map([id.to_string()], |row| row.get::<_, u32>(0)),
+        )?;
+        let mut rows = Vec::new();
+        for ordinal in results {
+            rows.push(read_object(
+                connection,
+                &header,
+                sql("evidence_app_paths_ordinal", ordinal)?,
+            )?);
+        }
+        let refs: Vec<_> = rows.iter().collect();
+        rustyclear_domain::validate_app_paths_pair(&refs, proof, Some(bound.plan.scope()))
+            .map_err(|_| StorageError::CorruptDatabase)?;
+    }
+    Ok(header)
 }
+fn origin_code(code: u8) -> Result<EvidenceOrigin, StorageError> {
+    EvidenceOrigin::ALL
+        .iter()
+        .copied()
+        .find(|origin| *origin as u8 == code)
+        .ok_or(StorageError::CorruptDatabase)
+}
+fn read_origins_header(
+    connection: &Connection,
+    id: EvidenceScanId,
+    row_count: u32,
+) -> Result<(Option<EvidenceScanMode>, Vec<EvidenceOriginCoverage>), StorageError> {
+    let scan = id.to_string();
+    let raw_mode: Option<u8> = sql(
+        "evidence_mode_read",
+        connection
+            .query_row(
+                "SELECT mode FROM evidence_scan_modes WHERE scan_id=?1",
+                [&scan],
+                |row| row.get(0),
+            )
+            .optional(),
+    )?;
+    let mode = match raw_mode {
+        Some(0) => None,
+        Some(1) => Some(EvidenceScanMode::Quick),
+        Some(2) => Some(EvidenceScanMode::ExpandedRegistry),
+        _ => return Err(StorageError::CorruptDatabase),
+    };
+    let mut stmt=sql("evidence_origin_header",connection.prepare("SELECT origin,record FROM evidence_origin_coverage WHERE scan_id=?1 ORDER BY origin LIMIT 14"))?;
+    let results = sql(
+        "evidence_origin_rows",
+        stmt.query_map([&scan], |row| {
+            Ok((row.get::<_, u8>(0)?, row.get::<_, Vec<u8>>(1)?))
+        }),
+    )?;
+    let mut coverage = Vec::new();
+    for result in results {
+        let (code, record) = sql("evidence_origin_row", result)?;
+        let origin = origin_code(code)?;
+        let entry: EvidenceOriginCoverage = decode(&record)?;
+        if entry.origin != origin
+            || entry.validate().is_err()
+            || entry.status == rustyclear_domain::EvidenceCoverageStatus::Cancelled
+        {
+            return Err(StorageError::CorruptDatabase);
+        }
+        let actual: u32 = sql(
+            "evidence_origin_object_count",
+            connection.query_row(
+                "SELECT COUNT(*) FROM evidence_object_origins WHERE scan_id=?1 AND origin=?2",
+                params![&scan, code],
+                |row| row.get(0),
+            ),
+        )?;
+        if actual != entry.emitted {
+            return Err(StorageError::CorruptDatabase);
+        }
+        coverage.push(entry);
+    }
+    let distinct: u32 = sql(
+        "evidence_origin_distinct_rows",
+        connection.query_row(
+            "SELECT COUNT(DISTINCT ordinal) FROM evidence_object_origins WHERE scan_id=?1",
+            [&scan],
+            |row| row.get(0),
+        ),
+    )?;
+    if let Some(mode) = mode {
+        if distinct != row_count
+            || coverage.len() != mode.origins().len()
+            || coverage.iter().zip(mode.origins()).any(|(entry, origin)| {
+                entry.origin != *origin
+                    || entry.origin == EvidenceOrigin::Environment
+                        && (entry.status != rustyclear_domain::EvidenceCoverageStatus::NotRun
+                            || entry.reason != EvidenceOriginReason::NotRequested)
+            })
+        {
+            return Err(StorageError::CorruptDatabase);
+        }
+    } else if !coverage.is_empty() || distinct != 0 {
+        return Err(StorageError::CorruptDatabase);
+    }
+    Ok((mode, coverage))
+}
+
 fn read_object(
     connection: &Connection,
     header: &EvidenceScanHeader,
@@ -712,12 +1035,59 @@ fn read_object(
             relationship,
         });
     }
+    let mut origin_rows=sql("evidence_object_origins",connection.prepare("SELECT origin,proof,value_read FROM evidence_object_origins WHERE scan_id=?1 AND ordinal=?2 ORDER BY origin LIMIT 14"))?;
+    let results = sql(
+        "evidence_object_origin_rows",
+        origin_rows.query_map(params![&scan, ordinal], |row| {
+            Ok((
+                row.get::<_, u8>(0)?,
+                row.get::<_, Option<u8>>(1)?,
+                row.get::<_, Option<u8>>(2)?,
+            ))
+        }),
+    )?;
+    let mut origins = Vec::new();
+    let mut registry_proof = None;
+    let mut value_read = None;
+    for result in results {
+        let (code, proof, read) = sql("evidence_object_origin_row", result)?;
+        let origin = origin_code(code)?;
+        let proof = match proof {
+            None => None,
+            Some(1) => Some(RegistryLinkProof::SelectedRegistration),
+            Some(2) => Some(RegistryLinkProof::ExactExecutableReference),
+            _ => return Err(StorageError::CorruptDatabase),
+        };
+        let read = match read {
+            None => None,
+            Some(1) => Some(EvidenceValueRead::MetadataOnly),
+            Some(2) => Some(EvidenceValueRead::RawBytesValidated),
+            _ => return Err(StorageError::CorruptDatabase),
+        };
+        if header
+            .mode
+            .is_none_or(|mode| !mode.origins().contains(&origin))
+            || origins.len() >= EvidenceOrigin::ALL.len()
+            || !origins.is_empty() && (registry_proof != proof || value_read != read)
+        {
+            return Err(StorageError::CorruptDatabase);
+        }
+        origins.push(origin);
+        registry_proof = proof;
+        value_read = read;
+    }
+    if header.mode.is_some() && origins.is_empty() {
+        return Err(StorageError::CorruptDatabase);
+    }
     let row = EvidenceGraphRow {
         candidate,
         kind: stored.kind,
         source: stored.source,
         link_count: stored.link_count,
         owners,
+        origins,
+        registry_proof,
+        value_read,
     };
     row.validate(header.application_id)
         .map_err(|_| StorageError::CorruptDatabase)?;

@@ -9,9 +9,10 @@ use crate::{
 use gpui::{Div, ElementId, Window, div, prelude::*, px};
 use rustyclear_domain::{
     ApplicationScope, DataCategory, EvidenceCoverage, EvidenceCoverageStatus, EvidenceGraphRow,
-    EvidenceKind, EvidenceObjectKind, EvidencePolarity, EvidenceRelationship, EvidenceSource,
-    EvidenceSourceKind, ObjectLocation, Ownership, Protection, RegistryHive, RegistryValueName,
-    RegistryView, RestoreCapability, ReviewSuggestion,
+    EvidenceKind, EvidenceObjectKind, EvidenceOrigin, EvidenceOriginCoverage, EvidenceOriginReason,
+    EvidencePolarity, EvidenceRelationship, EvidenceScanMode, EvidenceSource, EvidenceSourceKind,
+    EvidenceValueRead, ObjectLocation, Ownership, Protection, RegistryHive, RegistryLinkProof,
+    RegistryValueName, RegistryView, RestoreCapability, ReviewSuggestion,
 };
 use rustyclear_ui::{
     assets::IconName,
@@ -19,10 +20,11 @@ use rustyclear_ui::{
         ButtonState, ButtonVariant, button,
         evidence::{
             EvidenceCoverageRow, EvidenceCoverageStatus as UiCoverage, EvidenceDetailsData,
-            EvidenceFact, EvidenceOwnerEdge, EvidenceOwnership, EvidencePolarity as UiPolarity,
-            EvidenceProtection, EvidenceRelationship as UiRelationship, EvidenceRowData,
-            EvidenceScanState, evidence_coverage, evidence_details, evidence_row,
-            evidence_scan_status, evidence_table,
+            EvidenceFact, EvidenceOriginReason as UiOriginReason, EvidenceOwnerEdge,
+            EvidenceOwnership, EvidencePolarity as UiPolarity, EvidenceProtection,
+            EvidenceRelationship as UiRelationship, EvidenceRowData, EvidenceScanState,
+            evidence_coverage, evidence_details, evidence_row, evidence_scan_status,
+            evidence_table,
         },
     },
     theme::{ColorRole, Palette, Spacing, TextStyle, geometry},
@@ -61,7 +63,7 @@ pub(super) fn evidence_screen(
         let enabled = !desktop.evidence.busy() && desktop.evidence_binding().is_some();
         let start = button(
             "evidence-start",
-            "Начать чтение объектов",
+            start_label(session.scope.mode),
             ButtonVariant::Primary,
             if enabled {
                 ButtonState::Enabled
@@ -74,7 +76,7 @@ pub(super) fn evidence_screen(
             control(
                 start,
                 &desktop.evidence_start_focus,
-                Command::StartEvidence(generation),
+                Command::StartEvidence(generation, session.scope.mode),
                 cx,
             )
         } else {
@@ -163,9 +165,10 @@ pub(super) fn evidence_screen(
         )
         .child(
             TextStyle::BodyEmphasis.apply(div().whitespace_normal().child(format!(
-                "{} · {}",
+                "{} · {} · {}",
                 safe_display(&session.binding.target.name),
-                scope_label(&session.binding.target.scope)
+                scope_label(&session.binding.target.scope),
+                mode_label(session.scope.mode)
             ))),
         );
     if session.show_coverage && session.phase == EvidencePhase::Ready {
@@ -188,35 +191,34 @@ pub(super) fn evidence_screen(
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .child(evidence_coverage(
-                        &session
-                            .coverage
-                            .iter()
-                            .map(coverage_row)
-                            .collect::<Vec<_>>(),
-                        palette,
-                    )),
+                    .child(evidence_coverage(&coverage_rows(session), palette)),
             );
     }
     if narrow_detail && let Some(row) = session.inspected_row() {
         return screen.child(inspector(desktop, session, row, generation, palette, cx));
     }
-    let coverage = session
-        .coverage
-        .iter()
-        .map(coverage_row)
-        .collect::<Vec<_>>();
+    let coverage = coverage_rows(session);
     let status = match session.phase {
         EvidencePhase::Consent => EvidenceScanState::Idle,
         EvidencePhase::Preparing => EvidenceScanState::Preparing,
         EvidencePhase::Scanning => EvidenceScanState::Scanning {
-            observed: (!session.coverage.is_empty()).then(|| {
-                session
-                    .coverage
-                    .iter()
-                    .map(|row| row.observed)
-                    .fold(0u32, u32::saturating_add)
-            }),
+            observed: if !session.origin_coverage.is_empty() {
+                Some(
+                    session
+                        .origin_coverage
+                        .iter()
+                        .map(|row| row.observed)
+                        .fold(0u32, u32::saturating_add),
+                )
+            } else {
+                (!session.coverage.is_empty()).then(|| {
+                    session
+                        .coverage
+                        .iter()
+                        .map(|row| row.observed)
+                        .fold(0u32, u32::saturating_add)
+                })
+            },
         },
         EvidencePhase::Saving => EvidenceScanState::Saving,
         EvidencePhase::Ready => EvidenceScanState::Ready {
@@ -224,10 +226,20 @@ pub(super) fn evidence_screen(
                 .result
                 .as_ref()
                 .map_or(0, |result| result.rows.len()),
-            partial: session.coverage.iter().any(|row| {
-                row.status != EvidenceCoverageStatus::Complete
-                    || row.skipped != 0
-                    || row.issues != 0
+            partial: session.scope.mode.origins().iter().any(|origin| {
+                session
+                    .origin_coverage
+                    .iter()
+                    .find(|row| row.origin == *origin)
+                    .is_none_or(|row| {
+                        let intentionally_excluded = row.origin == EvidenceOrigin::Environment
+                            && row.status == EvidenceCoverageStatus::NotRun
+                            && row.reason == EvidenceOriginReason::NotRequested;
+                        !intentionally_excluded
+                            && (row.status != EvidenceCoverageStatus::Complete
+                                || row.skipped != 0
+                                || row.issues != 0)
+                    })
             }),
         },
         EvidencePhase::Cancelled if desktop.evidence.busy() => EvidenceScanState::Cancelling,
@@ -239,7 +251,7 @@ pub(super) fn evidence_screen(
     if session.phase != EvidencePhase::Ready {
         let body=div().flex().flex_col().gap(Spacing::S8.px())
             .child(evidence_scan_status(status,palette))
-            .when(session.phase==EvidencePhase::Consent,|this|this.child(scope_summary(session,palette)))
+            .when(session.phase==EvidencePhase::Consent,|this|this.child(scope_summary(desktop,session,generation,palette,cx)))
             .when(!coverage.is_empty(),|this|this.child(evidence_coverage(&coverage,palette)))
             .when_some(session.message.as_ref(),|this,message|this.child(TextStyle::Caption.apply(div().text_color(palette.color(ColorRole::TextSecondary)).child(message.clone()))))
             .when(session.phase==EvidencePhase::Saving,|this|this.child(TextStyle::Caption.apply(div().child("Объекты не изменяются. Если выйти сейчас, переданная на сохранение запись метаданных в локальную базу может завершиться."))))
@@ -428,10 +440,56 @@ pub(super) fn evidence_screen(
     )
 }
 
-fn scope_summary(session: &EvidenceSession, palette: Palette) -> Div {
-    let mut content=panel(palette).child(TextStyle::SectionTitle.apply(div().child("Область чтения и сохранение")))
-        .child(TextStyle::Body.apply(div().whitespace_normal().child("Будут проверены метаданные точной регистрации выбранного приложения и заявленного каталога установки. Для проверки области повторно читается только значение пути InstallLocation; оно не является доказательством принадлежности. Содержимое файлов, команды и данные остальных значений реестра не читаются. Другие профили, произвольные корни и диски, сетевые/съёмные тома не обходятся.")))
+fn mode_label(mode: EvidenceScanMode) -> &'static str {
+    match mode {
+        EvidenceScanMode::Quick => "Быстрая",
+        EvidenceScanMode::ExpandedRegistry => "Связи реестра (ограниченно)",
+    }
+}
+fn start_label(mode: EvidenceScanMode) -> &'static str {
+    match mode {
+        EvidenceScanMode::Quick => "Начать быструю проверку",
+        EvidenceScanMode::ExpandedRegistry => "Начать проверку связей",
+    }
+}
+fn scope_summary(
+    desktop: &Desktop,
+    session: &EvidenceSession,
+    generation: u64,
+    palette: Palette,
+    cx: &Context<Desktop>,
+) -> Div {
+    let mut content=panel(palette).child(TextStyle::SectionTitle.apply(div().child("Режим и область чтения")))
+        .child(div().flex().flex_wrap().gap(Spacing::S8.px()).children(
+            [EvidenceScanMode::Quick,EvidenceScanMode::ExpandedRegistry].into_iter().zip(&desktop.evidence_mode_focus).enumerate().map(|(index,(mode,focus))| {
+                let enabled=!desktop.evidence.busy()&&desktop.evidence_binding().is_some();
+                let button=button(["evidence-mode-quick","evidence-mode-registry"][index],mode_label(mode),
+                    if session.scope.mode==mode{ButtonVariant::Primary}else{ButtonVariant::Secondary},
+                    if enabled{ButtonState::Enabled}else{ButtonState::Disabled},palette);
+                if enabled{control(button,focus,Command::SelectEvidenceMode(generation,mode),cx)}else{button}
+            })
+        ))
+        .child(TextStyle::BodyEmphasis.apply(div().child(format!("Выбран режим: {}",mode_label(session.scope.mode)))))
+        .child(TextStyle::Body.apply(div().whitespace_normal().child("Быстрая проверка: метаданные точной регистрации выбранного приложения и заявленного каталога установки. Для подтверждения области при необходимости повторно читается только точное значение пути InstallLocation. Это не доказательство принадлежности. Содержимое файлов не читается; для прочих значений реестра берутся только имя, тип и длина. Другие профили, произвольные корни и диски, сетевые/съёмные тома не обходятся.")))
         .child(TextStyle::Body.apply(div().whitespace_normal().child("После допустимой проверки её метаданные, в том числе частичные сведения, расположения, идентификаторы, размеры и признаки связи, сохраняются в локальной базе RustyClear. Не создаётся операция, изменение Windows, резервная копия или разрешение на очистку. Переданная на сохранение запись может завершиться после выхода.")));
+    if session.scope.mode == EvidenceScanMode::ExpandedRegistry {
+        content=content.child(TextStyle::Body.apply(div().whitespace_normal().child("Дополнительно: только точная запись App Paths по имени ранее физически наблюдавшегося EXE. Для подтверждения ссылки временно читается и буквально сравнивается только её значение по умолчанию REG_SZ; никаких команд не исполняется, переменные не раскрываются, исходные значения не показываются и не сохраняются.")))
+            .child(TextStyle::Caption.apply(div().whitespace_normal().text_color(palette.color(ColorRole::TextSecondary)).child(match &session.binding.target.scope {
+                ApplicationScope::Machine => "App Paths: только HKLM выбранной машинной записи, общая проекция WOW64. Соседние записи и другие области не читаются.",
+                ApplicationScope::User(_) => "App Paths: только точный уже загруженный профиль текущего пользователя, общая проекция WOW64. Соседние записи и другие области не читаются.",
+                _ => "App Paths: собственная или машинная область не подтверждена.",
+            })))
+            .child(TextStyle::Body.apply(div().whitespace_normal().child("Run, RunOnce, Software, RegisteredCapabilities, CLSID, TypeLib, ассоциации файлов, URL-протоколы и расширения оболочки не перебираются без точного подтверждённого якоря. Environment/PATH здесь не читается и не запрашивается. Отсутствие результата не означает отсутствие ссылок. Это не полное и не глубокое сканирование реестра.")));
+        if let Some((path, _)) = &session.scope.executable_hint {
+            content=content.child(TextStyle::BodyEmphasis.apply(div().child("Наблюдавшийся EXE для точной проверки App Paths (требуется повторная проверка физического ID):")))
+                .child(TextStyle::Body.apply(div().whitespace_normal().child(safe_display(&path.display_lossy()))));
+        } else {
+            content=content.child(banner("App Paths: нет допустимого якоря",
+                if session.scope.executable_unrenderable {"Полный путь EXE нельзя безопасно показать для согласия. App Paths не будет читаться."}
+                else {"Нет точного наблюдавшегося EXE и допустимого корня. App Paths не будет читаться; остаётся ограниченная базовая проверка."},
+                IconName::Info,ColorRole::Info,ColorRole::InfoSoft,palette));
+        }
+    }
     if session.scope.competing_conflict {
         content=content.child(banner("Файловый источник отключён","Известен заявленный корень другой регистрации, чья идентичность не подтверждена сохранённым каталогом. Совместное использование исключить нельзя. Будет проверена только точная регистрация, если она доступна.",IconName::Warning,ColorRole::Warning,ColorRole::WarningSoft,palette));
     } else if session.scope.competing_overflow {
@@ -445,7 +503,7 @@ fn scope_summary(session: &EvidenceSession, palette: Palette) -> Div {
     } else {
         content=content.child(banner("Нет заявленного каталога установки","Файловый источник может быть недоступен. Будут проверены только точные доступные регистрационные сведения.",IconName::Info,ColorRole::Info,ColorRole::InfoSoft,palette));
     }
-    content.child(TextStyle::Caption.apply(div().text_color(palette.color(ColorRole::TextSecondary)).child("Нажмите «Начать чтение объектов» для согласия с этой ограниченной областью. До этого системные объекты не читаются.")))
+    content.child(TextStyle::Caption.apply(div().text_color(palette.color(ColorRole::TextSecondary)).child("Выбор режима сам по себе ничего не читает. Нажмите отдельную кнопку запуска, чтобы согласиться с показанной областью. До этого системные объекты не читаются.")))
 }
 
 fn inspector(
@@ -486,27 +544,115 @@ fn inspector(
         )
 }
 
+fn coverage_rows(session: &EvidenceSession) -> Vec<EvidenceCoverageRow> {
+    if session.origin_coverage.is_empty() {
+        session.coverage.iter().map(coverage_row).collect()
+    } else {
+        // Canonical requested-source order; missing progressive rows remain
+        // missing until the actual native event, never fabricated zero counts.
+        session
+            .scope
+            .mode
+            .origins()
+            .iter()
+            .filter_map(|origin| {
+                session
+                    .origin_coverage
+                    .iter()
+                    .find(|row| row.origin == *origin)
+            })
+            .map(origin_coverage_row)
+            .collect()
+    }
+}
+fn ui_status(status: EvidenceCoverageStatus) -> UiCoverage {
+    match status {
+        EvidenceCoverageStatus::Complete => UiCoverage::Complete,
+        EvidenceCoverageStatus::Partial => UiCoverage::Partial,
+        EvidenceCoverageStatus::Unavailable => UiCoverage::Unavailable,
+        EvidenceCoverageStatus::Cancelled => UiCoverage::Cancelled,
+        EvidenceCoverageStatus::Truncated => UiCoverage::Truncated,
+        EvidenceCoverageStatus::NotRun => UiCoverage::NotRun,
+    }
+}
 fn coverage_row(row: &EvidenceCoverage) -> EvidenceCoverageRow {
     EvidenceCoverageRow {
         source: source_label(row.source).into(),
-        status: match row.status {
-            EvidenceCoverageStatus::Complete => UiCoverage::Complete,
-            EvidenceCoverageStatus::Partial => UiCoverage::Partial,
-            EvidenceCoverageStatus::Unavailable => UiCoverage::Unavailable,
-            EvidenceCoverageStatus::Cancelled => UiCoverage::Cancelled,
-            EvidenceCoverageStatus::Truncated => UiCoverage::Truncated,
-            EvidenceCoverageStatus::NotRun => UiCoverage::NotRun,
-        },
+        status: ui_status(row.status),
         observed: row.observed,
         emitted: row.emitted,
         skipped: row.skipped,
         issues: row.issues,
+        reason: None,
+        raw_value_reads: None,
+        raw_bytes_read: None,
+    }
+}
+fn origin_coverage_row(row: &EvidenceOriginCoverage) -> EvidenceCoverageRow {
+    EvidenceCoverageRow {
+        source: origin_label(row.origin).into(),
+        status: ui_status(row.status),
+        observed: row.observed,
+        emitted: row.emitted,
+        skipped: row.skipped,
+        issues: row.issues,
+        reason: Some(match row.reason {
+            EvidenceOriginReason::Completed => UiOriginReason::Completed,
+            EvidenceOriginReason::NoMatchingReference => UiOriginReason::NoMatchingReference,
+            EvidenceOriginReason::NoExactAnchor => UiOriginReason::NoExactAnchor,
+            EvidenceOriginReason::ScopeUnavailable => UiOriginReason::ScopeUnavailable,
+            EvidenceOriginReason::ReferenceMismatch => UiOriginReason::ReferenceMismatch,
+            EvidenceOriginReason::AccessDenied => UiOriginReason::AccessDenied,
+            EvidenceOriginReason::Changed => UiOriginReason::Changed,
+            EvidenceOriginReason::Limit => UiOriginReason::Limit,
+            EvidenceOriginReason::Unsupported => UiOriginReason::Unsupported,
+            EvidenceOriginReason::Invalidated => UiOriginReason::Invalidated,
+            EvidenceOriginReason::Cancelled => UiOriginReason::Cancelled,
+            EvidenceOriginReason::NotRequested => UiOriginReason::NotRequested,
+        }),
+        raw_value_reads: Some(row.raw_value_reads),
+        raw_bytes_read: Some(row.raw_bytes_read),
     }
 }
 fn source_label(source: EvidenceSourceKind) -> &'static str {
     match source {
         EvidenceSourceKind::InstallTree => "Заявленный каталог установки",
         EvidenceSourceKind::Registration => "Точная регистрация приложения",
+    }
+}
+fn origin_label(origin: EvidenceOrigin) -> &'static str {
+    match origin {
+        EvidenceOrigin::InstallTree => "Заявленный каталог установки",
+        EvidenceOrigin::ExactRegistration => "Точная регистрация приложения",
+        EvidenceOrigin::AppPaths => "App Paths",
+        EvidenceOrigin::Run => "Run",
+        EvidenceOrigin::RunOnce => "RunOnce",
+        EvidenceOrigin::RegisteredCapabilities => "RegisteredCapabilities",
+        EvidenceOrigin::SoftwareReference => "Software · точные ссылки",
+        EvidenceOrigin::ClassClsid => "Classes / CLSID",
+        EvidenceOrigin::TypeLib => "TypeLib",
+        EvidenceOrigin::FileAssociation => "Ассоциации файлов",
+        EvidenceOrigin::UrlProtocol => "URL-протоколы",
+        EvidenceOrigin::ShellExtension => "Расширения оболочки",
+        EvidenceOrigin::Environment => "Environment / PATH",
+    }
+}
+fn graph_source_label(row: &EvidenceGraphRow) -> String {
+    let label = if row.origins.is_empty() {
+        source_label(row.source).to_owned()
+    } else {
+        row.origins
+            .iter()
+            .map(|origin| origin_label(*origin))
+            .collect::<Vec<_>>()
+            .join(" · ")
+    };
+    match row.value_read {
+        Some(EvidenceValueRead::MetadataOnly) => format!("{label}; имя, тип и длина без данных"),
+        Some(EvidenceValueRead::RawBytesValidated) => {
+            format!("{label}; точное значение проверено временно, без сохранения данных")
+        }
+        None => label,
     }
 }
 fn scope_label(scope: &ApplicationScope) -> &'static str {
@@ -710,12 +856,20 @@ fn details_data(
             } => "Физический идентификатор получен",
             ObjectLocation::File { identity: None, .. } => "Не подтверждена",
             ObjectLocation::RegistryKey { .. } | ObjectLocation::RegistryValue { .. } => {
-                "Точная регистрационная идентичность"
+                match row.registry_proof {
+                    Some(RegistryLinkProof::SelectedRegistration) => {
+                        "Точная регистрационная идентичность"
+                    }
+                    Some(RegistryLinkProof::ExactExecutableReference) => {
+                        "Точная ссылка на наблюдавшийся EXE; принадлежность не установлена"
+                    }
+                    None => "Точная принадлежность не подтверждена",
+                }
             }
             ObjectLocation::Native { .. } => "Не подтверждена",
         }
         .into(),
-        source: source_label(row.source).into(),
+        source: graph_source_label(row).into(),
         observed_at: format!("{} UTC", utc_label(object.snapshot.observed_at.get())).into(),
         link_count: row.link_count,
         restore: match row.candidate.restore {

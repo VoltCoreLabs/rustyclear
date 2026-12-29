@@ -1967,7 +1967,9 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
         schema::configure(&connection).expect("fixture config");
         connection
             .execute_batch(
-                "DROP INDEX evidence_scan_history;
+                "DROP TABLE evidence_object_origins;
+             DROP TABLE evidence_origin_coverage; DROP TABLE evidence_scan_modes;
+             DROP INDEX evidence_scan_history;
              DROP TABLE evidence_dependencies; DROP TABLE evidence_facts;
              DROP TABLE evidence_objects; DROP TABLE evidence_scans;
              PRAGMA user_version=7;",
@@ -1980,15 +1982,19 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
         .expect("v7 seal preserved");
     use rustyclear_domain::{
         Candidate, CandidateId, Confidence, DataCategory, EvidenceCoverage, EvidenceCoverageStatus,
-        EvidenceFactReason, EvidenceGraphRow, EvidenceObjectKind, EvidenceOwnerEdge,
-        EvidenceRelationship, EvidenceScanResult, EvidenceSourceKind, ObjectId, ObjectLocation,
-        ObjectRef, ObjectSnapshot, Ownership, RegistryValueName, RestoreCapability,
+        EvidenceExecutableHint, EvidenceFactReason, EvidenceGraphRow, EvidenceObjectKind,
+        EvidenceOrigin, EvidenceOriginCoverage, EvidenceOriginReason, EvidenceOwnerEdge,
+        EvidenceRelationship, EvidenceScanMode, EvidenceScanResult, EvidenceSourceKind,
+        EvidenceValueRead, FileIdentity, ObjectId, ObjectLocation, ObjectRef, ObjectSnapshot,
+        Ownership, RegistryLinkProof, RegistryValueName, RestoreCapability,
     };
     let mut scan_request = request.clone();
     scan_request.previous = Some(current);
     let prepare = crate::EvidencePrepareRequest {
         review: scan_request,
         version: current,
+        mode: EvidenceScanMode::Quick,
+        executable_hint: None,
         declared_install_location: None,
         competing_roots: vec![],
     };
@@ -2042,10 +2048,15 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
             application_id: app.id,
             relationship: EvidenceRelationship::Declared,
         }],
+        origins: vec![EvidenceOrigin::ExactRegistration],
+        registry_proof: Some(RegistryLinkProof::SelectedRegistration),
+        value_read: (kind == EvidenceObjectKind::RegistryValue)
+            .then_some(EvidenceValueRead::MetadataOnly),
     };
     let mut evidence = EvidenceScanResult {
         id: anchor.id(),
         application_id: app.id,
+        mode: EvidenceScanMode::Quick,
         started_at: time(1301),
         finished_at: time(1303),
         coverage: vec![
@@ -2064,6 +2075,30 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
                 emitted: 2,
                 skipped: 0,
                 issues: 0,
+            },
+        ],
+        origin_coverage: vec![
+            EvidenceOriginCoverage {
+                origin: EvidenceOrigin::InstallTree,
+                status: EvidenceCoverageStatus::NotRun,
+                reason: EvidenceOriginReason::ScopeUnavailable,
+                observed: 0,
+                emitted: 0,
+                skipped: 0,
+                issues: 0,
+                raw_value_reads: 0,
+                raw_bytes_read: 0,
+            },
+            EvidenceOriginCoverage {
+                origin: EvidenceOrigin::ExactRegistration,
+                status: EvidenceCoverageStatus::Complete,
+                reason: EvidenceOriginReason::Completed,
+                observed: 2,
+                emitted: 2,
+                skipped: 0,
+                issues: 0,
+                raw_value_reads: 0,
+                raw_bytes_read: 0,
             },
         ],
         rows: vec![
@@ -2118,6 +2153,275 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
     assert!(db.evidence_scan_page(evidence.id, 0, 101).is_err());
     assert!(db.snapshot().expect("metadata only").history.is_empty());
     let stored_evidence = evidence.id;
+    assert_eq!(first_page.header.mode, Some(EvidenceScanMode::Quick));
+    assert_eq!(
+        first_page.rows[0].origins,
+        vec![EvidenceOrigin::ExactRegistration]
+    );
+    // Create an exact v8 fixture with genuine stored graph records by removing
+    // only v9 sidecars from this disposable database; v9 migration must not
+    // fabricate source/proof attribution for its prior rows.
+    drop(db);
+    {
+        let connection = Connection::open(&path).expect("isolated v8 fixture");
+        schema::configure(&connection).expect("fixture config");
+        connection.execute_batch("DROP TABLE evidence_object_origins; DROP TABLE evidence_origin_coverage; DROP TABLE evidence_scan_modes; PRAGMA user_version=8;").expect("construct v8 fixture");
+    }
+    let mut db = store(&dir).expect("migrate v8 with real graph");
+    let legacy_graph = db
+        .evidence_scan_page(stored_evidence, 0, 2)
+        .expect("legacy broad-only graph");
+    assert_eq!(legacy_graph.header.mode, None);
+    assert!(legacy_graph.header.origin_coverage.is_empty());
+    assert!(legacy_graph.rows.iter().all(|row| row.origins.is_empty()
+        && row.registry_proof.is_none()
+        && row.value_read.is_none()));
+
+    // Expanded C1 exact App Paths graph fixture; no real EXE or registry read.
+    // The F03 typed source summary is produced by its actual safe serializer,
+    // with an in-memory synthetic path+FileID hint (not persisted as raw).
+    let wide =
+        |value: &str| WindowsText::new(value.encode_utf16().collect()).expect("fixture text");
+    let root = wide(r"C:\Program Files\Fixture");
+    let executable = EvidenceExecutableHint {
+        path: wide(r"C:\Program Files\Fixture\fixture.exe"),
+        identity: FileIdentity {
+            volume_serial: 1,
+            file_id: [2; 16],
+        },
+    };
+    use crate::{
+        ArchitectureOrigin, EmbeddedSignatureState, ExecutableOrigin, InventoryDetails,
+        ObservedExecutable, RegistrationField, RegistrationFieldValue, RegistrationMetadata,
+        RegistrationState,
+    };
+    let details = InventoryDetails {
+        registrations: vec![RegistrationMetadata {
+            source: InventorySource::ArpMachine64,
+            identity: app.identity.clone(),
+            fields: RegistrationField::ALL
+                .into_iter()
+                .map(|field| RegistrationFieldValue {
+                    field,
+                    state: RegistrationState::Missing,
+                })
+                .collect(),
+        }],
+        architecture_origin: Some(ArchitectureOrigin::VerifiedExecutablePe),
+        executable: Some(ObservedExecutable {
+            path: executable.path.clone(),
+            identity: executable.identity,
+            architecture: Architecture::X64,
+            signature: SignatureStatus::Unknown,
+            embedded_signature: EmbeddedSignatureState::Unknown,
+            version: None,
+            source: ExecutableOrigin::AppPathsMachine,
+        }),
+        ..Default::default()
+    };
+    let summary = crate::inventory::fixture_registration_summary(
+        &details,
+        InventorySource::ArpMachine64,
+        &app.identity,
+    )
+    .expect("actual F03 safe summary");
+    db.connection
+        .execute(
+            "INSERT INTO source_metadata(identity,source,last_scan,record) VALUES(?1,2,?2,?3)",
+            params![&raw_identity, scan.to_string(), summary],
+        )
+        .expect("synthetic current metadata");
+    let expanded = crate::EvidencePrepareRequest {
+        review: request.clone(),
+        version: current,
+        mode: EvidenceScanMode::ExpandedRegistry,
+        executable_hint: Some(executable.clone()),
+        declared_install_location: Some(root),
+        competing_roots: vec![],
+    };
+    let mut expanded = expanded;
+    expanded.review.previous = Some(current);
+    let linked_anchor = db
+        .prepare_evidence_scan_at(&expanded, time(1304))
+        .expect("expanded exact current scope");
+    assert!(linked_anchor.scope().executable_hint.is_some());
+    let app_paths_key = crate::evidence_app_paths_key(&executable).expect("expected linked key");
+    let linked_row = |kind, location, size| {
+        let mut row = row(location, kind, size);
+        row.candidate.object.snapshot.observed_at = time(1305);
+        row.candidate.confidence = Confidence::new(78).expect("score");
+        row.candidate.evidence = vec![
+            EvidenceFactReason::ExactExecutableRegistryReference.fact(time(1305)),
+            EvidenceFactReason::UnverifiedProtection.fact(time(1305)),
+            EvidenceFactReason::UnverifiedOwnership.fact(time(1305)),
+        ];
+        row.owners[0].relationship = EvidenceRelationship::Inferred;
+        row.origins = vec![EvidenceOrigin::AppPaths];
+        row.registry_proof = Some(RegistryLinkProof::ExactExecutableReference);
+        row.value_read = (kind == EvidenceObjectKind::RegistryValue)
+            .then_some(EvidenceValueRead::RawBytesValidated);
+        row
+    };
+    let key_row = linked_row(
+        EvidenceObjectKind::RegistryKey,
+        ObjectLocation::RegistryKey {
+            hive: RegistryHive::Machine,
+            view: RegistryView::Shared,
+            key: app_paths_key.clone(),
+        },
+        None,
+    );
+    let value_row = linked_row(
+        EvidenceObjectKind::RegistryValue,
+        ObjectLocation::RegistryValue {
+            hive: RegistryHive::Machine,
+            view: RegistryView::Shared,
+            key: app_paths_key.clone(),
+            value: RegistryValueName::Default,
+            value_type: 1,
+        },
+        Some(64),
+    );
+    let mut linked = EvidenceScanResult {
+        id: linked_anchor.id(),
+        application_id: app.id,
+        mode: EvidenceScanMode::ExpandedRegistry,
+        started_at: time(1304),
+        finished_at: time(1306),
+        coverage: vec![
+            EvidenceCoverage {
+                source: EvidenceSourceKind::InstallTree,
+                status: EvidenceCoverageStatus::NotRun,
+                observed: 0,
+                emitted: 0,
+                skipped: 0,
+                issues: 0,
+            },
+            EvidenceCoverage {
+                source: EvidenceSourceKind::Registration,
+                status: EvidenceCoverageStatus::Partial,
+                observed: 2,
+                emitted: 2,
+                skipped: 0,
+                issues: 0,
+            },
+        ],
+        origin_coverage: EvidenceScanMode::ExpandedRegistry
+            .origins()
+            .iter()
+            .map(|origin| {
+                let (status, reason, count, reads, bytes) = match origin {
+                    EvidenceOrigin::AppPaths => (
+                        EvidenceCoverageStatus::Complete,
+                        EvidenceOriginReason::Completed,
+                        2,
+                        2,
+                        128,
+                    ),
+                    EvidenceOrigin::InstallTree => (
+                        EvidenceCoverageStatus::NotRun,
+                        EvidenceOriginReason::ScopeUnavailable,
+                        0,
+                        0,
+                        0,
+                    ),
+                    EvidenceOrigin::Environment => (
+                        EvidenceCoverageStatus::NotRun,
+                        EvidenceOriginReason::NotRequested,
+                        0,
+                        0,
+                        0,
+                    ),
+                    _ => (
+                        EvidenceCoverageStatus::Unavailable,
+                        EvidenceOriginReason::NoExactAnchor,
+                        0,
+                        0,
+                        0,
+                    ),
+                };
+                EvidenceOriginCoverage {
+                    origin: *origin,
+                    status,
+                    reason,
+                    observed: count,
+                    emitted: count,
+                    skipped: 0,
+                    issues: 0,
+                    raw_value_reads: reads,
+                    raw_bytes_read: bytes,
+                }
+            })
+            .collect(),
+        rows: vec![key_row, value_row],
+    };
+    let mut empty_proof = linked.origin_coverage[2];
+    empty_proof.observed = 0;
+    empty_proof.emitted = 0;
+    empty_proof.raw_value_reads = 0;
+    empty_proof.raw_bytes_read = 0;
+    assert!(
+        rustyclear_domain::validate_app_paths_pair(&[], &empty_proof, Some(&app.scope)).is_err()
+    );
+    let not_run = EvidenceOriginCoverage {
+        status: EvidenceCoverageStatus::NotRun,
+        reason: EvidenceOriginReason::NotRequested,
+        ..empty_proof
+    };
+    let empty_group = EvidenceCoverage {
+        source: EvidenceSourceKind::Registration,
+        status: EvidenceCoverageStatus::Complete,
+        observed: 0,
+        emitted: 0,
+        skipped: 0,
+        issues: 0,
+    };
+    assert!(empty_group.validate_origin_rollup(&[not_run]).is_err());
+    linked.coverage[1].status = EvidenceCoverageStatus::Complete;
+    assert!(
+        db.commit_evidence_scan_at(&linked_anchor, &linked, time(1307))
+            .is_err()
+    );
+    linked.coverage[1].status = EvidenceCoverageStatus::Partial;
+    linked.origin_coverage[2].raw_value_reads = 1;
+    linked.origin_coverage[2].raw_bytes_read = 64;
+    assert!(
+        db.commit_evidence_scan_at(&linked_anchor, &linked, time(1307))
+            .is_err()
+    );
+    linked.origin_coverage[2].raw_value_reads = 2;
+    linked.origin_coverage[2].raw_bytes_read = 128;
+    let original = linked.rows[0].candidate.object.location.clone();
+    linked.rows[0].candidate.object.location = ObjectLocation::RegistryKey {
+        hive: RegistryHive::Machine,
+        view: RegistryView::View32,
+        key: app_paths_key.clone(),
+    };
+    assert!(
+        db.commit_evidence_scan_at(&linked_anchor, &linked, time(1307))
+            .is_err()
+    );
+    linked.rows[0].candidate.object.location = original;
+    assert_eq!(
+        db.commit_evidence_scan_at(&linked_anchor, &linked, time(1307))
+            .expect("exact v9 origin graph"),
+        linked.id
+    );
+    let page = db
+        .evidence_scan_page(linked.id, 0, 2)
+        .expect("actual v9 linked origins");
+    assert_eq!(page.header.mode, Some(EvidenceScanMode::ExpandedRegistry));
+    assert_eq!(page.header.origin_coverage.len(), 13);
+    assert_eq!(
+        page.rows[1].value_read,
+        Some(EvidenceValueRead::RawBytesValidated)
+    );
+    assert_eq!(page.rows[1].candidate.ownership, Ownership::Unknown);
+    assert_eq!(
+        page.rows[1].registry_proof,
+        Some(RegistryLinkProof::ExactExecutableReference)
+    );
+    let linked_evidence = linked.id;
     let stale_anchor = db
         .prepare_evidence_scan_at(&prepare, time(1304))
         .expect("prepare before refresh");
@@ -2170,6 +2474,14 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
         .expect("historical graph survives new inventory/reopen");
     assert_eq!(page.rows.len(), 2);
     assert_eq!(page.header.version, current);
+    assert_eq!(page.header.mode, None);
+    let linked_page = db
+        .evidence_scan_page(linked_evidence, 0, 2)
+        .expect("expanded graph survives reopen");
+    assert_eq!(
+        linked_page.header.mode,
+        Some(EvidenceScanMode::ExpandedRegistry)
+    );
     // Historical exact immutable bytes still readable; never a current-review claim.
     assert_eq!(
         db.load_plan(current.id, current.revision)

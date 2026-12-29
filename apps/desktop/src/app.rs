@@ -5,8 +5,8 @@ use gpui::{
     Point, Render, ScrollHandle, ScrollStrategy, Subscription, Window, actions, point, px,
 };
 use rustyclear_domain::{
-    ApplicationId, CandidateId, EvidenceDeclaredRoot, MAX_EVIDENCE_COMPETING_ROOTS,
-    MAX_EVIDENCE_PATH_UNITS, OperationId,
+    ApplicationId, CandidateId, EvidenceDeclaredRoot, EvidenceExecutableHint, EvidenceScanMode,
+    MAX_EVIDENCE_COMPETING_ROOTS, MAX_EVIDENCE_PATH_UNITS, OperationId,
 };
 use rustyclear_engine::review::ReviewComparison;
 use rustyclear_storage::{DryRunRequest, EvidencePrepareRequest, PlanVersion};
@@ -27,7 +27,7 @@ use rustyclear_windows::{HostStatus, probe_host};
 use crate::{
     evidence_scan::{
         EvidenceBinding, EvidenceFilter, EvidenceNativeJob, EvidencePhase, EvidenceScopeHint,
-        EvidenceState,
+        EvidenceState, mode_stamp_matches,
     },
     helper_diagnostics::HelperDiagnostics,
     history_state::{HistoryRequest, HistoryView},
@@ -116,7 +116,8 @@ pub(super) enum Command {
     CheckProtectedHelper(u64),
     CancelProtectedHelper(u64),
     OpenEvidence(u64),
-    StartEvidence(u64),
+    StartEvidence(u64, EvidenceScanMode),
+    SelectEvidenceMode(u64, EvidenceScanMode),
     CancelEvidence(u64),
     ResetEvidence(u64),
     BackEvidence(u64),
@@ -164,6 +165,7 @@ pub(super) struct Desktop {
     pub evidence_open_focus: FocusHandle,
     pub evidence_back_focus: FocusHandle,
     pub evidence_start_focus: FocusHandle,
+    pub evidence_mode_focus: [FocusHandle; 2],
     pub evidence_cancel_focus: FocusHandle,
     pub evidence_reset_focus: FocusHandle,
     pub evidence_filter_focus: [FocusHandle; 3],
@@ -336,7 +338,10 @@ impl Desktop {
             evidence: EvidenceState::default(),
             evidence_open_focus: cx.focus_handle().tab_index(7).tab_stop(true),
             evidence_back_focus: cx.focus_handle().tab_index(5).tab_stop(true),
-            evidence_start_focus: cx.focus_handle().tab_index(6).tab_stop(true),
+            evidence_start_focus: cx.focus_handle().tab_index(8).tab_stop(true),
+            evidence_mode_focus: std::array::from_fn(|i| {
+                cx.focus_handle().tab_index(6 + i as isize).tab_stop(true)
+            }),
             evidence_cancel_focus: cx.focus_handle().tab_index(6).tab_stop(true),
             evidence_reset_focus: cx.focus_handle().tab_index(6).tab_stop(true),
             evidence_filter_focus: std::array::from_fn(|i| {
@@ -511,7 +516,8 @@ impl Desktop {
                     | Command::ToggleSidebarGroup(_)
                     | Command::RetryShellSave
                     | Command::Refresh
-                    | Command::StartEvidence(_)
+                    | Command::StartEvidence(_, _)
+                    | Command::SelectEvidenceMode(_, _)
                     | Command::CancelEvidence(_)
                     | Command::ResetEvidence(_)
                     | Command::BackEvidence(_)
@@ -554,10 +560,7 @@ impl Desktop {
             }
             Command::Refresh => {
                 if self.evidence.active.is_some() {
-                    self.validate_evidence_target();
-                    if self.evidence.reset(self.evidence.generation()) {
-                        window.focus(&self.evidence_start_focus);
-                    }
+                    self.reset_evidence(self.evidence.generation(), window, cx);
                 } else if self.page == Page::Programs {
                     if self.review.active.is_some() {
                         let current = self.inventory.review_target();
@@ -692,18 +695,18 @@ impl Desktop {
                 }
             }
             Command::OpenEvidence(sequence) => self.open_evidence(sequence, window, cx),
-            Command::StartEvidence(generation) => self.start_evidence(generation, window, cx),
+            Command::StartEvidence(generation, mode) => {
+                self.start_evidence(generation, mode, window, cx)
+            }
+            Command::SelectEvidenceMode(generation, mode) => {
+                self.select_evidence_mode(generation, mode, window, cx)
+            }
             Command::CancelEvidence(generation) => {
                 if self.evidence.cancel(generation) {
                     window.focus(&self.evidence_back_focus);
                 }
             }
-            Command::ResetEvidence(generation) => {
-                self.validate_evidence_target();
-                if self.evidence.reset(generation) {
-                    window.focus(&self.evidence_start_focus);
-                }
-            }
+            Command::ResetEvidence(generation) => self.reset_evidence(generation, window, cx),
             Command::BackEvidence(generation) => {
                 if self.evidence.generation() == generation && self.evidence.active.is_some() {
                     self.evidence.leave();
@@ -1203,6 +1206,7 @@ impl Desktop {
     fn evidence_inputs(
         &self,
         binding: &EvidenceBinding,
+        mode: EvidenceScanMode,
     ) -> Option<(EvidencePrepareRequest, EvidenceScopeHint)> {
         let row = self.inventory.current_row(binding.target.application_id)?;
         let mut competing = Vec::new();
@@ -1252,7 +1256,36 @@ impl Desktop {
         } else {
             row.application.install_location.clone()
         };
+        // An expanded registry link uses only a physically observed F03
+        // executable, never guessed from display name or an uninstall string.
+        let executable = row
+            .details
+            .executable
+            .as_ref()
+            .filter(|exe| exe.identity.file_id != [0; 16]);
+        let executable_unrenderable = mode == EvidenceScanMode::ExpandedRegistry
+            && executable.is_some_and(|exe| {
+                String::from_utf16(exe.path.as_wide()).map_or(true, |text| {
+                    crate::evidence_scan::safe_display(&text) != text
+                })
+            });
+        let executable_hint = if mode == EvidenceScanMode::ExpandedRegistry
+            && declared_install_location.is_some()
+            && !executable_unrenderable
+        {
+            executable.map(|exe| EvidenceExecutableHint {
+                path: exe.path.clone(),
+                identity: exe.identity,
+            })
+        } else {
+            None
+        };
         let scope = EvidenceScopeHint {
+            mode,
+            executable_hint: executable_hint
+                .as_ref()
+                .map(|hint| (hint.path.clone(), hint.identity)),
+            executable_unrenderable,
             declared_path: declared_install_location.clone(),
             exact_competing_roots: competing
                 .iter()
@@ -1274,6 +1307,8 @@ impl Desktop {
                     previous: Some(binding.version),
                 },
                 version: binding.version,
+                mode,
+                executable_hint,
                 declared_install_location,
                 competing_roots: competing,
             },
@@ -1291,7 +1326,7 @@ impl Desktop {
         else {
             return;
         };
-        let Some((_, scope)) = self.evidence_inputs(&binding) else {
+        let Some((_, scope)) = self.evidence_inputs(&binding, EvidenceScanMode::Quick) else {
             return;
         };
         self.evidence.enter(binding, scope);
@@ -1315,15 +1350,63 @@ impl Desktop {
             self.review.invalidate("Точная область или регистрационные сведения больше не подтверждены. Обновите список программ.");
         }
     }
-    fn start_evidence(&mut self, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if !window.is_window_active() {
+    fn select_evidence_mode(
+        &mut self,
+        generation: u64,
+        mode: EvidenceScanMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.validate_evidence_target();
+        let Some(binding) = self.evidence_binding() else {
+            return;
+        };
+        let Some((_, scope)) = self.evidence_inputs(&binding, mode) else {
+            return;
+        };
+        if self.evidence.select_mode(generation, scope) {
+            window.focus(
+                &self.evidence_mode_focus[usize::from(mode == EvidenceScanMode::ExpandedRegistry)],
+            );
+            cx.notify();
+        }
+    }
+    fn reset_evidence(&mut self, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.validate_evidence_target();
+        let Some(binding) = self.evidence_binding() else {
+            return;
+        };
+        let Some((_, scope)) = self.evidence_inputs(&binding, EvidenceScanMode::Quick) else {
+            return;
+        };
+        if self.evidence.reset(generation, scope) {
+            window.focus(&self.evidence_mode_focus[0]);
+            cx.notify();
+        }
+    }
+    fn start_evidence(
+        &mut self,
+        generation: u64,
+        mode: EvidenceScanMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !window.is_window_active() || self.evidence.generation() != generation {
             return;
         }
         self.validate_evidence_target();
         let Some(binding) = self.evidence_binding() else {
             return;
         };
-        let Some((request, scope)) = self.evidence_inputs(&binding) else {
+        if self.evidence.active.as_ref().is_none_or(|session| {
+            !mode_stamp_matches(
+                (self.evidence.generation(), session.scope.mode),
+                (generation, mode),
+            ) || session.phase != EvidencePhase::Consent
+        }) {
+            return;
+        }
+        let Some((request, scope)) = self.evidence_inputs(&binding, mode) else {
             return;
         };
         if self

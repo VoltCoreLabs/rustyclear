@@ -13,8 +13,9 @@ use crate::{
 };
 use rustyclear_domain::{
     ApplicationScope, EvidenceCoverageStatus as Status, EvidenceNativeEvent, EvidenceNativeObject,
-    EvidenceObjectKind as Kind, EvidenceScanScope, EvidenceSourceKind as Source, FileIdentity,
-    ObjectLocation, ObjectSnapshot, UserSid, WindowsText,
+    EvidenceObjectKind as Kind, EvidenceOrigin as Origin, EvidenceScanScope,
+    EvidenceSourceKind as Source, FileIdentity, ObjectLocation, ObjectSnapshot, UserSid,
+    WindowsText,
 };
 use std::{
     collections::HashSet,
@@ -120,6 +121,9 @@ fn record<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
         },
         snapshot: snapshot(before, directory)?,
         link_count: Some(before.links),
+        origins: vec![Origin::InstallTree],
+        registry_proof: None,
+        value_read: None,
     })
 }
 fn next_entries(
@@ -266,6 +270,77 @@ fn walk<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
         scan.issue(SOURCE);
     }
 }
+/// Retain the same independently scoped physical base/profile/system/root
+/// handles for both tree enumeration and a single exact executable reference.
+/// Opening this proof alone never lists directories or reads file contents.
+pub(super) struct HeldTree {
+    pub tree: TreeScope,
+    pub root: Vec<HeldPath>,
+    base: Vec<HeldPath>,
+    profile: Option<Vec<HeldPath>>,
+    windows: Vec<HeldPath>,
+}
+impl HeldTree {
+    pub(super) fn open<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
+        request: &EvidenceScanScope,
+        list_root: bool,
+        scan: &mut Scan<'_, F>,
+    ) -> Option<Self> {
+        if !scan.checkpoint() {
+            return None;
+        }
+        let tree = scope::tree(request, || scan.checkpoint())?;
+        if !tree.mappings_still_current(|| scan.checkpoint()) {
+            return None;
+        }
+        let base = relative::chain(&tree.base, false, || scan.checkpoint())?;
+        let base_id = relative::id(base.last()?);
+        let profile = if let Some(path) = &tree.profile {
+            let chain = relative::chain(path, false, || scan.checkpoint())?;
+            if !ancestor(&base, relative::id(chain.last()?)) {
+                return None;
+            }
+            Some(chain)
+        } else {
+            None
+        };
+        let windows = relative::chain(&tree.windows, false, || scan.checkpoint())?;
+        let windows_id = relative::id(windows.last()?);
+        if !tree.mappings_still_current(|| scan.checkpoint()) {
+            return None;
+        }
+        let root = relative::chain(&tree.root, list_root, || scan.checkpoint())?;
+        if !ancestor(&root, base_id) || root.iter().any(|entry| relative::id(entry) == windows_id) {
+            return None;
+        }
+        Some(Self {
+            tree,
+            root,
+            base,
+            profile,
+            windows,
+        })
+    }
+    pub(super) fn binding_still_current<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
+        &self,
+        request: &EvidenceScanScope,
+        scan: &mut Scan<'_, F>,
+    ) -> bool {
+        scan.binding_checkpoint()
+            && self
+                .tree
+                .mappings_still_current(|| scan.binding_checkpoint())
+            && chain_still_valid(&self.root, scan)
+            && chain_still_valid(&self.base, scan)
+            && chain_still_valid(&self.windows, scan)
+            && self
+                .profile
+                .as_ref()
+                .is_none_or(|chain| chain_still_valid(chain, scan))
+            && registry::verify_root_final(request, scan)
+    }
+}
+
 pub(super) fn scan<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
     request: &EvidenceScanScope,
     owner: &UserSid,
@@ -279,63 +354,11 @@ pub(super) fn scan<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
         scan.invalidate_binding(SOURCE);
         return Status::Unavailable;
     }
-    if !scan.checkpoint() {
-        return Status::Partial;
-    }
-    let Some(tree) = scope::tree(request, || scan.checkpoint()) else {
+    let Some(held) = HeldTree::open(request, true, scan) else {
         scan.issue(SOURCE);
         return Status::Unavailable;
     };
-    if !tree.mappings_still_current(|| scan.checkpoint()) {
-        scan.issue(SOURCE);
-        return Status::Unavailable;
-    }
-    let Some(base) = relative::chain(&tree.base, false, || scan.checkpoint()) else {
-        scan.issue(SOURCE);
-        return Status::Unavailable;
-    };
-    let Some(base_id) = base.last().map(relative::id) else {
-        scan.issue(SOURCE);
-        return Status::Unavailable;
-    };
-    let profile = if let Some(path) = &tree.profile {
-        let Some(chain) = relative::chain(path, false, || scan.checkpoint()) else {
-            scan.issue(SOURCE);
-            return Status::Unavailable;
-        };
-        let Some(id) = chain.last().map(relative::id) else {
-            scan.issue(SOURCE);
-            return Status::Unavailable;
-        };
-        if !ancestor(&base, id) {
-            scan.issue(SOURCE);
-            return Status::Unavailable;
-        }
-        Some(chain)
-    } else {
-        None
-    };
-    let Some(windows) = relative::chain(&tree.windows, false, || scan.checkpoint()) else {
-        scan.issue(SOURCE);
-        return Status::Unavailable;
-    };
-    let Some(windows_id) = windows.last().map(relative::id) else {
-        scan.issue(SOURCE);
-        return Status::Unavailable;
-    };
-    if !tree.mappings_still_current(|| scan.checkpoint()) {
-        scan.issue(SOURCE);
-        return Status::Unavailable;
-    }
-    let Some(root) = relative::chain(&tree.root, true, || scan.checkpoint()) else {
-        scan.issue(SOURCE);
-        return Status::Unavailable;
-    };
-    if !ancestor(&root, base_id) || root.iter().any(|entry| relative::id(entry) == windows_id) {
-        scan.issue(SOURCE);
-        return Status::Unavailable;
-    }
-    let Some(dir) = root.last() else {
+    let Some(dir) = held.root.last() else {
         scan.issue(SOURCE);
         return Status::Unavailable;
     };
@@ -354,21 +377,10 @@ pub(super) fn scan<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
         return Status::Unavailable;
     };
     if scan.push(object) {
-        walk(dir, 0, &tree, own, &mut state, scan);
+        walk(dir, 0, &held.tree, own, &mut state, scan);
     }
-    // Previously emitted batches are not persistable if the final exact root,
-    // base/profile/system anchors or selected registration binding cannot be
-    // revalidated. A changed nested child is ordinary Partial; lost scope isn't.
-    let stable = scan.binding_checkpoint()
-        && tree.mappings_still_current(|| scan.binding_checkpoint())
-        && chain_still_valid(&root, scan)
-        && chain_still_valid(&base, scan)
-        && chain_still_valid(&windows, scan)
-        && profile
-            .as_ref()
-            .is_none_or(|chain| chain_still_valid(chain, scan))
-        && registry::verify_root_final(request, scan);
-    if !stable {
+    // If final exact binding fails, all previously emitted rows are stale, not Partial.
+    if !held.binding_still_current(request, scan) {
         scan.invalidate_binding(SOURCE);
     }
     if state.limited {

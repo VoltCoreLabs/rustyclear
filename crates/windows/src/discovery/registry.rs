@@ -4,7 +4,8 @@ use super::{
     record::*,
 };
 use rustyclear_domain::{
-    IdentityKey, NativeErrorCode, RegistryHive, RegistryView, UserSid, WindowsText,
+    ApplicationScope, IdentityKey, NativeErrorCode, RegistryHive, RegistryValueName, RegistryView,
+    UserSid, WindowsText,
 };
 use std::{
     collections::HashSet,
@@ -101,10 +102,6 @@ fn checkpoint<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
     }
 }
 
-fn nul(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain([0]).collect()
-}
-
 fn link_check<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
     scan: &mut Scan<'_, F>,
     source: DiscoverySource,
@@ -196,11 +193,22 @@ impl SelectedArp {
         &self,
         cancel: &AtomicBool,
         deadline: Instant,
+        tally: &mut ProofReadTally,
     ) -> Result<Option<WindowsText>, ()> {
         let mut scan = Scan::selected_evidence(cancel, deadline, |_| ControlFlow::Continue(()));
         let key = self.handle().ok_or(())?;
-        let result = read_value(&mut scan, self.source, key, ArpProperty::InstallLocation)
-            .map_err(|_| ())?;
+        let unit = RegistryValueName::Named(
+            WindowsText::new("InstallLocation".encode_utf16().collect()).map_err(|_| ())?,
+        );
+        let result = read_exact_value(
+            &mut scan,
+            self.source,
+            key,
+            &unit,
+            Some(tally),
+            Some(&[1, 2]),
+        )
+        .map_err(|_| ())?;
         result.map_or(Ok(None), |value| value.text_utf16().map_err(|_| ()))
     }
     pub(crate) fn still_ordinary(&self, cancel: &AtomicBool, deadline: Instant) -> bool {
@@ -343,48 +351,111 @@ fn next_key<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
     Err(ReadFailure::Limit)
 }
 
+/// Successful proof payload counters only, independent from ordinary inventory.
+/// No content, hashes, paths or names in this accounting. Hard per-origin cap.
+#[derive(Default)]
+pub(crate) struct ProofReadTally {
+    pub reads: u32,
+    pub bytes: u64,
+    attempts: u32,
+    reserved_bytes: u64,
+}
+impl ProofReadTally {
+    fn permits(&self, size: u32) -> bool {
+        self.attempts < 256
+            && self
+                .reserved_bytes
+                .checked_add(u64::from(size))
+                .is_some_and(|sum| sum <= 4 * 1024 * 1024)
+    }
+    // Reserve every actual attempt, including zero, failures and retries. Do
+    // not refund; the public counters remain only successful payload reads.
+    fn reserve(&mut self, size: u32) -> bool {
+        if !self.permits(size) {
+            return false;
+        }
+        self.attempts += 1;
+        self.reserved_bytes += u64::from(size);
+        true
+    }
+    fn record(&mut self, bytes: u32) {
+        self.reads += 1;
+        self.bytes += u64::from(bytes);
+    }
+}
+fn value_name_units(name: &RegistryValueName) -> Option<Vec<u16>> {
+    match name {
+        RegistryValueName::Default => None,
+        RegistryValueName::Named(text) => Some(text.as_wide().iter().copied().chain([0]).collect()),
+    }
+}
 fn read_value<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
     scan: &mut Scan<'_, F>,
     source: DiscoverySource,
     key: HKEY,
     property: ArpProperty,
 ) -> Result<Option<RawRegistryValue>, ReadFailure> {
-    let name = nul(property.name());
+    let name = RegistryValueName::Named(
+        WindowsText::new(property.name().encode_utf16().collect())
+            .map_err(|_| ReadFailure::Malformed)?,
+    );
+    read_exact_value(scan, source, key, &name, None, None)
+}
+/// Exact value of a held, independently qualified registration key. Only the
+/// existing fixed inventory properties or proof-specific wrappers below call
+/// this private reader; no arbitrary caller key/value access API is exposed.
+/// All raw types and zero bytes remain exact, no expansion or interpretation.
+fn read_exact_value<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
+    scan: &mut Scan<'_, F>,
+    source: DiscoverySource,
+    key: HKEY,
+    value: &RegistryValueName,
+    mut tally: Option<&mut ProofReadTally>,
+    allowed_types: Option<&[u32]>,
+) -> Result<Option<RawRegistryValue>, ReadFailure> {
+    let owned = value_name_units(value);
+    let name = owned
+        .as_ref()
+        .map_or(PCWSTR::null(), |units| PCWSTR(units.as_ptr()));
     for _ in 0..RETRIES {
         checkpoint(scan, source)?;
         let mut kind = REG_VALUE_TYPE::default();
         let mut size = 0u32;
-        // SAFETY: live key, fixed NUL-terminated property, writable output metadata.
-        let code = unsafe {
-            RegQueryValueExW(
-                key,
-                PCWSTR(name.as_ptr()),
-                None,
-                Some(&mut kind),
-                None,
-                Some(&mut size),
-            )
-        };
+        // SAFETY: held read/query key, exact typed default (NULL) or NUL-terminated
+        // named value, initialized metadata output; no data buffer in sizing call.
+        let code =
+            unsafe { RegQueryValueExW(key, name, None, Some(&mut kind), None, Some(&mut size)) };
         if code == ERROR_FILE_NOT_FOUND {
             return Ok(None);
         }
         if code != ERROR_SUCCESS {
             return Err(ReadFailure::Native(code.0));
         }
-        if size as usize > MAX_VALUE_BYTES {
+        if size as usize > MAX_VALUE_BYTES
+            || tally.as_ref().is_some_and(|tally| !tally.permits(size))
+        {
             return Err(ReadFailure::Limit);
         }
-        // Keep a valid output pointer even for zero-byte values.
+        // Proof readers avoid fetching unrelated/wrong-typed payloads. Normal
+        // F03 fixed-property inventory retains its pre-existing byte behavior.
+        if allowed_types.is_some_and(|types| !types.contains(&kind.0)) {
+            return Err(ReadFailure::Malformed);
+        }
         let mut bytes = vec![0u8; (size as usize).max(1)];
         let mut actual_kind = REG_VALUE_TYPE::default();
         let mut written = size;
         checkpoint(scan, source)?;
-        // SAFETY: live borrowed key; initialized writable buffer of at least size bytes;
-        // Windows updates written to actual byte count, not a string length.
+        if let Some(tally) = tally.as_deref_mut()
+            && !tally.reserve(size)
+        {
+            return Err(ReadFailure::Limit);
+        }
+        // SAFETY: exact held key/name and bounded initialized payload buffer;
+        // zero-length values still have a valid pointer. No command execution.
         let code = unsafe {
             RegQueryValueExW(
                 key,
-                PCWSTR(name.as_ptr()),
+                name,
                 None,
                 Some(&mut actual_kind),
                 Some(bytes.as_mut_ptr()),
@@ -394,13 +465,16 @@ fn read_value<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
         if code == ERROR_MORE_DATA {
             continue;
         }
-        if code == ERROR_FILE_NOT_FOUND {
-            return Err(ReadFailure::Native(code.0));
-        }
         if code != ERROR_SUCCESS {
             return Err(ReadFailure::Native(code.0));
         }
-        if actual_kind != kind || written > size || written as usize > bytes.len() {
+        if written > size || written as usize > bytes.len() {
+            return Err(ReadFailure::Malformed);
+        }
+        if let Some(tally) = tally.as_deref_mut() {
+            tally.record(written);
+        }
+        if actual_kind != kind || (tally.is_some() && written != size) {
             return Err(ReadFailure::Malformed);
         }
         bytes.truncate(written as usize);
@@ -409,6 +483,199 @@ fn read_value<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
             .map_err(|_| ReadFailure::Limit);
     }
     Err(ReadFailure::Limit)
+}
+
+/// Redacted result of opening only the one source-specific App Paths leaf.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SelectedReferenceError {
+    Missing,
+    Denied,
+    Changed,
+    Unsafe,
+    Limit,
+    Stopped,
+}
+impl From<ReadFailure> for SelectedReferenceError {
+    fn from(error: ReadFailure) -> Self {
+        match error {
+            ReadFailure::Native(code)
+                if code == ERROR_FILE_NOT_FOUND.0 || code == ERROR_PATH_NOT_FOUND.0 =>
+            {
+                Self::Missing
+            }
+            ReadFailure::Native(code) if code == ERROR_ACCESS_DENIED.0 => Self::Denied,
+            ReadFailure::Native(code) if code == ERROR_KEY_DELETED.0 => Self::Changed,
+            ReadFailure::Limit => Self::Limit,
+            ReadFailure::Stopped => Self::Stopped,
+            _ => Self::Unsafe,
+        }
+    }
+}
+pub(crate) struct SelectedAppPath {
+    keys: Vec<OwnedKey>,
+    source: DiscoverySource,
+    pub hive: RegistryHive,
+    pub key: WindowsText,
+}
+impl SelectedAppPath {
+    pub(crate) fn handle(&self) -> Option<HKEY> {
+        self.keys.last().map(|key| key.0)
+    }
+    pub(crate) fn default_value(
+        &self,
+        cancel: &AtomicBool,
+        deadline: Instant,
+        tally: &mut ProofReadTally,
+    ) -> Result<Option<RawRegistryValue>, SelectedReferenceError> {
+        let mut scan = Scan::selected_evidence(cancel, deadline, |_| ControlFlow::Continue(()));
+        read_exact_value(
+            &mut scan,
+            self.source,
+            self.handle().ok_or(SelectedReferenceError::Unsafe)?,
+            &RegistryValueName::Default,
+            Some(tally),
+            Some(&[1]),
+        )
+        .map_err(Into::into)
+    }
+    pub(crate) fn still_ordinary(&self, cancel: &AtomicBool, deadline: Instant) -> bool {
+        let mut scan = Scan::selected_evidence(cancel, deadline, |_| ControlFlow::Continue(()));
+        self.keys
+            .iter()
+            .all(|key| link_check(&mut scan, self.source, key.0).is_ok())
+    }
+}
+/// Exact documented Shared App Paths leaf derived from the separately held
+/// selected EXE basename, not a free-form key. This only opens that leaf; caller
+/// must validate its literal default against exact verified physical EXE before
+/// any evidence emission. No sibling/root enumeration, Path value or merged hive.
+pub(crate) fn open_selected_app_path(
+    scope: &ApplicationScope,
+    basename: &WindowsText,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Result<SelectedAppPath, SelectedReferenceError> {
+    use crate::storage_guard::native::proper_component;
+    if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
+        return Err(SelectedReferenceError::Stopped);
+    }
+    let name = basename.as_wide();
+    if name.len() < 5
+        || name.len() > 255
+        || !proper_component(name)
+        || name.contains(&92)
+        || !name[name.len() - 4..]
+            .iter()
+            .copied()
+            .zip([46, 101, 120, 101])
+            .all(|(unit, ascii)| unit == ascii || (ascii >= 97 && unit == ascii - 32))
+    {
+        return Err(SelectedReferenceError::Unsafe);
+    }
+    super::sid::ensure_unimpersonated().map_err(|_| SelectedReferenceError::Unsafe)?;
+    let own = super::sid::current_user_sid().map_err(|_| SelectedReferenceError::Unsafe)?;
+    let (source, hive, root, user) = match scope {
+        ApplicationScope::Machine => (
+            DiscoverySource::ArpMachine64,
+            RegistryHive::Machine,
+            HKEY_LOCAL_MACHINE,
+            false,
+        ),
+        ApplicationScope::User(sid) if *sid == own => (
+            DiscoverySource::ArpCurrentUser,
+            RegistryHive::User(own.clone()),
+            HKEY_USERS,
+            true,
+        ),
+        _ => return Err(SelectedReferenceError::Unsafe),
+    };
+    let mut scan = Scan::selected_evidence(cancel, deadline, |_| ControlFlow::Continue(()));
+    let shared = REG_SAM_FLAGS(0);
+    let mut keys = Vec::with_capacity(7);
+    if user {
+        let sid: Vec<u16> = own.as_str().encode_utf16().collect();
+        keys.push(open_key(&mut scan, source, root, &sid, shared, false)?);
+    }
+    for part in [
+        "Software",
+        "Microsoft",
+        "Windows",
+        "CurrentVersion",
+        "App Paths",
+    ] {
+        let parent = keys.last().map_or(root, |key| key.0);
+        let part: Vec<u16> = part.encode_utf16().collect();
+        keys.push(open_key(&mut scan, source, parent, &part, shared, false)?);
+    }
+    let parent = keys.last().ok_or(SelectedReferenceError::Unsafe)?.0;
+    keys.push(open_key(&mut scan, source, parent, name, shared, false)?);
+    let mut key: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\"
+        .encode_utf16()
+        .collect();
+    key.extend_from_slice(name);
+    let selected = SelectedAppPath {
+        keys,
+        source,
+        hive,
+        key: WindowsText::new(key).map_err(|_| SelectedReferenceError::Unsafe)?,
+    };
+    if !selected.still_ordinary(cancel, deadline) {
+        return Err(SelectedReferenceError::Changed);
+    }
+    Ok(selected)
+}
+
+#[cfg(test)]
+mod proof_value_tests {
+    use super::*;
+    #[test]
+    fn exact_raw_value_container_preserves_default_named_unknown_and_zero_bytes() {
+        assert_eq!(value_name_units(&RegistryValueName::Default), None);
+        let name = RegistryValueName::Named(
+            WindowsText::new(vec![0xd800, 65]).expect("exact fixture name"),
+        );
+        assert_eq!(value_name_units(&name), Some(vec![0xd800, 65, 0]));
+        for (kind, bytes) in [
+            (1, vec![65, 0, 0, 0]),
+            (2, vec![37, 0, 0, 0]),
+            (7, vec![65, 0, 0, 0, 0, 0]),
+            (4, vec![0, 1, 2, 3]),
+            (11, vec![1, 2, 3, 4, 5, 6, 7, 8]),
+            (3, vec![0, 255, 1]),
+            (0xffff, vec![7, 0, 9]),
+            (0, vec![]),
+        ] {
+            let raw = RawRegistryValue::new(kind, bytes.clone()).expect("bounded synthetic raw");
+            assert_eq!(raw.registry_type, kind);
+            assert_eq!(raw.bytes(), bytes.as_slice());
+        }
+        let mut tally = ProofReadTally::default();
+        for _ in 0..64 {
+            assert!(tally.reserve(65536));
+            tally.record(65536);
+        }
+        assert!(!tally.permits(1));
+        assert_eq!(tally.bytes, 4 * 1024 * 1024);
+        let mut zero = ProofReadTally::default();
+        for _ in 0..256 {
+            assert!(zero.reserve(0));
+            zero.record(0);
+        }
+        assert!(!zero.permits(0));
+        assert_eq!(zero.bytes, 0);
+        let mut failed = ProofReadTally::default();
+        for _ in 0..64 {
+            assert!(failed.reserve(65536));
+        }
+        assert!(!failed.reserve(1));
+        assert_eq!((failed.reads, failed.bytes), (0, 0));
+        let mut failed_zero = ProofReadTally::default();
+        for _ in 0..256 {
+            assert!(failed_zero.reserve(0));
+        }
+        assert!(!failed_zero.reserve(0));
+        assert_eq!(failed_zero.reads, 0);
+    }
 }
 
 /// Foreign-profile scope deliberately has the minimum eight catalog fields.

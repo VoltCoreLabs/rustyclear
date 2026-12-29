@@ -4,8 +4,9 @@
 use crate::review::ReviewTarget;
 use gpui::{ScrollHandle, UniformListScrollHandle};
 use rustyclear_domain::{
-    ApplicationId, CandidateId, EvidenceCoverage, EvidenceObjectKind, EvidenceScanId,
-    EvidenceScanResult, FileIdentity, MAX_EVIDENCE_OBJECTS, ObjectLocation, WindowsText,
+    ApplicationId, CandidateId, EvidenceCoverage, EvidenceObjectKind, EvidenceOriginCoverage,
+    EvidenceProgress, EvidenceScanId, EvidenceScanMode, EvidenceScanResult, FileIdentity,
+    MAX_EVIDENCE_OBJECTS, ObjectLocation, WindowsText,
 };
 use rustyclear_storage::{EvidencePrepareRequest, EvidenceScanAnchor, PlanVersion};
 use std::{
@@ -29,6 +30,9 @@ pub(crate) struct EvidenceBinding {
 /// is deliberately a declaration, not a physical path/ownership proof.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct EvidenceScopeHint {
+    pub mode: EvidenceScanMode,
+    pub executable_hint: Option<(WindowsText, FileIdentity)>,
+    pub executable_unrenderable: bool,
     pub declared_path: Option<WindowsText>,
     pub exact_competing_roots: Vec<(ApplicationId, WindowsText)>,
     pub competing_count: usize,
@@ -37,6 +41,22 @@ pub(crate) struct EvidenceScopeHint {
     pub declared_unrenderable: bool,
 }
 
+/// A delayed UI callback cannot confirm a different displayed mode.
+pub(crate) fn mode_stamp_matches(
+    current: (u64, EvidenceScanMode),
+    rendered: (u64, EvidenceScanMode),
+) -> bool {
+    current == rendered
+}
+
+/// A Store-side validation may remove an unqualified EXE hint, never
+/// substitute or add an executable not shown in the consent scope.
+fn executable_within_consent(
+    consent: Option<(&WindowsText, FileIdentity)>,
+    actual: Option<(&WindowsText, FileIdentity)>,
+) -> bool {
+    actual.is_none() || actual == consent
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EvidencePhase {
     Consent,
@@ -157,10 +177,10 @@ fn scan_failure(error: rustyclear_engine::evidence::EvidenceScanError) -> Eviden
 }
 
 impl EvidenceNativeJob {
-    pub fn progress_channel() -> (SyncSender<EvidenceCoverage>, Receiver<EvidenceCoverage>) {
+    pub fn progress_channel() -> (SyncSender<EvidenceProgress>, Receiver<EvidenceProgress>) {
         mpsc::sync_channel(8)
     }
-    pub fn run(self, progress: SyncSender<EvidenceCoverage>) -> EvidenceNativeCompletion {
+    pub fn run(self, progress: SyncSender<EvidenceProgress>) -> EvidenceNativeCompletion {
         let result =
             rustyclear_engine::evidence::scan_selected(&self.anchor, &self.cancelled, |event| {
                 if self.cancelled.load(Ordering::Acquire) {
@@ -260,6 +280,7 @@ pub(crate) struct EvidenceSession {
     pub scope: EvidenceScopeHint,
     pub phase: EvidencePhase,
     pub coverage: Vec<EvidenceCoverage>,
+    pub origin_coverage: Vec<EvidenceOriginCoverage>,
     pub result: Option<EvidenceScanResult>,
     pub totals: EvidenceFileTotals,
     pub message: Option<String>,
@@ -278,6 +299,7 @@ impl EvidenceSession {
             scope,
             phase: EvidencePhase::Consent,
             coverage: Vec::new(),
+            origin_coverage: Vec::new(),
             result: None,
             totals: EvidenceFileTotals::default(),
             message: None,
@@ -292,6 +314,7 @@ impl EvidenceSession {
     }
     fn clear_result(&mut self) {
         self.coverage.clear();
+        self.origin_coverage.clear();
         self.result = None;
         self.totals = EvidenceFileTotals::default();
         self.visible.clear();
@@ -359,15 +382,33 @@ impl EvidenceSession {
         self.filter = filter;
         self.apply_filter();
     }
-    fn set_progress(&mut self, event: EvidenceCoverage) {
-        if let Some(previous) = self
-            .coverage
-            .iter_mut()
-            .find(|row| row.source == event.source)
-        {
-            *previous = event;
-        } else {
-            self.coverage.push(event);
+    fn set_progress(&mut self, event: EvidenceProgress) {
+        match event {
+            EvidenceProgress::Group(event) => {
+                if let Some(previous) = self
+                    .coverage
+                    .iter_mut()
+                    .find(|row| row.source == event.source)
+                {
+                    *previous = event;
+                } else {
+                    self.coverage.push(event);
+                }
+            }
+            EvidenceProgress::Origin(event) => {
+                if !self.scope.mode.origins().contains(&event.origin) {
+                    return;
+                }
+                if let Some(previous) = self
+                    .origin_coverage
+                    .iter_mut()
+                    .find(|row| row.origin == event.origin)
+                {
+                    *previous = event;
+                } else {
+                    self.origin_coverage.push(event);
+                }
+            }
         }
     }
 }
@@ -439,7 +480,25 @@ impl EvidenceState {
             Some("Результат отменённой проверки не будет принят или сохранён.".to_owned());
         true
     }
-    pub fn reset(&mut self, generation: u64) -> bool {
+    pub fn select_mode(&mut self, generation: u64, scope: EvidenceScopeHint) -> bool {
+        if self.generation != generation || self.busy() {
+            return false;
+        }
+        let Some(session) = self.active.as_mut() else {
+            return false;
+        };
+        if session.phase != EvidencePhase::Consent {
+            return false;
+        }
+        if session.scope != scope {
+            self.generation = self.generation.wrapping_add(1);
+            session.scope = scope;
+            session.clear_result();
+            session.message = None;
+        }
+        true
+    }
+    pub fn reset(&mut self, generation: u64, scope: EvidenceScopeHint) -> bool {
         if self.generation != generation || self.busy() {
             return false;
         }
@@ -451,6 +510,7 @@ impl EvidenceState {
         }
         self.generation = self.generation.wrapping_add(1);
         session.clear_result();
+        session.scope = scope;
         session.phase = EvidencePhase::Consent;
         session.message = None;
         true
@@ -464,7 +524,12 @@ impl EvidenceState {
             return None;
         }
         let session = self.active.as_mut()?;
-        if session.phase != EvidencePhase::Consent {
+        if session.phase != EvidencePhase::Consent
+            || !mode_stamp_matches(
+                (self.generation, session.scope.mode),
+                (generation, request.mode),
+            )
+        {
             return None;
         }
         self.generation = self.generation.wrapping_add(1);
@@ -511,6 +576,19 @@ impl EvidenceState {
             Ok(anchor)
                 if anchor.scope().application.id == session.binding.target.application_id
                     && anchor.scope().application.scope == session.binding.target.scope
+                    && anchor.scope().mode == session.scope.mode
+                    && executable_within_consent(
+                        session
+                            .scope
+                            .executable_hint
+                            .as_ref()
+                            .map(|(path, id)| (path, *id)),
+                        anchor
+                            .scope()
+                            .executable_hint
+                            .as_ref()
+                            .map(|hint| (&hint.path, hint.identity)),
+                    )
                     && anchor.scope().application.install_location
                         == session.scope.declared_path
                     && anchor
@@ -544,6 +622,9 @@ impl EvidenceState {
                 return None;
             }
         };
+        if session.scope.executable_hint.is_some() && anchor.scope().executable_hint.is_none() {
+            session.message=Some("Заявленный EXE не прошёл проверку допустимости якоря. App Paths не будет читаться; остаётся ограниченная базовая проверка.".to_owned());
+        }
         let pending = self.pending.as_mut()?;
         pending.stage = PendingStage::Scan;
         session.phase = EvidencePhase::Scanning;
@@ -553,7 +634,7 @@ impl EvidenceState {
             cancelled: pending.cancelled.clone(),
         })
     }
-    pub fn poll_progress(&mut self, generation: u64, receive: &Receiver<EvidenceCoverage>) -> bool {
+    pub fn poll_progress(&mut self, generation: u64, receive: &Receiver<EvidenceProgress>) -> bool {
         if !self.pending_matches(generation, PendingStage::Scan)
             || !self.current_pending(generation)
         {
@@ -589,6 +670,7 @@ impl EvidenceState {
         let result = match completion.result {
             Ok(result)
                 if result.id == completion.anchor.id()
+                    && result.mode == session.scope.mode
                     && result.application_id == session.binding.target.application_id
                     && result.rows.len() <= MAX_EVIDENCE_OBJECTS
                     && !result.coverage.iter().any(|row| {
@@ -621,6 +703,7 @@ impl EvidenceState {
         let pending = self.pending.as_mut()?;
         pending.stage = PendingStage::Commit;
         session.coverage = result.coverage.clone();
+        session.origin_coverage = result.origin_coverage.clone();
         session.phase = EvidencePhase::Saving;
         Some(EvidenceCommitJob {
             generation: completion.generation,
@@ -644,9 +727,11 @@ impl EvidenceState {
         match completion.result {
             Ok((id, result))
                 if id == result.id
+                    && result.mode == session.scope.mode
                     && result.application_id == session.binding.target.application_id =>
             {
                 session.coverage = result.coverage.clone();
+                session.origin_coverage = result.origin_coverage.clone();
                 session.phase = EvidencePhase::Ready;
                 session.totals = EvidenceFileTotals::from_result(&result);
                 session.result = Some(result);
@@ -755,6 +840,46 @@ pub(crate) fn safe_display(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changed_mode_or_generation_does_not_confirm_a_new_scope() {
+        use EvidenceScanMode::{ExpandedRegistry, Quick};
+        assert!(mode_stamp_matches((4, Quick), (4, Quick)));
+        assert!(!mode_stamp_matches((5, ExpandedRegistry), (4, Quick)));
+        assert!(!mode_stamp_matches((5, ExpandedRegistry), (5, Quick)));
+        assert!(!mode_stamp_matches(
+            (5, ExpandedRegistry),
+            (4, ExpandedRegistry)
+        ));
+    }
+
+    #[test]
+    fn store_can_only_narrow_executable_consent() {
+        let path = WindowsText::new("C:/Program/example.exe".encode_utf16().collect()).unwrap();
+        let other = WindowsText::new("C:/Program/other.exe".encode_utf16().collect()).unwrap();
+        let id = FileIdentity {
+            volume_serial: 1,
+            file_id: [1; 16],
+        };
+        let changed = FileIdentity {
+            volume_serial: 1,
+            file_id: [2; 16],
+        };
+        assert!(executable_within_consent(Some((&path, id)), None));
+        assert!(executable_within_consent(
+            Some((&path, id)),
+            Some((&path, id))
+        ));
+        assert!(!executable_within_consent(None, Some((&path, id))));
+        assert!(!executable_within_consent(
+            Some((&path, id)),
+            Some((&other, id))
+        ));
+        assert!(!executable_within_consent(
+            Some((&path, id)),
+            Some((&path, changed))
+        ));
+    }
 
     #[test]
     fn stale_prepare_completion_drains_without_starting_native_worker() {
