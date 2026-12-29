@@ -235,7 +235,7 @@ impl InventoryRecord {
 
 /// A braced ASCII ProductCode is only an ARP claim. Callers must also verify
 /// the MSI registration flag and exactly one installed matching context/SID.
-fn arp_child(identity: &IdentityKey) -> Option<&[u16]> {
+pub(crate) fn arp_child(identity: &IdentityKey) -> Option<&[u16]> {
     let IdentityKey::Arp { key, .. } = identity else {
         return None;
     };

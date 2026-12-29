@@ -129,7 +129,7 @@ fn check_with_policy(
     owner_allowed: impl Fn(&UserSid) -> bool,
     writer: impl Fn(&UserSid) -> bool,
     ignore_inherit_only: bool,
-) -> Result<(), FileSecurityError> {
+) -> Result<UserSid, FileSecurityError> {
     let mut descriptor = Descriptor(PSECURITY_DESCRIPTOR::default());
     let mut owner = PSID::default();
     let mut dacl: *mut ACL = ptr::null_mut();
@@ -167,7 +167,8 @@ fn check_with_policy(
     // SAFETY: GetSecurityInfo returns descriptor and pointers into its allocated
     // buffer; the validated length bounds all subsequent pointer inspections.
     let bytes = unsafe { std::slice::from_raw_parts(descriptor.0.0.cast::<u8>(), length) };
-    if !owner_allowed(&sid_in_descriptor(bytes, owner)?) {
+    let actual_owner = sid_in_descriptor(bytes, owner)?;
+    if !owner_allowed(&actual_owner) {
         return Err(FileSecurityError::OwnerMismatch);
     }
     let offset = bounded_offset(bytes, dacl.cast(), 8)?;
@@ -179,7 +180,8 @@ fn check_with_policy(
     if !unsafe { IsValidAcl(dacl) }.as_bool() {
         return Err(FileSecurityError::UnsafeAcl);
     }
-    inspect_dacl_with_policy(&bytes[offset..offset + size], writer, ignore_inherit_only)
+    inspect_dacl_with_policy(&bytes[offset..offset + size], writer, ignore_inherit_only)?;
+    Ok(actual_owner)
 }
 
 pub(super) fn check(handle: HANDLE, expected_owner: &UserSid) -> Result<(), FileSecurityError> {
@@ -189,6 +191,7 @@ pub(super) fn check(handle: HANDLE, expected_owner: &UserSid) -> Result<(), File
         |sid| trusted_writer(sid, expected_owner),
         false,
     )
+    .map(|_| ())
 }
 
 fn privileged_install_principal(sid: &UserSid) -> bool {
@@ -213,6 +216,30 @@ pub(crate) fn check_protected_install(handle: HANDLE) -> Result<(), FileSecurity
         privileged_install_principal,
         true,
     )
+    .map(|_| ())
+}
+
+/// Selected metadata evidence only. Return an actual read owner only when the
+/// same bounded DACL policy accepts its scope; otherwise ownership remains
+/// unknown. Neither ACL nor owner prove exclusive application ownership.
+pub(crate) fn selected_candidate_owner(
+    handle: HANDLE,
+    own: Option<&UserSid>,
+) -> Result<UserSid, FileSecurityError> {
+    match own {
+        Some(owner) => check_with_policy(
+            handle,
+            |sid| sid == owner,
+            |sid| trusted_writer(sid, owner),
+            false,
+        ),
+        None => check_with_policy(
+            handle,
+            privileged_install_principal,
+            privileged_install_principal,
+            true,
+        ),
+    }
 }
 
 #[cfg(test)]

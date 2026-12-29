@@ -1,0 +1,379 @@
+//! Selected install-tree metadata only. Directory reads are handle-bound, child
+//! opens single relative components, no following reparse/hardlink destinations.
+use super::{
+    directory,
+    limits::{Scan, observed_now},
+    registry,
+    relative::{self, Stamp},
+    scope::{self, TreeScope},
+};
+use crate::{
+    security::acl,
+    storage_guard::native::{HeldPath, proper_component},
+};
+use rustyclear_domain::{
+    ApplicationScope, EvidenceCoverageStatus as Status, EvidenceNativeEvent, EvidenceNativeObject,
+    EvidenceObjectKind as Kind, EvidenceScanScope, EvidenceSourceKind as Source, FileIdentity,
+    ObjectLocation, ObjectSnapshot, UserSid, WindowsText,
+};
+use std::{
+    collections::HashSet,
+    ffi::OsString,
+    ops::ControlFlow,
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        io::AsRawHandle,
+    },
+};
+use windows::{
+    Win32::{
+        Foundation::{ERROR_NO_MORE_FILES, HANDLE},
+        Storage::FileSystem::{
+            FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo, GetFileInformationByHandleEx,
+        },
+    },
+    core::HRESULT,
+};
+
+const SOURCE: Source = Source::InstallTree;
+const MAX_DEPTH: usize = 16;
+const MAX_DIRS: usize = 512;
+const DIR_WORDS: usize = 8192; // bounded aligned 64KiB directory metadata buffer
+// System/device/reparse/offline, recall-on-open/data-access and unpinned.
+// A directory metadata open/list can otherwise fetch remote placeholder data.
+const SKIP_ATTRIBUTES: u32 = 0x4 | 0x40 | 0x400 | 0x1000 | 0x0004_0000 | 0x0040_0000 | 0x0010_0000;
+const DIRECTORY: u32 = 0x10;
+struct Walker {
+    seen: HashSet<FileIdentity>,
+    directories: usize,
+    limited: bool,
+}
+fn ancestor(chain: &[HeldPath], id: FileIdentity) -> bool {
+    chain
+        .iter()
+        .take(chain.len().saturating_sub(1))
+        .any(|entry| relative::id(entry) == id)
+}
+fn chain_still_valid<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
+    chain: &[HeldPath],
+    scan: &mut Scan<'_, F>,
+) -> bool {
+    chain
+        .iter()
+        .all(|entry| scan.binding_checkpoint() && relative::recheck(entry, true).is_some())
+}
+fn snapshot(stamp: Stamp, directory: bool) -> Option<ObjectSnapshot> {
+    Some(ObjectSnapshot {
+        observed_at: observed_now()?,
+        logical_bytes: (!directory).then_some(stamp.logical),
+        allocated_bytes: (!directory).then_some(stamp.allocated),
+        content_sha256: None,
+    })
+}
+/// Emit only stable exact held metadata. Owner evidence is restricted to actual
+/// bounded owner/DACL observations; absence is unknown, never fabricated.
+fn record<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
+    entry: &HeldPath,
+    directory: bool,
+    own: Option<&UserSid>,
+    scan: &mut Scan<'_, F>,
+) -> Option<EvidenceNativeObject> {
+    if !scan.checkpoint() {
+        return None;
+    }
+    let before = relative::recheck(entry, directory)?;
+    if before.attributes & SKIP_ATTRIBUTES != 0 {
+        return None;
+    }
+    if !scan.checkpoint() {
+        return None;
+    }
+    let owner = match acl::selected_candidate_owner(HANDLE(entry.file.as_raw_handle()), own) {
+        Ok(owner) => Some(owner),
+        Err(_) => {
+            scan.issue(SOURCE);
+            None
+        }
+    };
+    if !scan.checkpoint() {
+        return None;
+    }
+    let after = relative::recheck(entry, directory)?;
+    if before != after {
+        return None;
+    }
+    if !directory && before.links > 1 {
+        scan.issue(SOURCE);
+    }
+    let path = WindowsText::new(entry.path.as_os_str().encode_wide().collect()).ok()?;
+    Some(EvidenceNativeObject {
+        source: SOURCE,
+        kind: if directory {
+            Kind::Directory
+        } else {
+            Kind::File
+        },
+        location: ObjectLocation::File {
+            path,
+            identity: Some(before.identity),
+            owner_sid: owner,
+        },
+        snapshot: snapshot(before, directory)?,
+        link_count: Some(before.links),
+    })
+}
+fn next_entries(
+    dir: &HeldPath,
+    first: bool,
+    words: &mut [u64],
+) -> Result<Option<Vec<directory::Entry>>, ()> {
+    words.fill(0);
+    // SAFETY: held verified ordinary directory with list access, 8-byte aligned
+    // initialized bounded metadata buffer. Native continuation on same handle.
+    let result = unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(dir.file.as_raw_handle()),
+            if first {
+                FileIdExtdDirectoryRestartInfo
+            } else {
+                FileIdExtdDirectoryInfo
+            },
+            words.as_mut_ptr().cast(),
+            std::mem::size_of_val(words) as u32,
+        )
+    };
+    match result {
+        Err(error) if error.code() == HRESULT::from_win32(ERROR_NO_MORE_FILES.0) => Ok(None),
+        Err(_) => Err(()),
+        Ok(()) => {
+            // SAFETY: all words initialized before call; bytes remain in live aligned allocation.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    words.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(words),
+                )
+            };
+            directory::parse(bytes).map(Some).ok_or(())
+        }
+    }
+}
+fn walk<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
+    dir: &HeldPath,
+    depth: usize,
+    tree: &TreeScope,
+    own: Option<&UserSid>,
+    state: &mut Walker,
+    scan: &mut Scan<'_, F>,
+) {
+    if !scan.checkpoint() {
+        return;
+    }
+    if state.directories >= MAX_DIRS {
+        state.limited = true;
+        scan.issue(SOURCE);
+        return;
+    }
+    state.directories += 1;
+    let Some(before) = relative::recheck(dir, true) else {
+        scan.issue(SOURCE);
+        return;
+    };
+    let mut buffer = vec![0u64; DIR_WORDS];
+    let mut first = true;
+    let mut names = HashSet::new();
+    loop {
+        if !scan.checkpoint() {
+            break;
+        }
+        if relative::recheck(dir, true).is_none() {
+            scan.issue(SOURCE);
+            break;
+        }
+        let entries = match next_entries(dir, first, &mut buffer) {
+            Ok(None) => break,
+            Ok(Some(entries)) => entries,
+            Err(_) => {
+                scan.issue(SOURCE);
+                break;
+            }
+        };
+        let mut progress = false;
+        for entry in entries {
+            if entry.name.as_slice() == [46] || entry.name.as_slice() == [46, 46] {
+                continue;
+            }
+            if !scan.observe(SOURCE) {
+                return;
+            }
+            if !names.insert(entry.name.clone()) {
+                scan.skip(SOURCE);
+                continue;
+            }
+            progress = true;
+            if entry.attributes & SKIP_ATTRIBUTES != 0
+                || !proper_component(&entry.name)
+                || scope::excluded_component(&entry.name)
+            {
+                scan.skip(SOURCE);
+                continue;
+            }
+            let path = dir.path.join(OsString::from_wide(&entry.name));
+            if tree.competing(&path) || path.as_os_str().encode_wide().count() > 32767 {
+                scan.skip(SOURCE);
+                continue;
+            }
+            let directory = entry.attributes & DIRECTORY != 0;
+            if directory && (depth >= MAX_DEPTH || state.directories >= MAX_DIRS) {
+                state.limited = true;
+                scan.skip(SOURCE);
+                continue;
+            }
+            // The actual ID from this directory record is compared with the
+            // opened child. Never take a name, case fold or claimed path as identity.
+            let Some(child) =
+                relative::observed_child(dir, &entry.name, path, directory, entry.identity, || {
+                    scan.checkpoint()
+                })
+            else {
+                scan.skip(SOURCE);
+                continue;
+            };
+            let identity = relative::id(&child);
+            if !state.seen.insert(identity) {
+                scan.skip(SOURCE);
+                continue;
+            }
+            let Some(object) = record(&child, directory, own, scan) else {
+                scan.skip(SOURCE);
+                continue;
+            };
+            if !scan.push(object) {
+                return;
+            }
+            if directory {
+                walk(&child, depth + 1, tree, own, state, scan);
+            }
+        }
+        if !progress && !first {
+            scan.issue(SOURCE);
+            break;
+        }
+        first = false;
+    }
+    // Changed last-write/change/size/link metadata or canonical identity means
+    // no complete traversal claim. This is not an atomic filesystem snapshot.
+    if scan.binding_checkpoint() && relative::recheck(dir, true) != Some(before) {
+        scan.issue(SOURCE);
+    }
+}
+pub(super) fn scan<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
+    request: &EvidenceScanScope,
+    owner: &UserSid,
+    scan: &mut Scan<'_, F>,
+) -> Status {
+    if !scan.checkpoint() {
+        return Status::Partial;
+    }
+    // Reacquire explicit live registration after preceding progress callbacks.
+    if !registry::verify_root(request, scan) {
+        scan.invalidate_binding(SOURCE);
+        return Status::Unavailable;
+    }
+    if !scan.checkpoint() {
+        return Status::Partial;
+    }
+    let Some(tree) = scope::tree(request, || scan.checkpoint()) else {
+        scan.issue(SOURCE);
+        return Status::Unavailable;
+    };
+    if !tree.mappings_still_current(|| scan.checkpoint()) {
+        scan.issue(SOURCE);
+        return Status::Unavailable;
+    }
+    let Some(base) = relative::chain(&tree.base, false, || scan.checkpoint()) else {
+        scan.issue(SOURCE);
+        return Status::Unavailable;
+    };
+    let Some(base_id) = base.last().map(relative::id) else {
+        scan.issue(SOURCE);
+        return Status::Unavailable;
+    };
+    let profile = if let Some(path) = &tree.profile {
+        let Some(chain) = relative::chain(path, false, || scan.checkpoint()) else {
+            scan.issue(SOURCE);
+            return Status::Unavailable;
+        };
+        let Some(id) = chain.last().map(relative::id) else {
+            scan.issue(SOURCE);
+            return Status::Unavailable;
+        };
+        if !ancestor(&base, id) {
+            scan.issue(SOURCE);
+            return Status::Unavailable;
+        }
+        Some(chain)
+    } else {
+        None
+    };
+    let Some(windows) = relative::chain(&tree.windows, false, || scan.checkpoint()) else {
+        scan.issue(SOURCE);
+        return Status::Unavailable;
+    };
+    let Some(windows_id) = windows.last().map(relative::id) else {
+        scan.issue(SOURCE);
+        return Status::Unavailable;
+    };
+    if !tree.mappings_still_current(|| scan.checkpoint()) {
+        scan.issue(SOURCE);
+        return Status::Unavailable;
+    }
+    let Some(root) = relative::chain(&tree.root, true, || scan.checkpoint()) else {
+        scan.issue(SOURCE);
+        return Status::Unavailable;
+    };
+    if !ancestor(&root, base_id) || root.iter().any(|entry| relative::id(entry) == windows_id) {
+        scan.issue(SOURCE);
+        return Status::Unavailable;
+    }
+    let Some(dir) = root.last() else {
+        scan.issue(SOURCE);
+        return Status::Unavailable;
+    };
+    let own = matches!(request.application.scope, ApplicationScope::User(_)).then_some(owner);
+    let mut state = Walker {
+        seen: HashSet::new(),
+        directories: 0,
+        limited: false,
+    };
+    state.seen.insert(relative::id(dir));
+    if !scan.observe(SOURCE) {
+        return Status::Partial;
+    }
+    let Some(object) = record(dir, true, own, scan) else {
+        scan.skip(SOURCE);
+        return Status::Unavailable;
+    };
+    if scan.push(object) {
+        walk(dir, 0, &tree, own, &mut state, scan);
+    }
+    // Previously emitted batches are not persistable if the final exact root,
+    // base/profile/system anchors or selected registration binding cannot be
+    // revalidated. A changed nested child is ordinary Partial; lost scope isn't.
+    let stable = scan.binding_checkpoint()
+        && tree.mappings_still_current(|| scan.binding_checkpoint())
+        && chain_still_valid(&root, scan)
+        && chain_still_valid(&base, scan)
+        && chain_still_valid(&windows, scan)
+        && profile
+            .as_ref()
+            .is_none_or(|chain| chain_still_valid(chain, scan))
+        && registry::verify_root_final(request, scan);
+    if !stable {
+        scan.invalidate_binding(SOURCE);
+    }
+    if state.limited {
+        Status::Truncated
+    } else {
+        Status::Complete
+    }
+}

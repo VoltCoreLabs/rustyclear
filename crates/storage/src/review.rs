@@ -1,6 +1,11 @@
 //! Binding a read-only review to the committed, exact observation. The SQLite
 //! record is evidence for display, never live authorization or helper trust.
+mod evidence_scan;
 mod seal;
+pub use evidence_scan::{
+    EvidencePrepareRequest, EvidenceScanAnchor, EvidenceScanHeader, EvidenceScanPage,
+    evidence_path_contains,
+};
 pub use seal::ReviewSeal;
 pub(crate) use seal::checked_plan_read;
 

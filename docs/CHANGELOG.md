@@ -1,5 +1,13 @@
 # Изменения
 
+## 2026-12-29 — F05 A+B, выбранное приложение и immutable evidence graph v8 (приёмка ожидается)
+
+- Ordinary UI «Связанные объекты» после актуального exact current sealed preview, отдельное описание области/локального хранения и явный Start; off-UI bounded native scan, actual source counters/status, cancellation/generation, read-only virtual rows/details/graph and file totals, Ready после точного metadata commit ack.
+- Native actual exact ARP registration names/types/lengths and MSI current identity/location recheck, physically checked strict eligible local install tree via held directory handles and actual relative file IDs. Bounded ≤5000 observed/64 batch/512 directories/depth16/20 s cooperative plus effective binding deadline, reparse/remote/unsafe/competing roots skipped/blocked, hardlinks dedup by physical identity, no file contents/registry raw values except necessary root locator only when tree requested; registry-only locator read absent. Exact selected primary before aliases, ambiguous competing drives and redirected AppData blocked; own RustyClear/recall/offline/unpinned denied. Final root/registration proof failure discards entire result, not valid partial.
+- Candidate/ObjectRef/typed static evidence/declared vs inferred edges, heuristic score only, negative hardlink/shared/context and protection, unknown-only ownership/restore, no automatic selection, no authorization or execution.
+- Additive SQLite v8 evidence_scans/objects/facts/dependencies, exact current review/scan/version recheck and cancellation checks before immutable metadata transaction and COMMIT, path/key/type/length/file identity metadata only local, bounded history Store pages ≤100. No inventory/audit/operation/foreign scope writes, no raw contents. Real isolated v7→8/stale/cancel/wrong-view/paging/reopen fixture + pure graph tests written; own source fmt/diff and static review, actual Windows CI/GUI/native runtime still pending.
+- F05 C/D open: expanded registry/Quick/Deep sources, bounded raw-byte RAM reader, independent MSI/shared owner and rule graph. F06 restoration/backup and F07 execution not implemented. See ROADMAP, no full F05 qualification from A+B.
+
 ## 2026-12-29 — F04-completion, локальное сравнение v7 и protected helper readiness (приёмка ожидается)
 
 - SQLite v7: exact per-revision legacy unsealed marker и versioned SHA-256 seal фактических immutable plan bytes и bound observed identity/app/scope/scan/revision/timestamps + fingerprints actual application/observation material. Атомарная запись и read-only проверка актуальности/сравнения, нет forged legacy digest, MAC/подписи/полномочия. UI показывает статус сравнения, не hash; preview не operation.

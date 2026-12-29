@@ -1,0 +1,783 @@
+//! Explicit selected-app, read-only object evidence lifecycle. Native I/O is
+//! downstream of a fresh Store anchor and a separate consent/start action.
+//! No operation, mutation plan, helper launch or deletion selection is created.
+use crate::review::ReviewTarget;
+use gpui::{ScrollHandle, UniformListScrollHandle};
+use rustyclear_domain::{
+    ApplicationId, CandidateId, EvidenceCoverage, EvidenceObjectKind, EvidenceScanId,
+    EvidenceScanResult, FileIdentity, MAX_EVIDENCE_OBJECTS, ObjectLocation, WindowsText,
+};
+use rustyclear_storage::{EvidencePrepareRequest, EvidenceScanAnchor, PlanVersion};
+use std::{
+    collections::HashMap,
+    ops::ControlFlow,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender, TryRecvError},
+    },
+};
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct EvidenceBinding {
+    pub target: ReviewTarget,
+    pub review_sequence: u64,
+    pub version: PlanVersion,
+}
+
+/// The scope summary is fixed from the current observed catalogue in RAM. It
+/// is deliberately a declaration, not a physical path/ownership proof.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct EvidenceScopeHint {
+    pub declared_path: Option<WindowsText>,
+    pub exact_competing_roots: Vec<(ApplicationId, WindowsText)>,
+    pub competing_count: usize,
+    pub competing_overflow: bool,
+    pub competing_conflict: bool,
+    pub declared_unrenderable: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EvidencePhase {
+    Consent,
+    Preparing,
+    Scanning,
+    Saving,
+    Ready,
+    Cancelled,
+    Denied,
+    Error,
+    Invalidated,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingStage {
+    Prepare,
+    Scan,
+    Commit,
+}
+struct Pending {
+    generation: u64,
+    stage: PendingStage,
+    cancelled: Arc<AtomicBool>,
+}
+
+pub(crate) struct EvidenceFailure {
+    phase: EvidencePhase,
+    detail: String,
+}
+impl EvidenceFailure {
+    pub fn new(phase: EvidencePhase, detail: impl Into<String>) -> Self {
+        Self {
+            phase,
+            detail: detail.into(),
+        }
+    }
+    pub fn storage(error: rustyclear_storage::StorageError, preparing: bool) -> Self {
+        use rustyclear_storage::StorageError as E;
+        match error {
+            E::EvidenceStale => Self::new(
+                EvidencePhase::Invalidated,
+                "Исходная проверка или точная область изменились; обновите список программ.",
+            ),
+            E::EvidenceCancelled => Self::new(
+                EvidencePhase::Cancelled,
+                "Перед сохранением запрос отменён.",
+            ),
+            other => Self::new(
+                if preparing {
+                    EvidencePhase::Denied
+                } else {
+                    EvidencePhase::Error
+                },
+                other.to_string(),
+            ),
+        }
+    }
+}
+pub(crate) struct EvidencePrepareJob {
+    pub generation: u64,
+    pub request: EvidencePrepareRequest,
+    pub cancelled: Arc<AtomicBool>,
+}
+pub(crate) struct EvidencePrepareCompletion {
+    pub generation: u64,
+    pub result: Result<EvidenceScanAnchor, EvidenceFailure>,
+}
+pub(crate) struct EvidenceNativeJob {
+    pub generation: u64,
+    anchor: EvidenceScanAnchor,
+    cancelled: Arc<AtomicBool>,
+}
+pub(crate) struct EvidenceNativeCompletion {
+    generation: u64,
+    anchor: EvidenceScanAnchor,
+    result: Result<EvidenceScanResult, EvidenceFailure>,
+}
+pub(crate) struct EvidenceCommitJob {
+    pub generation: u64,
+    pub anchor: EvidenceScanAnchor,
+    pub result: EvidenceScanResult,
+    pub cancelled: Arc<AtomicBool>,
+}
+pub(crate) struct EvidenceCommitCompletion {
+    pub generation: u64,
+    pub result: Result<(EvidenceScanId, EvidenceScanResult), EvidenceFailure>,
+}
+
+fn scan_failure(error: rustyclear_engine::evidence::EvidenceScanError) -> EvidenceFailure {
+    use rustyclear_engine::evidence::EvidenceScanError as E;
+    let (phase, detail) = match error {
+        E::Cancelled => (EvidencePhase::Cancelled, "Сканирование отменено."),
+        E::Invalidated => (
+            EvidencePhase::Invalidated,
+            "Точная регистрация или физический корень изменились. Прежние сведения отброшены; обновите список программ.",
+        ),
+        E::Expired => (
+            EvidencePhase::Invalidated,
+            "Исходная проверка устарела. Нужна новая предварительная проверка.",
+        ),
+        E::Clock => (
+            EvidencePhase::Invalidated,
+            "Не подтверждена актуальность данных по времени.",
+        ),
+        E::InvalidScope => (
+            EvidencePhase::Invalidated,
+            "Не подтверждена точная выбранная область.",
+        ),
+        E::InvalidNativeEvidence => (
+            EvidencePhase::Error,
+            "Не подтверждены согласованные нативные сведения.",
+        ),
+        E::Limit => (
+            EvidencePhase::Error,
+            "Превышено ограничение объёма сведений.",
+        ),
+    };
+    EvidenceFailure::new(phase, detail)
+}
+
+impl EvidenceNativeJob {
+    pub fn progress_channel() -> (SyncSender<EvidenceCoverage>, Receiver<EvidenceCoverage>) {
+        mpsc::sync_channel(8)
+    }
+    pub fn run(self, progress: SyncSender<EvidenceCoverage>) -> EvidenceNativeCompletion {
+        let result =
+            rustyclear_engine::evidence::scan_selected(&self.anchor, &self.cancelled, |event| {
+                if self.cancelled.load(Ordering::Acquire) {
+                    ControlFlow::Break(())
+                } else {
+                    // Intermediate updates are advisory; the final actual source
+                    // coverage always comes from the immutable completed result.
+                    let _ = progress.try_send(event);
+                    ControlFlow::Continue(())
+                }
+            })
+            .map_err(scan_failure);
+        EvidenceNativeCompletion {
+            generation: self.generation,
+            anchor: self.anchor,
+            result,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EvidenceFilter {
+    All,
+    Files,
+    Registry,
+}
+impl EvidenceFilter {
+    pub const ALL: [Self; 3] = [Self::All, Self::Files, Self::Registry];
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "Все",
+            Self::Files => "Файлы",
+            Self::Registry => "Реестр",
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct EvidenceFileTotals {
+    pub paths: usize,
+    pub unique: usize,
+    pub identity_unknown: usize,
+    pub logical_known: u128,
+    pub logical_unknown: usize,
+    pub allocated_known: u128,
+    pub allocated_unknown: usize,
+}
+impl EvidenceFileTotals {
+    fn from_result(result: &EvidenceScanResult) -> Self {
+        let mut totals = Self::default();
+        let mut sizes: HashMap<FileIdentity, (Option<u64>, Option<u64>)> = HashMap::new();
+        for row in result
+            .rows
+            .iter()
+            .filter(|row| row.kind == EvidenceObjectKind::File)
+        {
+            totals.paths += 1;
+            let ObjectLocation::File {
+                identity: Some(id), ..
+            } = &row.candidate.object.location
+            else {
+                totals.identity_unknown += 1;
+                continue;
+            };
+            let snapshot = &row.candidate.object.snapshot;
+            sizes
+                .entry(*id)
+                .and_modify(|(logical, allocated)| {
+                    if *logical != snapshot.logical_bytes {
+                        *logical = None;
+                    }
+                    if *allocated != snapshot.allocated_bytes {
+                        *allocated = None;
+                    }
+                })
+                .or_insert((snapshot.logical_bytes, snapshot.allocated_bytes));
+        }
+        totals.unique = sizes.len();
+        totals.logical_unknown = totals.identity_unknown;
+        totals.allocated_unknown = totals.identity_unknown;
+        for (logical, allocated) in sizes.into_values() {
+            match logical {
+                Some(bytes) => totals.logical_known += u128::from(bytes),
+                None => totals.logical_unknown += 1,
+            };
+            match allocated {
+                Some(bytes) => totals.allocated_known += u128::from(bytes),
+                None => totals.allocated_unknown += 1,
+            };
+        }
+        totals
+    }
+}
+
+pub(crate) struct EvidenceSession {
+    pub binding: EvidenceBinding,
+    pub scope: EvidenceScopeHint,
+    pub phase: EvidencePhase,
+    pub coverage: Vec<EvidenceCoverage>,
+    pub result: Option<EvidenceScanResult>,
+    pub totals: EvidenceFileTotals,
+    pub message: Option<String>,
+    pub filter: EvidenceFilter,
+    pub visible: Vec<usize>,
+    pub focused: Option<CandidateId>,
+    pub inspected: Option<CandidateId>,
+    pub show_coverage: bool,
+    pub scroll: UniformListScrollHandle,
+    pub horizontal: ScrollHandle,
+}
+impl EvidenceSession {
+    fn new(binding: EvidenceBinding, scope: EvidenceScopeHint) -> Self {
+        Self {
+            binding,
+            scope,
+            phase: EvidencePhase::Consent,
+            coverage: Vec::new(),
+            result: None,
+            totals: EvidenceFileTotals::default(),
+            message: None,
+            filter: EvidenceFilter::All,
+            visible: Vec::new(),
+            focused: None,
+            inspected: None,
+            show_coverage: false,
+            scroll: UniformListScrollHandle::default(),
+            horizontal: ScrollHandle::new(),
+        }
+    }
+    fn clear_result(&mut self) {
+        self.coverage.clear();
+        self.result = None;
+        self.totals = EvidenceFileTotals::default();
+        self.visible.clear();
+        self.focused = None;
+        self.inspected = None;
+        self.show_coverage = false;
+        self.scroll = UniformListScrollHandle::default();
+        self.horizontal = ScrollHandle::new();
+    }
+    fn apply_filter(&mut self) {
+        self.visible = self.result.as_ref().map_or_else(Vec::new, |result| {
+            result
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| match self.filter {
+                    EvidenceFilter::All => true,
+                    EvidenceFilter::Files => {
+                        matches!(row.candidate.object.location, ObjectLocation::File { .. })
+                    }
+                    EvidenceFilter::Registry => matches!(
+                        row.candidate.object.location,
+                        ObjectLocation::RegistryKey { .. } | ObjectLocation::RegistryValue { .. }
+                    ),
+                })
+                .map(|(index, _)| index)
+                .collect()
+        });
+        if self
+            .focused
+            .is_some_and(|id| self.visible_position(id).is_none())
+        {
+            self.focused = None;
+        }
+        if self
+            .inspected
+            .is_some_and(|id| self.visible_position(id).is_none())
+        {
+            self.inspected = None;
+        }
+        self.scroll = UniformListScrollHandle::default();
+    }
+    pub fn row(&self, visible_index: usize) -> Option<&rustyclear_domain::EvidenceGraphRow> {
+        if self.phase != EvidencePhase::Ready {
+            return None;
+        }
+        self.result
+            .as_ref()?
+            .rows
+            .get(*self.visible.get(visible_index)?)
+    }
+    pub fn visible_position(&self, id: CandidateId) -> Option<usize> {
+        self.visible.iter().position(|&index| {
+            self.result
+                .as_ref()
+                .and_then(|result| result.rows.get(index))
+                .is_some_and(|row| row.candidate.id == id)
+        })
+    }
+    pub fn inspected_row(&self) -> Option<&rustyclear_domain::EvidenceGraphRow> {
+        let index = self.visible_position(self.inspected?)?;
+        self.row(index)
+    }
+    fn set_filter(&mut self, filter: EvidenceFilter) {
+        self.filter = filter;
+        self.apply_filter();
+    }
+    fn set_progress(&mut self, event: EvidenceCoverage) {
+        if let Some(previous) = self
+            .coverage
+            .iter_mut()
+            .find(|row| row.source == event.source)
+        {
+            *previous = event;
+        } else {
+            self.coverage.push(event);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct EvidenceState {
+    pub active: Option<EvidenceSession>,
+    generation: u64,
+    pending: Option<Pending>,
+}
+impl EvidenceState {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    pub fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+    pub fn actively_scanning(&self, generation: u64) -> bool {
+        self.pending_matches(generation, PendingStage::Scan) && self.current_pending(generation)
+    }
+    pub fn enter(&mut self, binding: EvidenceBinding, scope: EvidenceScopeHint) {
+        self.leave();
+        self.active = Some(EvidenceSession::new(binding, scope));
+    }
+    pub fn leave(&mut self) {
+        if let Some(pending) = &self.pending {
+            pending.cancelled.store(true, Ordering::Release);
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.active = None;
+    }
+    pub fn invalidate(&mut self) -> bool {
+        let Some(session) = &mut self.active else {
+            return false;
+        };
+        if session.phase == EvidencePhase::Invalidated {
+            return false;
+        }
+        if let Some(pending) = &self.pending {
+            pending.cancelled.store(true, Ordering::Release);
+        }
+        self.generation = self.generation.wrapping_add(1);
+        session.clear_result();
+        session.phase = EvidencePhase::Invalidated;
+        session.message=Some("Исходная проверка устарела или изменился выбранный объект. Выполните новую предварительную проверку.".to_owned());
+        true
+    }
+    pub fn cancel(&mut self, generation: u64) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        let Some(session) = &mut self.active else {
+            return false;
+        };
+        // A started local SQLite transaction is not promised to be revoked.
+        if !matches!(
+            session.phase,
+            EvidencePhase::Preparing | EvidencePhase::Scanning
+        ) {
+            return false;
+        }
+        if let Some(pending) = &self.pending {
+            pending.cancelled.store(true, Ordering::Release);
+        }
+        self.generation = self.generation.wrapping_add(1);
+        session.clear_result();
+        session.phase = EvidencePhase::Cancelled;
+        session.message =
+            Some("Результат отменённой проверки не будет принят или сохранён.".to_owned());
+        true
+    }
+    pub fn reset(&mut self, generation: u64) -> bool {
+        if self.generation != generation || self.busy() {
+            return false;
+        }
+        let Some(session) = &mut self.active else {
+            return false;
+        };
+        if session.phase == EvidencePhase::Invalidated {
+            return false;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        session.clear_result();
+        session.phase = EvidencePhase::Consent;
+        session.message = None;
+        true
+    }
+    pub fn begin(
+        &mut self,
+        generation: u64,
+        request: EvidencePrepareRequest,
+    ) -> Option<EvidencePrepareJob> {
+        if self.busy() || self.generation != generation {
+            return None;
+        }
+        let session = self.active.as_mut()?;
+        if session.phase != EvidencePhase::Consent {
+            return None;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.pending = Some(Pending {
+            generation: self.generation,
+            stage: PendingStage::Prepare,
+            cancelled: cancelled.clone(),
+        });
+        session.phase = EvidencePhase::Preparing;
+        session.message = None;
+        Some(EvidencePrepareJob {
+            generation: self.generation,
+            request,
+            cancelled,
+        })
+    }
+    fn pending_matches(&self, generation: u64, stage: PendingStage) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| pending.generation == generation && pending.stage == stage)
+    }
+    fn current_pending(&self, generation: u64) -> bool {
+        self.active.is_some()
+            && self.generation == generation
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|p| !p.cancelled.load(Ordering::Acquire))
+    }
+    pub fn accept_prepare(
+        &mut self,
+        completion: EvidencePrepareCompletion,
+    ) -> Option<EvidenceNativeJob> {
+        if !self.pending_matches(completion.generation, PendingStage::Prepare) {
+            return None;
+        }
+        if !self.current_pending(completion.generation) {
+            self.pending = None;
+            return None;
+        }
+        let session = self.active.as_mut()?;
+        let anchor = match completion.result {
+            Ok(anchor)
+                if anchor.scope().application.id == session.binding.target.application_id
+                    && anchor.scope().application.scope == session.binding.target.scope
+                    && anchor.scope().application.install_location
+                        == session.scope.declared_path
+                    && anchor
+                        .competing_roots()
+                        .iter()
+                        .map(|root| (root.application_id, &root.path))
+                        .eq(session
+                            .scope
+                            .exact_competing_roots
+                            .iter()
+                            .map(|(id, path)| (*id, path)))
+                    && anchor
+                        .scope()
+                        .registrations
+                        .contains(&session.binding.target.identity) =>
+            {
+                anchor
+            }
+            Ok(_) => {
+                self.pending = None;
+                session.phase = EvidencePhase::Invalidated;
+                session.message = Some(
+                    "Область сохранённой проверки не совпала с выбранным приложением.".to_owned(),
+                );
+                return None;
+            }
+            Err(error) => {
+                self.pending = None;
+                session.phase = error.phase;
+                session.message = Some(error.detail);
+                return None;
+            }
+        };
+        let pending = self.pending.as_mut()?;
+        pending.stage = PendingStage::Scan;
+        session.phase = EvidencePhase::Scanning;
+        Some(EvidenceNativeJob {
+            generation: completion.generation,
+            anchor,
+            cancelled: pending.cancelled.clone(),
+        })
+    }
+    pub fn poll_progress(&mut self, generation: u64, receive: &Receiver<EvidenceCoverage>) -> bool {
+        if !self.pending_matches(generation, PendingStage::Scan)
+            || !self.current_pending(generation)
+        {
+            return false;
+        }
+        let Some(session) = &mut self.active else {
+            return false;
+        };
+        let mut changed = false;
+        for _ in 0..8 {
+            match receive.try_recv() {
+                Ok(event) => {
+                    session.set_progress(event);
+                    changed = true;
+                }
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            }
+        }
+        changed
+    }
+    pub fn accept_scan(
+        &mut self,
+        completion: EvidenceNativeCompletion,
+    ) -> Option<EvidenceCommitJob> {
+        if !self.pending_matches(completion.generation, PendingStage::Scan) {
+            return None;
+        }
+        if !self.current_pending(completion.generation) {
+            self.pending = None;
+            return None;
+        }
+        let session = self.active.as_mut()?;
+        let result = match completion.result {
+            Ok(result)
+                if result.id == completion.anchor.id()
+                    && result.application_id == session.binding.target.application_id
+                    && result.rows.len() <= MAX_EVIDENCE_OBJECTS
+                    && !result.coverage.iter().any(|row| {
+                        matches!(
+                            row.status,
+                            rustyclear_domain::EvidenceCoverageStatus::Cancelled
+                        )
+                    }) =>
+            {
+                result
+            }
+            Ok(_) => {
+                self.pending = None;
+                session.clear_result();
+                session.phase = EvidencePhase::Error;
+                session.message = Some(
+                    "Сканирование не дало согласованного результата для выбранной записи."
+                        .to_owned(),
+                );
+                return None;
+            }
+            Err(error) => {
+                self.pending = None;
+                session.clear_result();
+                session.phase = error.phase;
+                session.message = Some(error.detail);
+                return None;
+            }
+        };
+        let pending = self.pending.as_mut()?;
+        pending.stage = PendingStage::Commit;
+        session.coverage = result.coverage.clone();
+        session.phase = EvidencePhase::Saving;
+        Some(EvidenceCommitJob {
+            generation: completion.generation,
+            anchor: completion.anchor,
+            result,
+            cancelled: pending.cancelled.clone(),
+        })
+    }
+    pub fn accept_commit(&mut self, completion: EvidenceCommitCompletion) -> bool {
+        if !self.pending_matches(completion.generation, PendingStage::Commit) {
+            return false;
+        }
+        let current = self.current_pending(completion.generation);
+        self.pending = None;
+        if !current {
+            return true;
+        }
+        let Some(session) = self.active.as_mut() else {
+            return true;
+        };
+        match completion.result {
+            Ok((id, result))
+                if id == result.id
+                    && result.application_id == session.binding.target.application_id =>
+            {
+                session.coverage = result.coverage.clone();
+                session.phase = EvidencePhase::Ready;
+                session.totals = EvidenceFileTotals::from_result(&result);
+                session.result = Some(result);
+                session.filter = EvidenceFilter::All;
+                session.apply_filter();
+            }
+            result => {
+                session.clear_result();
+                let failure = result.err().unwrap_or_else(|| {
+                    EvidenceFailure::new(
+                        EvidencePhase::Error,
+                        "Не подтверждено сохранение точного результата.",
+                    )
+                });
+                session.phase = failure.phase;
+                session.message = Some(failure.detail);
+            }
+        }
+        true
+    }
+    pub fn filter(&mut self, generation: u64, filter: EvidenceFilter) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        let Some(session) = &mut self.active else {
+            return false;
+        };
+        if session.phase != EvidencePhase::Ready || session.show_coverage {
+            return false;
+        }
+        session.set_filter(filter);
+        true
+    }
+    pub fn inspect(&mut self, generation: u64, index: usize, id: CandidateId) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        let Some(session) = &mut self.active else {
+            return false;
+        };
+        if session.phase != EvidencePhase::Ready
+            || session.show_coverage
+            || session.row(index).is_none_or(|row| row.candidate.id != id)
+        {
+            return false;
+        }
+        session.focused = Some(id);
+        session.inspected = Some(id);
+        true
+    }
+    pub fn step(&mut self, down: bool) -> Option<usize> {
+        let session = self.active.as_mut()?;
+        if session.phase != EvidencePhase::Ready
+            || session.show_coverage
+            || session.visible.is_empty()
+        {
+            return None;
+        }
+        let index = match session.focused.and_then(|id| session.visible_position(id)) {
+            Some(index) if down => (index + 1).min(session.visible.len() - 1),
+            Some(index) => index.saturating_sub(1),
+            None if down => 0,
+            None => session.visible.len() - 1,
+        };
+        session.focused = Some(session.row(index)?.candidate.id);
+        Some(index)
+    }
+    pub fn inspect_focused(&mut self) -> bool {
+        let Some(session) = &mut self.active else {
+            return false;
+        };
+        let Some(id) = session.focused else {
+            return false;
+        };
+        if session.phase != EvidencePhase::Ready
+            || session.show_coverage
+            || session.visible_position(id).is_none()
+        {
+            return false;
+        }
+        session.inspected = Some(id);
+        true
+    }
+    pub fn close_inspector(&mut self) -> bool {
+        self.active
+            .as_mut()
+            .is_some_and(|session| session.inspected.take().is_some())
+    }
+}
+impl Drop for EvidenceState {
+    fn drop(&mut self) {
+        self.leave();
+    }
+}
+
+pub(crate) fn safe_display(value: &str) -> String {
+    let mut output: String=value.chars().take(2048).map(|character| {
+        if character.is_control() || matches!(character, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{206f}') { '\u{fffd}' } else {character}
+    }).collect();
+    if value.chars().nth(2048).is_some() {
+        output.push('…');
+    }
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_prepare_completion_drains_without_starting_native_worker() {
+        let mut state = EvidenceState::default();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        state.pending = Some(Pending {
+            generation: state.generation,
+            stage: PendingStage::Prepare,
+            cancelled: cancelled.clone(),
+        });
+        let previous = state.generation;
+        state.leave();
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(state.busy());
+        assert!(
+            state
+                .accept_prepare(EvidencePrepareCompletion {
+                    generation: previous,
+                    result: Err(EvidenceFailure::new(EvidencePhase::Error, "old"))
+                })
+                .is_none()
+        );
+        assert!(!state.busy());
+        assert!(state.active.is_none());
+    }
+}

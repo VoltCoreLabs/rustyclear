@@ -182,6 +182,97 @@ fn open_key<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
     Ok(owned)
 }
 
+/// Exact one already-observed ARP registration with every ancestor HKEY held.
+/// Only its own fixed Uninstall path, no generic key traversal or write rights.
+pub(crate) struct SelectedArp {
+    keys: Vec<OwnedKey>,
+    source: DiscoverySource,
+}
+impl SelectedArp {
+    pub(crate) fn handle(&self) -> Option<HKEY> {
+        self.keys.last().map(|key| key.0)
+    }
+    pub(crate) fn install_location(
+        &self,
+        cancel: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<Option<WindowsText>, ()> {
+        let mut scan = Scan::selected_evidence(cancel, deadline, |_| ControlFlow::Continue(()));
+        let key = self.handle().ok_or(())?;
+        let result = read_value(&mut scan, self.source, key, ArpProperty::InstallLocation)
+            .map_err(|_| ())?;
+        result.map_or(Ok(None), |value| value.text_utf16().map_err(|_| ()))
+    }
+    pub(crate) fn still_ordinary(&self, cancel: &AtomicBool, deadline: Instant) -> bool {
+        let mut scan = Scan::selected_evidence(cancel, deadline, |_| ControlFlow::Continue(()));
+        // Recheck each held key's literal link metadata; never query link destinations.
+        self.keys
+            .iter()
+            .all(|key| link_check(&mut scan, self.source, key.0).is_ok())
+    }
+}
+/// Native exact ARP evidence only; current process SID is independently read.
+/// The identity must be the full fixed discovery prefix plus ONE leaf. Never
+/// accepts another user's hive, merged HKCR, arbitrary path or fallback.
+pub(crate) fn open_selected_arp(
+    identity: &IdentityKey,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Result<SelectedArp, ()> {
+    if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
+        return Err(());
+    }
+    let IdentityKey::Arp { hive, view, key } = identity else {
+        return Err(());
+    };
+    let prefix: Vec<u16> = PATH_PREFIX.encode_utf16().collect();
+    let leaf = key.as_wide().strip_prefix(&prefix).ok_or(())?;
+    if leaf.is_empty() || leaf.len() > MAX_KEY_UNITS || leaf.contains(&0) || leaf.contains(&92) {
+        return Err(());
+    }
+    super::sid::ensure_unimpersonated().map_err(|_| ())?;
+    let own = super::sid::current_user_sid().map_err(|_| ())?;
+    let (source, root, flag, user) = match (hive, view) {
+        (RegistryHive::Machine, RegistryView::View32) => (
+            DiscoverySource::ArpMachine32,
+            HKEY_LOCAL_MACHINE,
+            KEY_WOW64_32KEY,
+            false,
+        ),
+        (RegistryHive::Machine, RegistryView::View64) => (
+            DiscoverySource::ArpMachine64,
+            HKEY_LOCAL_MACHINE,
+            KEY_WOW64_64KEY,
+            false,
+        ),
+        (RegistryHive::User(sid), RegistryView::Shared) if *sid == own => (
+            DiscoverySource::ArpCurrentUser,
+            HKEY_USERS,
+            REG_SAM_FLAGS(0),
+            true,
+        ),
+        _ => return Err(()),
+    };
+    let mut scan = Scan::selected_evidence(cancel, deadline, |_| ControlFlow::Continue(()));
+    let mut keys = Vec::with_capacity(PARTS.len() + 2);
+    if user {
+        let sid: Vec<u16> = own.as_str().encode_utf16().collect();
+        keys.push(open_key(&mut scan, source, root, &sid, flag, true).map_err(|_| ())?);
+    }
+    for component in PARTS {
+        let parent = keys.last().map_or(root, |key| key.0);
+        let name: Vec<u16> = component.encode_utf16().collect();
+        keys.push(open_key(&mut scan, source, parent, &name, flag, true).map_err(|_| ())?);
+    }
+    let parent = keys.last().ok_or(())?.0;
+    keys.push(open_key(&mut scan, source, parent, leaf, flag, false).map_err(|_| ())?);
+    let selected = SelectedArp { keys, source };
+    if !selected.still_ordinary(cancel, deadline) {
+        return Err(());
+    }
+    Ok(selected)
+}
+
 fn open_uninstall<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
     scan: &mut Scan<'_, F>,
     source: DiscoverySource,

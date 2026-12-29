@@ -1,0 +1,452 @@
+//! Selected-app evidence acquisition and conservative graph projection.
+//! No operation, mutation, backup or authorization is created by this module.
+use rustyclear_domain::{
+    Candidate, CandidateId, Confidence, DataCategory, EvidenceCoverage, EvidenceDeclaredRoot,
+    EvidenceFactReason, EvidenceGraphRow, EvidenceNativeEvent, EvidenceNativeObject,
+    EvidenceObjectKind, EvidenceOwnerEdge, EvidenceRelationship, EvidenceScanResult,
+    EvidenceScanScope, EvidenceSourceKind, IdentityKey, MAX_EVIDENCE_OBJECTS, ObjectId,
+    ObjectLocation, ObjectRef, Ownership, Protection, RestoreCapability, TimestampMs,
+};
+use rustyclear_storage::{EvidenceScanAnchor, evidence_path_contains};
+use std::{
+    ops::ControlFlow,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+#[derive(Debug)]
+pub enum EvidenceScanError {
+    Cancelled,
+    Expired,
+    Clock,
+    InvalidScope,
+    Invalidated,
+    InvalidNativeEvidence,
+    Limit,
+}
+impl std::fmt::Display for EvidenceScanError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Cancelled => "Сканирование отменено",
+            Self::Expired => "Наблюдение или предварительная проверка устарели",
+            Self::Clock => "Не удалось проверить время сканирования",
+            Self::InvalidScope => "Область сканирования не подтверждена",
+            Self::Invalidated => {
+                "Привязка выбранной регистрации или каталога изменилась; результат отброшен"
+            }
+            Self::InvalidNativeEvidence => "Не удалось проверить метаданные объекта",
+            Self::Limit => "Достигнут предел сканирования",
+        })
+    }
+}
+impl std::error::Error for EvidenceScanError {}
+fn wall_now() -> Result<TimestampMs, EvidenceScanError> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| i64::try_from(duration.as_millis()).ok())
+        .and_then(|raw| TimestampMs::new(raw).ok())
+        .ok_or(EvidenceScanError::Clock)
+}
+struct Deadline {
+    expires: TimestampMs,
+    deadline: Instant,
+    last_wall: TimestampMs,
+}
+impl Deadline {
+    fn new(anchor: &EvidenceScanAnchor, start: TimestampMs) -> Result<Self, EvidenceScanError> {
+        if start < anchor.prepared_at() {
+            return Err(EvidenceScanError::Clock);
+        }
+        let remaining = anchor
+            .expires_at()
+            .get()
+            .checked_sub(start.get())
+            .filter(|value| *value > 0)
+            .ok_or(EvidenceScanError::Expired)?;
+        let deadline = Instant::now()
+            .checked_add(Duration::from_millis(remaining as u64))
+            .ok_or(EvidenceScanError::Clock)?
+            .min(anchor.deadline());
+        Ok(Self {
+            expires: anchor.expires_at(),
+            deadline,
+            last_wall: start,
+        })
+    }
+    fn check(&mut self, cancel: &AtomicBool) -> Result<TimestampMs, EvidenceScanError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(EvidenceScanError::Cancelled);
+        }
+        let now = wall_now()?;
+        if now < self.last_wall {
+            return Err(EvidenceScanError::Clock);
+        }
+        if now >= self.expires || Instant::now() >= self.deadline {
+            return Err(EvidenceScanError::Expired);
+        }
+        self.last_wall = now;
+        Ok(now)
+    }
+}
+
+/// Actual source coverage and bounded batches from the native adapter. A
+/// successful return only means a metadata snapshot, not exclusive ownership.
+pub fn scan_selected(
+    anchor: &EvidenceScanAnchor,
+    cancel: &AtomicBool,
+    mut emit: impl FnMut(EvidenceCoverage) -> ControlFlow<()>,
+) -> Result<EvidenceScanResult, EvidenceScanError> {
+    anchor
+        .scope()
+        .validate()
+        .map_err(|_| EvidenceScanError::InvalidScope)?;
+    let started_at = wall_now()?;
+    let mut time = Deadline::new(anchor, started_at)?;
+    time.check(cancel)?;
+    let mut rows = Vec::new();
+    let mut error = None;
+    let summary = rustyclear_windows::evidence::scan_selected_app(
+        anchor.scope(),
+        cancel,
+        time.deadline,
+        |event| {
+            let result = (|| {
+                let now = time.check(cancel)?;
+                match event {
+                    EvidenceNativeEvent::Progress(coverage) => {
+                        coverage
+                            .validate()
+                            .map_err(|_| EvidenceScanError::InvalidNativeEvidence)?;
+                        if emit(coverage).is_break() {
+                            return Err(EvidenceScanError::Cancelled);
+                        }
+                    }
+                    EvidenceNativeEvent::Batch(batch) => {
+                        if batch.is_empty()
+                            || batch.len() > 64
+                            || rows.len().saturating_add(batch.len()) > MAX_EVIDENCE_OBJECTS
+                        {
+                            return Err(EvidenceScanError::Limit);
+                        }
+                        for observed in batch {
+                            if observed.snapshot.observed_at < started_at
+                                || observed.snapshot.observed_at > now
+                            {
+                                return Err(EvidenceScanError::InvalidNativeEvidence);
+                            }
+                            rows.push(graph_row(
+                                anchor.scope(),
+                                anchor.competing_roots(),
+                                observed,
+                            )?);
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(failure) = result {
+                error = Some(failure);
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        },
+    );
+    if let Some(error) = error {
+        return Err(error);
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Err(EvidenceScanError::Cancelled);
+    }
+    if summary.binding_invalidated {
+        return Err(EvidenceScanError::Invalidated);
+    }
+    let finished_at = time.check(cancel)?;
+    let result = EvidenceScanResult {
+        id: anchor.id(),
+        application_id: anchor.scope().application.id,
+        started_at,
+        finished_at,
+        coverage: summary.coverage,
+        rows,
+    };
+    if result.cancelled() {
+        return Err(EvidenceScanError::Cancelled);
+    }
+    result
+        .validate()
+        .map_err(|_| EvidenceScanError::InvalidNativeEvidence)?;
+    Ok(result)
+}
+fn graph_row(
+    scope: &EvidenceScanScope,
+    competing_roots: &[EvidenceDeclaredRoot],
+    observed: EvidenceNativeObject,
+) -> Result<EvidenceGraphRow, EvidenceScanError> {
+    observed
+        .validate()
+        .map_err(|_| EvidenceScanError::InvalidNativeEvidence)?;
+    use EvidenceFactReason as F;
+    let at = observed.snapshot.observed_at;
+    let mut reasons = Vec::new();
+    let mut owners = Vec::new();
+    let mut score = match observed.source {
+        EvidenceSourceKind::InstallTree => {
+            reasons.push(F::DeclaredInstallRoot);
+            reasons.push(F::PhysicalFileId);
+            owners.push(EvidenceOwnerEdge {
+                application_id: scope.application.id,
+                relationship: EvidenceRelationship::Inferred,
+            });
+            72
+        }
+        EvidenceSourceKind::Registration => {
+            reasons.push(F::ExactRegistration);
+            owners.push(EvidenceOwnerEdge {
+                application_id: scope.application.id,
+                relationship: EvidenceRelationship::Declared,
+            });
+            82
+        }
+    };
+    if let ObjectLocation::File { path, .. } = &observed.location {
+        let root = scope
+            .application
+            .install_location
+            .as_ref()
+            .ok_or(EvidenceScanError::InvalidScope)?;
+        if !evidence_path_contains(root, path)
+            .map_err(|_| EvidenceScanError::InvalidNativeEvidence)?
+        {
+            return Err(EvidenceScanError::InvalidNativeEvidence);
+        }
+        for other in competing_roots {
+            if evidence_path_contains(&other.path, path)
+                .map_err(|_| EvidenceScanError::InvalidNativeEvidence)?
+            {
+                // Such competing subtrees should never have been entered.
+                return Err(EvidenceScanError::InvalidNativeEvidence);
+            }
+            if observed.kind == EvidenceObjectKind::Directory
+                && evidence_path_contains(path, &other.path)
+                    .map_err(|_| EvidenceScanError::InvalidNativeEvidence)?
+            {
+                owners.push(EvidenceOwnerEdge {
+                    application_id: other.application_id,
+                    relationship: EvidenceRelationship::Inferred,
+                });
+            }
+        }
+        if owners.len() > 1 {
+            reasons.push(F::OtherDeclaredRoot);
+            score = score.min(59);
+        }
+        if observed.kind == EvidenceObjectKind::File
+            && observed.link_count.is_some_and(|links| links > 1)
+        {
+            reasons.push(F::MultipleLinks);
+            score = score.min(59);
+        }
+        if observed.kind == EvidenceObjectKind::Directory {
+            reasons.push(F::DirectoryContext);
+            score = score.min(59);
+        }
+    }
+    if let ObjectLocation::RegistryKey { hive, view, key }
+    | ObjectLocation::RegistryValue {
+        hive, view, key, ..
+    } = &observed.location
+    {
+        let mut exact = false;
+        for registration in &scope.registrations {
+            if let IdentityKey::Arp {
+                hive: expected_hive,
+                view: expected_view,
+                key: expected_key,
+            } = registration
+                && hive == expected_hive
+                && view == expected_view
+                && rustyclear_windows::discovery::registry_key_order(key, expected_key)
+                    .map_err(|_| EvidenceScanError::InvalidNativeEvidence)?
+                    == std::cmp::Ordering::Equal
+            {
+                exact = true;
+                break;
+            }
+        }
+        if !exact {
+            return Err(EvidenceScanError::InvalidNativeEvidence);
+        }
+    }
+    let mut protection = Protection::Unknown;
+    if scope.application.protection == Protection::Protected {
+        protection = Protection::Protected;
+        reasons.push(F::ProtectedApplication);
+    }
+    if let ObjectLocation::RegistryKey { hive, key, .. }
+    | ObjectLocation::RegistryValue { hive, key, .. } = &observed.location
+        && crate::security::protected_registry(hive, key)
+            == crate::security::RegistryProtection::Protected
+    {
+        protection = Protection::Protected;
+        reasons.push(F::ProtectedRegistry);
+    }
+    if protection == Protection::Unknown {
+        reasons.push(F::UnverifiedProtection);
+    }
+    reasons.push(F::UnverifiedOwnership);
+    // Association score is heuristic only, not probability or delete authority.
+    let candidate = Candidate {
+        id: CandidateId::new(),
+        size_bytes: observed.snapshot.logical_bytes,
+        object: ObjectRef {
+            id: ObjectId::new(),
+            location: observed.location,
+            snapshot: observed.snapshot,
+        },
+        evidence: reasons.into_iter().map(|reason| reason.fact(at)).collect(),
+        confidence: Confidence::new(score).map_err(|_| EvidenceScanError::InvalidNativeEvidence)?,
+        ownership: Ownership::Unknown,
+        protection,
+        category: DataCategory::Unknown,
+        restore: RestoreCapability::Unknown,
+    };
+    let row = EvidenceGraphRow {
+        candidate,
+        kind: observed.kind,
+        source: observed.source,
+        link_count: observed.link_count,
+        owners,
+    };
+    row.validate(scope.application.id)
+        .map_err(|_| EvidenceScanError::InvalidNativeEvidence)?;
+    Ok(row)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustyclear_domain::{
+        Application, ApplicationId, ApplicationScope, Architecture, FileIdentity,
+        InstallationSource, InstallationType, ObjectSnapshot, RegistryHive, RegistryView,
+        ReviewSuggestion, SignatureStatus, WindowsText,
+    };
+    fn text(value: &str) -> WindowsText {
+        WindowsText::new(value.encode_utf16().collect()).expect("fixture text")
+    }
+    #[test]
+    fn exact_graph_association_keeps_competing_root_hardlinks_and_unknown_owner_blocked() {
+        let at = TimestampMs::new(1).expect("time");
+        let selected = ApplicationId::new();
+        let other = ApplicationId::new();
+        let identity = IdentityKey::Arp {
+            hive: RegistryHive::Machine,
+            view: RegistryView::View64,
+            key: text(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\SyntheticGraph"),
+        };
+        let root = text(r"C:\Program Files\Fixture");
+        let competing = text(r"C:\Program Files\Fixture\Other");
+        let scope = EvidenceScanScope {
+            application: Application {
+                id: selected,
+                identity: identity.clone(),
+                name: "Synthetic graph".into(),
+                version: None,
+                publisher: None,
+                architecture: Architecture::X64,
+                installation_type: InstallationType::Win32,
+                installation_source: InstallationSource::Arp,
+                scope: ApplicationScope::Machine,
+                install_location: Some(root.clone()),
+                executable: None,
+                signature: SignatureStatus::Unknown,
+                estimated_size: None,
+                installation_date: None,
+                observed_at: at,
+                protection: Protection::Unknown,
+                claims: vec![],
+                dependencies: vec![],
+            },
+            registrations: vec![identity],
+            competing_roots: vec![competing.clone()],
+        };
+        let roots = vec![EvidenceDeclaredRoot {
+            application_id: other,
+            path: competing,
+        }];
+        let object =
+            |path: WindowsText, kind: EvidenceObjectKind, links: u32| EvidenceNativeObject {
+                source: EvidenceSourceKind::InstallTree,
+                kind,
+                location: ObjectLocation::File {
+                    path,
+                    identity: Some(FileIdentity {
+                        volume_serial: 1,
+                        file_id: [1; 16],
+                    }),
+                    owner_sid: None,
+                },
+                snapshot: ObjectSnapshot {
+                    observed_at: at,
+                    logical_bytes: (kind == EvidenceObjectKind::File).then_some(12),
+                    allocated_bytes: (kind == EvidenceObjectKind::File).then_some(4096),
+                    content_sha256: None,
+                },
+                link_count: Some(links),
+            };
+        let parent = graph_row(
+            &scope,
+            &roots,
+            object(root, EvidenceObjectKind::Directory, 1),
+        )
+        .expect("directory context");
+        assert_eq!(parent.owners.len(), 2);
+        assert!(parent.owners.iter().any(|edge| edge.application_id == other
+            && edge.relationship == EvidenceRelationship::Inferred));
+        assert_eq!(parent.candidate.ownership, Ownership::Unknown);
+        assert_eq!(
+            parent.candidate.review_suggestion(),
+            ReviewSuggestion::DoNotSelect
+        );
+        let file = graph_row(
+            &scope,
+            &roots,
+            object(
+                text(r"\\?\C:\Program Files\Fixture\data.bin"),
+                EvidenceObjectKind::File,
+                2,
+            ),
+        )
+        .expect("hardlink metadata");
+        assert!(file.candidate.confidence.get() < 60);
+        assert_eq!(file.candidate.object.snapshot.allocated_bytes, Some(4096));
+        assert_eq!(
+            file.candidate.review_suggestion(),
+            ReviewSuggestion::DoNotSelect
+        );
+        assert!(
+            graph_row(
+                &scope,
+                &roots,
+                object(
+                    text(r"C:\Program Files\Fixture\Other\file"),
+                    EvidenceObjectKind::File,
+                    1
+                )
+            )
+            .is_err()
+        );
+        assert!(
+            graph_row(
+                &scope,
+                &roots,
+                object(
+                    text(r"C:\Program Files\Fixture2\file"),
+                    EvidenceObjectKind::File,
+                    1
+                )
+            )
+            .is_err()
+        );
+    }
+}

@@ -37,6 +37,9 @@ pub(crate) fn programs(
     palette: Palette,
     cx: &Context<Desktop>,
 ) -> Div {
+    if desktop.evidence.active.is_some() {
+        return super::evidence::evidence_screen(desktop, window, palette, cx);
+    }
     if desktop.review.active.is_some() {
         return super::review::review_screen(desktop, palette, cx);
     }

@@ -4,7 +4,12 @@ use gpui::{
     AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable, Font, IntoElement, Pixels,
     Point, Render, ScrollHandle, ScrollStrategy, Subscription, Window, actions, point, px,
 };
-use rustyclear_domain::{ApplicationId, OperationId};
+use rustyclear_domain::{
+    ApplicationId, CandidateId, EvidenceDeclaredRoot, MAX_EVIDENCE_COMPETING_ROOTS,
+    MAX_EVIDENCE_PATH_UNITS, OperationId,
+};
+use rustyclear_engine::review::ReviewComparison;
+use rustyclear_storage::{DryRunRequest, EvidencePrepareRequest, PlanVersion};
 use rustyclear_ui::{
     components::{
         HistoryErrorLocation,
@@ -20,6 +25,10 @@ use rustyclear_ui::{
 use rustyclear_windows::{HostStatus, probe_host};
 
 use crate::{
+    evidence_scan::{
+        EvidenceBinding, EvidenceFilter, EvidenceNativeJob, EvidencePhase, EvidenceScopeHint,
+        EvidenceState,
+    },
     helper_diagnostics::HelperDiagnostics,
     history_state::{HistoryRequest, HistoryView},
     inventory::{
@@ -33,7 +42,10 @@ use crate::{
     program_menu::ProgramMenu,
     review::{ReviewContent, ReviewState},
     shell::{self, ShellView},
-    storage_worker::{LayoutState, ShellState, StorageState, ThemeState},
+    storage_worker::{
+        EvidenceStorageCompletion, EvidenceStorageJob, LayoutState, ShellState, StorageState,
+        ThemeState,
+    },
     views,
 };
 
@@ -103,6 +115,14 @@ pub(super) enum Command {
     HistoryBack(u64),
     CheckProtectedHelper(u64),
     CancelProtectedHelper(u64),
+    OpenEvidence(u64),
+    StartEvidence(u64),
+    CancelEvidence(u64),
+    ResetEvidence(u64),
+    BackEvidence(u64),
+    CloseEvidenceInspector(u64),
+    ToggleEvidenceCoverage(u64),
+    FilterEvidence(u64, EvidenceFilter),
 }
 
 pub(super) struct Desktop {
@@ -140,6 +160,16 @@ pub(super) struct Desktop {
     #[cfg(test)]
     fixture_mode: bool,
     pub review: ReviewState,
+    pub evidence: EvidenceState,
+    pub evidence_open_focus: FocusHandle,
+    pub evidence_back_focus: FocusHandle,
+    pub evidence_start_focus: FocusHandle,
+    pub evidence_cancel_focus: FocusHandle,
+    pub evidence_reset_focus: FocusHandle,
+    pub evidence_filter_focus: [FocusHandle; 3],
+    pub evidence_list_focus: FocusHandle,
+    pub evidence_details_focus: FocusHandle,
+    pub evidence_coverage_focus: FocusHandle,
     pub review_open_focus: FocusHandle,
     pub review_back_focus: FocusHandle,
     pub review_recheck_focus: FocusHandle,
@@ -303,6 +333,18 @@ impl Desktop {
             #[cfg(test)]
             fixture_mode: false,
             review: ReviewState::default(),
+            evidence: EvidenceState::default(),
+            evidence_open_focus: cx.focus_handle().tab_index(7).tab_stop(true),
+            evidence_back_focus: cx.focus_handle().tab_index(5).tab_stop(true),
+            evidence_start_focus: cx.focus_handle().tab_index(6).tab_stop(true),
+            evidence_cancel_focus: cx.focus_handle().tab_index(6).tab_stop(true),
+            evidence_reset_focus: cx.focus_handle().tab_index(6).tab_stop(true),
+            evidence_filter_focus: std::array::from_fn(|i| {
+                cx.focus_handle().tab_index(7 + i as isize).tab_stop(true)
+            }),
+            evidence_list_focus: cx.focus_handle().tab_index(10).tab_stop(true),
+            evidence_details_focus: cx.focus_handle().tab_index(11).tab_stop(true),
+            evidence_coverage_focus: cx.focus_handle().tab_index(7).tab_stop(true),
             review_open_focus: cx.focus_handle().tab_index(17).tab_stop(true),
             review_back_focus: cx.focus_handle().tab_index(5).tab_stop(true),
             review_recheck_focus: cx.focus_handle().tab_index(6).tab_stop(true),
@@ -368,6 +410,7 @@ impl Desktop {
             view.update(cx, |this, cx| {
                 this.loaded_scope.leave();
                 this.helper_diagnostics.leave();
+                this.evidence.leave();
                 this.history.leave();
                 this.history.active = this.page == Page::History;
                 this.storage.cancel_history();
@@ -455,8 +498,33 @@ impl Desktop {
         {
             return;
         }
+        // A selected evidence screen is independent of underlying program
+        // table/review actions. Hidden/stale controls cannot launch a scan,
+        // open a path, re-plan or adjust object selection for mutation.
+        if self.evidence.active.is_some()
+            && !matches!(
+                command,
+                Command::Open(_)
+                    | Command::SetTheme(_)
+                    | Command::SetSidebarPreference(_)
+                    | Command::ToggleSidebarCompact
+                    | Command::ToggleSidebarGroup(_)
+                    | Command::RetryShellSave
+                    | Command::Refresh
+                    | Command::StartEvidence(_)
+                    | Command::CancelEvidence(_)
+                    | Command::ResetEvidence(_)
+                    | Command::BackEvidence(_)
+                    | Command::CloseEvidenceInspector(_)
+                    | Command::ToggleEvidenceCoverage(_)
+                    | Command::FilterEvidence(_, _)
+            )
+        {
+            return;
+        }
         match command {
             Command::Open(page) => {
+                self.evidence.leave();
                 if page != self.page {
                     self.helper_diagnostics.leave();
                 }
@@ -485,7 +553,12 @@ impl Desktop {
                 }
             }
             Command::Refresh => {
-                if self.page == Page::Programs {
+                if self.evidence.active.is_some() {
+                    self.validate_evidence_target();
+                    if self.evidence.reset(self.evidence.generation()) {
+                        window.focus(&self.evidence_start_focus);
+                    }
+                } else if self.page == Page::Programs {
                     if self.review.active.is_some() {
                         let current = self.inventory.review_target();
                         if !self.review.invalidated()
@@ -616,6 +689,48 @@ impl Desktop {
             Command::CancelProtectedHelper(generation) => {
                 if self.page == Page::Settings && self.helper_diagnostics.cancel(generation) {
                     window.focus(&self.settings_focus);
+                }
+            }
+            Command::OpenEvidence(sequence) => self.open_evidence(sequence, window, cx),
+            Command::StartEvidence(generation) => self.start_evidence(generation, window, cx),
+            Command::CancelEvidence(generation) => {
+                if self.evidence.cancel(generation) {
+                    window.focus(&self.evidence_back_focus);
+                }
+            }
+            Command::ResetEvidence(generation) => {
+                self.validate_evidence_target();
+                if self.evidence.reset(generation) {
+                    window.focus(&self.evidence_start_focus);
+                }
+            }
+            Command::BackEvidence(generation) => {
+                if self.evidence.generation() == generation && self.evidence.active.is_some() {
+                    self.evidence.leave();
+                    if self.evidence_binding().is_some() {
+                        window.focus(&self.evidence_open_focus);
+                    } else {
+                        window.focus(&self.review_back_focus);
+                    }
+                }
+            }
+            Command::CloseEvidenceInspector(generation) => {
+                if self.evidence.generation() == generation && self.evidence.close_inspector() {
+                    window.focus(&self.evidence_list_focus);
+                }
+            }
+            Command::ToggleEvidenceCoverage(generation) => {
+                if self.evidence.generation() == generation
+                    && let Some(session) = self.evidence.active.as_mut()
+                    && session.phase == EvidencePhase::Ready
+                {
+                    session.show_coverage = !session.show_coverage;
+                    window.focus(&self.evidence_coverage_focus);
+                }
+            }
+            Command::FilterEvidence(generation, filter) => {
+                if self.evidence.filter(generation, filter) {
+                    window.focus(&self.evidence_list_focus);
                 }
             }
             Command::RetryShellSave => {
@@ -1060,6 +1175,261 @@ impl Desktop {
         cx.notify();
     }
 
+    pub(crate) fn evidence_binding(&self) -> Option<EvidenceBinding> {
+        if self.page != Page::Programs || self.loaded_scope.active || !self.native_scan_available()
+        {
+            return None;
+        }
+        let session = self.review.active.as_ref()?;
+        let ReviewContent::Ready(report) = &session.content else {
+            return None;
+        };
+        if report.comparison != ReviewComparison::Matched
+            || !self.review.eligible(&session.target)
+            || !self.review.current(self.inventory.review_target().as_ref())
+        {
+            return None;
+        }
+        Some(EvidenceBinding {
+            target: session.target.clone(),
+            review_sequence: session.sequence,
+            version: PlanVersion {
+                id: report.plan.id(),
+                revision: report.plan.revision(),
+            },
+        })
+    }
+
+    fn evidence_inputs(
+        &self,
+        binding: &EvidenceBinding,
+    ) -> Option<(EvidencePrepareRequest, EvidenceScopeHint)> {
+        let row = self.inventory.current_row(binding.target.application_id)?;
+        let mut competing = Vec::new();
+        let mut path_units = 0usize;
+        let mut overflow = false;
+        let mut conflicting = false;
+        for other in self
+            .inventory
+            .catalog
+            .iter()
+            .filter(|other| other.application.id != binding.target.application_id)
+        {
+            let Some(path) = other.application.install_location.as_ref() else {
+                continue;
+            };
+            if !other.stable_id || other.observation.is_none() {
+                // A known RAM-only/conflicting registration cannot be
+                // authenticated by the Store. Do not silently drop its root.
+                conflicting = true;
+                break;
+            }
+            path_units = path_units.saturating_add(path.as_wide().len());
+            if competing.len() >= MAX_EVIDENCE_COMPETING_ROOTS
+                || path_units > MAX_EVIDENCE_PATH_UNITS
+            {
+                overflow = true;
+                break;
+            }
+            competing.push(EvidenceDeclaredRoot {
+                application_id: other.application.id,
+                path: path.clone(),
+            });
+        }
+        let competing_count = competing.len();
+        let declared_unrenderable = row
+            .application
+            .install_location
+            .as_ref()
+            .is_some_and(|path| {
+                String::from_utf16(path.as_wide()).map_or(true, |text| {
+                    crate::evidence_scan::safe_display(&text) != text
+                })
+            });
+        let declared_install_location = if overflow || conflicting || declared_unrenderable {
+            competing.clear();
+            None
+        } else {
+            row.application.install_location.clone()
+        };
+        let scope = EvidenceScopeHint {
+            declared_path: declared_install_location.clone(),
+            exact_competing_roots: competing
+                .iter()
+                .map(|root| (root.application_id, root.path.clone()))
+                .collect(),
+            competing_count,
+            competing_overflow: overflow,
+            competing_conflict: conflicting,
+            declared_unrenderable,
+        };
+        Some((
+            EvidencePrepareRequest {
+                review: DryRunRequest {
+                    observation: binding.target.observation,
+                    application_id: binding.target.application_id,
+                    expected_identity: binding.target.identity.clone(),
+                    expected_scope: binding.target.scope.clone(),
+                    expected_observed_at: binding.target.observed_at,
+                    previous: Some(binding.version),
+                },
+                version: binding.version,
+                declared_install_location,
+                competing_roots: competing,
+            },
+            scope,
+        ))
+    }
+
+    fn open_evidence(&mut self, sequence: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.evidence.active.is_some() || !window.is_window_active() {
+            return;
+        }
+        let Some(binding) = self
+            .evidence_binding()
+            .filter(|binding| binding.review_sequence == sequence)
+        else {
+            return;
+        };
+        let Some((_, scope)) = self.evidence_inputs(&binding) else {
+            return;
+        };
+        self.evidence.enter(binding, scope);
+        window.focus(&self.evidence_back_focus);
+        cx.notify();
+    }
+    fn validate_evidence_target(&mut self) {
+        if let Some(session) = &self.evidence.active
+            && self.evidence_binding().as_ref() != Some(&session.binding)
+        {
+            self.evidence.invalidate();
+        }
+    }
+    fn propagate_evidence_invalidation(&mut self) {
+        if self
+            .evidence
+            .active
+            .as_ref()
+            .is_some_and(|session| session.phase == EvidencePhase::Invalidated)
+        {
+            self.review.invalidate("Точная область или регистрационные сведения больше не подтверждены. Обновите список программ.");
+        }
+    }
+    fn start_evidence(&mut self, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if !window.is_window_active() {
+            return;
+        }
+        self.validate_evidence_target();
+        let Some(binding) = self.evidence_binding() else {
+            return;
+        };
+        let Some((request, scope)) = self.evidence_inputs(&binding) else {
+            return;
+        };
+        if self
+            .evidence
+            .active
+            .as_ref()
+            .is_none_or(|session| session.binding != binding || session.scope != scope)
+        {
+            self.evidence.invalidate();
+            return;
+        }
+        if let Some(job) = self.evidence.begin(generation, request) {
+            window.focus(&self.evidence_back_focus);
+            self.storage
+                .queue_evidence(EvidenceStorageJob::Prepare(Box::new(job)));
+            self.accept_evidence_storage(window, cx);
+            self.poll_storage(window, cx);
+        }
+    }
+    fn accept_evidence_storage(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(completion) = self.storage.evidence_result.take() else {
+            return;
+        };
+        self.validate_evidence_target();
+        match completion {
+            EvidenceStorageCompletion::Prepare(completion) => {
+                if let Some(job) = self.evidence.accept_prepare(*completion) {
+                    self.run_evidence(job, window, cx);
+                }
+            }
+            EvidenceStorageCompletion::Commit(completion) => {
+                self.evidence.accept_commit(*completion);
+            }
+        }
+        self.propagate_evidence_invalidation();
+        cx.notify();
+    }
+    fn run_evidence(&mut self, job: EvidenceNativeJob, window: &Window, cx: &mut Context<Self>) {
+        let generation = job.generation;
+        let (send, receive) = EvidenceNativeJob::progress_channel();
+        let executor = cx.background_executor().clone();
+        let task = executor.spawn(async move { job.run(send) });
+        let timer = executor.clone();
+        cx.spawn_in(window, async move |view, cx| {
+            loop {
+                timer.timer(Duration::from_millis(80)).await;
+                let update = view.update_in(cx, |this, _, cx| {
+                    this.validate_evidence_target();
+                    if this.evidence.poll_progress(generation, &receive) {
+                        cx.notify();
+                    }
+                    this.evidence.actively_scanning(generation)
+                });
+                if !matches!(update, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                this.validate_evidence_target();
+                if let Some(job) = this.evidence.accept_scan(result) {
+                    this.storage
+                        .queue_evidence(EvidenceStorageJob::Commit(Box::new(job)));
+                    this.accept_evidence_storage(window, cx);
+                    this.poll_storage(window, cx);
+                }
+                this.propagate_evidence_invalidation();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    pub(crate) fn inspect_evidence(
+        &mut self,
+        generation: u64,
+        index: usize,
+        id: CandidateId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.validate_evidence_target();
+        if self.evidence.inspect(generation, index, id) {
+            window.focus(&self.evidence_details_focus);
+            cx.notify();
+        }
+    }
+    pub(crate) fn evidence_step(&mut self, down: bool, cx: &mut Context<Self>) {
+        self.validate_evidence_target();
+        if let Some(index) = self.evidence.step(down)
+            && let Some(session) = &self.evidence.active
+        {
+            session.scroll.scroll_to_item(index, ScrollStrategy::Top);
+            cx.notify();
+        }
+    }
+    pub(crate) fn inspect_focused_evidence(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.validate_evidence_target();
+        if self.evidence.inspect_focused() {
+            window.focus(&self.evidence_details_focus);
+            cx.notify();
+        }
+    }
+
     fn poll_storage(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.storage.polling || !self.storage.busy() {
             return;
@@ -1076,6 +1446,7 @@ impl Desktop {
                     this.accept_inventory_commit(window, cx);
                     this.accept_review_result(window, cx);
                     this.accept_history_result(window, cx);
+                    this.accept_evidence_storage(window, cx);
                     let busy = this.storage.busy();
                     if !busy {
                         this.storage.polling = false;
@@ -1131,7 +1502,10 @@ impl Desktop {
         }
     }
     fn start_inventory(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.loaded_scope.active || !self.native_scan_available() {
+        if self.loaded_scope.active
+            || self.evidence.active.is_some()
+            || !self.native_scan_available()
+        {
             return;
         }
         if self.inventory.busy() {
@@ -1255,7 +1629,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.loaded_scope.active {
+        if self.loaded_scope.active || self.evidence.active.is_some() {
             return;
         }
         self.inventory.row_event(id, event);
@@ -1331,7 +1705,7 @@ impl Desktop {
     }
 
     fn start_review(&mut self, recheck: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.loaded_scope.active {
+        if self.loaded_scope.active || self.evidence.active.is_some() {
             return;
         }
         self.inventory.layout.cancel(&mut self.inventory.columns);
@@ -1369,6 +1743,7 @@ impl Desktop {
                 "Выбранное приложение или наблюдение изменилось. Прежняя проверка недействительна.",
             );
         }
+        self.validate_evidence_target();
     }
 
     fn accept_review_result(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -1396,6 +1771,7 @@ impl Desktop {
                 let update = view.update_in(cx, |this, _, cx| {
                     let fresh = this.review.check_expiry(sequence);
                     if !fresh {
+                        this.validate_evidence_target();
                         cx.notify();
                     }
                     fresh
@@ -1409,6 +1785,7 @@ impl Desktop {
     }
 
     fn close_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.evidence.leave();
         self.review.close();
         if self
             .inventory
@@ -1536,7 +1913,10 @@ impl Desktop {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> ProgramIcon {
-        if self.loaded_scope.active || !self.native_scan_available() {
+        if self.loaded_scope.active
+            || self.evidence.active.is_some()
+            || !self.native_scan_available()
+        {
             return ProgramIcon::Unavailable;
         }
         let Some(row) = self.inventory.row(index) else {
@@ -1606,7 +1986,10 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.loaded_scope.active || self.inventory.current_row(id).is_none() {
+        if self.loaded_scope.active
+            || self.evidence.active.is_some()
+            || self.inventory.current_row(id).is_none()
+        {
             return;
         }
         self.inventory.layout.cancel(&mut self.inventory.columns);
@@ -1706,6 +2089,7 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         if self.loaded_scope.active
+            || self.evidence.active.is_some()
             || !self.native_scan_available()
             || !window.is_window_active()
             || !self.table_focus.is_focused(window)

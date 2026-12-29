@@ -28,6 +28,10 @@ pub enum StorageError {
     Conflict(&'static str),
     #[error("Достигнут предел локального хранилища ({0})")]
     Limit(&'static str),
+    #[error("Исходное наблюдение или область сканирования устарели")]
+    EvidenceStale,
+    #[error("Сохранение сканирования отменено")]
+    EvidenceCancelled,
 }
 
 pub(crate) fn io<T>(stage: &'static str, result: std::io::Result<T>) -> Result<T, StorageError> {

@@ -12,10 +12,20 @@ mod msi;
 #[cfg(windows)]
 mod registry;
 #[cfg(windows)]
+pub(crate) use msi::selected_msi_snapshot;
+#[cfg(windows)]
+pub(crate) use registry::{SelectedArp, open_selected_arp};
+#[cfg(windows)]
 mod sid;
 
 use rustyclear_domain::{NativeErrorCode, WindowsText};
 use std::{cmp::Ordering, ops::ControlFlow, sync::atomic::AtomicBool};
+
+/// Recheck that a native worker callback did not change thread identity.
+#[cfg(windows)]
+pub(crate) fn evidence_scope_still_unimpersonated() -> bool {
+    sid::ensure_unimpersonated().is_ok()
+}
 
 /// Compare exact UTF-16 registry key text using Windows ordinal case-insensitive
 /// semantics. The caller must first match the registry hive, view, and user SID.
