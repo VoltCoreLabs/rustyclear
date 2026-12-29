@@ -5,9 +5,11 @@ use crate::theme::{ColorRole as C, Palette, Radius, Spacing, TextStyle};
 
 use super::{
     QUARANTINE_EVENT_LIMIT, QuarantineCheckState, QuarantineDetailData, QuarantineManifestStatus,
-    byte_label, fact,
+    QuarantinePayloadKind, byte_label, fact,
     lifecycle::file_lifecycle_panel,
-    notice, section,
+    notice,
+    registry_lifecycle::registry_lifecycle_panel,
+    section,
     verification::{check_panel, current_bytes_matched},
 };
 
@@ -34,7 +36,7 @@ pub fn quarantine_detail_panel(
         .child(fact("Статус по журналу", row.status.label(), palette))
         .child(fact("Ревизия записи", data.revision.to_string(), palette))
         .child(fact("Создано", row.created_at.clone(), palette))
-        .child(fact("Обновлено в учёте", data.updated_at.clone(), palette))
+        .child(fact("Обновлено в манифесте", data.updated_at.clone(), palette))
         .child(fact("Ожидаемый объём по манифесту", byte_label(row.expected_bytes),palette));
     if row.journal_unresolved {
         recorded = recorded.child(notice(
@@ -52,13 +54,21 @@ pub fn quarantine_detail_panel(
             palette,
         ));
     }
-    recorded = match &data.original_location {
-        Some(location) => recorded.child(original_location(location, palette)),
-        None => recorded.child(fact(
+    recorded = if data.registry_lifecycle.is_some() {
+        recorded.child(fact(
             "Исходное расположение по манифесту",
-            "Не отображается или недоступно",
+            "Не отображается для изолированной записи реестра",
             palette,
-        )),
+        ))
+    } else {
+        match &data.original_location {
+            Some(location) => recorded.child(original_location(location, palette)),
+            None => recorded.child(fact(
+                "Исходное расположение по манифесту",
+                "Не отображается или недоступно",
+                palette,
+            )),
+        }
     };
     recorded = recorded
         .child(fact("Изменение исходного объекта по журналу", data.source.label(),palette))
@@ -77,11 +87,14 @@ pub fn quarantine_detail_panel(
         .gap(Spacing::S12.px())
         .child(recorded)
         .child(receipt_panel(data, palette))
-        .child(file_lifecycle_panel(
-            data.file_lifecycle.as_ref(),
-            row.kind,
-            palette,
-        ))
+        .child(match row.kind {
+            QuarantinePayloadKind::File => {
+                file_lifecycle_panel(data.file_lifecycle.as_ref(), row.kind, palette)
+            }
+            QuarantinePayloadKind::RegistryValue => {
+                registry_lifecycle_panel(data.registry_lifecycle.as_ref(), palette)
+            }
+        })
         .child(check_panel(data, check, palette))
         .child(history(data, palette))
         .child(action_blockers(data, check, palette))

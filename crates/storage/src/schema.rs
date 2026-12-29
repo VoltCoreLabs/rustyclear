@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior, limits::Limit};
 use crate::error::{StorageError, sql};
 
 pub(crate) const APPLICATION_ID: u32 = 0x52535443;
-pub(crate) const SCHEMA_VERSION: u32 = 17;
+pub(crate) const SCHEMA_VERSION: u32 = 18;
 pub(crate) const MAX_DATABASE_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const MAX_RECORD_BYTES: usize = 2 * 1024 * 1024;
 
@@ -356,6 +356,13 @@ const SCHEMA_V17: &[(&str, &str, &str)] = &[(
     "CREATE TABLE quarantine_file_events (item_id TEXT NOT NULL REFERENCES quarantine_manifests(id), sequence INTEGER NOT NULL CHECK(typeof(sequence)='integer' AND sequence BETWEEN 1 AND 3), at INTEGER NOT NULL CHECK(typeof(at)='integer' AND at>=0), record BLOB NOT NULL CHECK(typeof(record)='blob' AND length(record) BETWEEN 1 AND 4096), PRIMARY KEY(item_id,sequence))",
 )];
 
+// Copy-only private registry fixture history; no production effect writer.
+const SCHEMA_V18: &[(&str, &str, &str)] = &[(
+    "table",
+    "quarantine_registry_events",
+    "CREATE TABLE quarantine_registry_events (item_id TEXT NOT NULL REFERENCES quarantine_manifests(id), sequence INTEGER NOT NULL CHECK(typeof(sequence)='integer' AND sequence BETWEEN 1 AND 3), at INTEGER NOT NULL CHECK(typeof(at)='integer' AND at>=0), record BLOB NOT NULL CHECK(typeof(record)='blob' AND length(record) BETWEEN 1 AND 16384), PRIMARY KEY(item_id,sequence))",
+)];
+
 pub(crate) fn configure(connection: &Connection) -> Result<(), StorageError> {
     sql(
         "busy_timeout",
@@ -662,6 +669,11 @@ pub(crate) fn initialize(connection: &mut Connection, created: bool) -> Result<(
                 sql("migration_v17", txn.execute_batch(definition))?;
             }
         }
+        if version < 18 {
+            for (_, _, definition) in SCHEMA_V18 {
+                sql("migration_v18", txn.execute_batch(definition))?;
+            }
+        }
         sql(
             "migration_version",
             txn.pragma_update(None, "user_version", SCHEMA_VERSION),
@@ -810,6 +822,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
     let portable = if version >= 15 { SCHEMA_V15 } else { &[] };
     let quarantine = if version >= 16 { SCHEMA_V16 } else { &[] };
     let file_copy = if version >= 17 { SCHEMA_V17 } else { &[] };
+    let registry_copy = if version >= 18 { SCHEMA_V18 } else { &[] };
     let mut statement = sql(
         "schema_read",
         connection.prepare(
@@ -847,6 +860,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
             .chain(portable.iter())
             .chain(quarantine.iter())
             .chain(file_copy.iter())
+            .chain(registry_copy.iter())
             .any(|(expected_kind, expected_name, expected_definition)| {
                 kind == *expected_kind
                     && name == *expected_name
@@ -875,6 +889,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
             + portable.len()
             + quarantine.len()
             + file_copy.len()
+            + registry_copy.len()
     {
         return Err(StorageError::CorruptDatabase);
     }

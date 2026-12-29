@@ -776,3 +776,6 @@ impl ShortcutContent {
 
 #[cfg(all(windows, test))]
 mod quarantine_fixture;
+
+#[cfg(all(windows, test))]
+mod registry_fixture;

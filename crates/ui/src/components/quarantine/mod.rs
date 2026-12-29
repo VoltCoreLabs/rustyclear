@@ -5,6 +5,7 @@
 mod detail;
 mod lifecycle;
 mod policy;
+mod registry_lifecycle;
 mod table;
 mod verification;
 
@@ -14,6 +15,10 @@ pub use lifecycle::{
     QuarantineRestoreCopyOutcomeData,
 };
 pub use policy::quarantine_policy_panel;
+pub use registry_lifecycle::{
+    QuarantineRegistryLifecycleData, QuarantineRestoreRegistryDisposition,
+    QuarantineRestoreRegistryIntentData, QuarantineRestoreRegistryOutcomeData,
+};
 pub use table::{quarantine_row, quarantine_table};
 pub use verification::quarantine_verify_consent_panel;
 
@@ -274,6 +279,7 @@ pub struct QuarantineDetailData {
     pub restore_result: QuarantineRestoreResult,
     pub events: Vec<QuarantineEventData>,
     pub file_lifecycle: Option<QuarantineFileLifecycleData>,
+    pub registry_lifecycle: Option<QuarantineRegistryLifecycleData>,
 }
 
 #[derive(Clone, Copy)]
