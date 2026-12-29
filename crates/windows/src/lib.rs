@@ -2,6 +2,7 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod appx;
 mod data_path;
 pub mod discovery;
 pub mod evidence;

@@ -62,6 +62,8 @@ id!(EvidenceScanId);
 id!(RuleId);
 id!(PortableEntryId);
 id!(QuarantineId);
+id!(RegisteredPackageId);
+id!(PackageScanId);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "i64", into = "i64")]
