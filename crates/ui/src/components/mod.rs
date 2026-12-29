@@ -2,12 +2,22 @@
 
 mod button;
 mod history;
+mod history_detail;
 
 pub use button::{ButtonSize, ButtonState, ButtonVariant, button, button_sized};
-pub use history::{HISTORY_PAGE_LIMIT, HistoryRowData, HistoryState, HistoryTone, history_panel};
+pub use history::{
+    HISTORY_PAGE_LIMIT, HistoryRowData, HistorySelectionRow, HistoryState, HistoryTone,
+    bind_history_keys, history_panel, history_panel_selectable,
+};
 
 pub mod loaded_scope;
 pub mod navigation;
 pub mod plan_review;
 pub mod programs;
 pub mod search;
+
+pub use history_detail::{
+    HISTORY_DETAIL_PAGE_LIMIT, HistoryAuditData, HistoryCopyControl, HistoryDetailData,
+    HistoryDetailState, HistoryErrorLocation, HistoryFailureData, HistoryOutcomeData,
+    HistoryStepData, HistoryTransitionData, history_detail_panel,
+};

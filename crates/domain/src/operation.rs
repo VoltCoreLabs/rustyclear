@@ -1,6 +1,6 @@
 use crate::{ApplicationId, DomainError, OperationId, Plan, PlanId, PlanRevision, TimestampMs};
 use serde::{Deserialize, Serialize};
-use std::num::NonZeroU32;
+use std::{fmt, num::NonZeroU32};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -219,6 +219,30 @@ pub enum NativeErrorCode {
     HResult(i32),
 }
 
+impl NativeErrorCode {
+    /// This is a raw numeric observation type, not a claim that every
+    /// possible value is a failure. For new failure records, reject Win32
+    /// success (0), successful reboot/restart statuses (1641/3010/3011), and
+    /// success HRESULTs. Other numeric Win32 statuses still require the
+    /// caller's actual API/result context; a nonzero value is not proof of
+    /// failure by itself. Legacy observations remain unchanged.
+    pub const fn indicates_failure(self) -> bool {
+        match self {
+            Self::Win32(code) => !matches!(code, 0 | 1641 | 3010 | 3011),
+            Self::HResult(code) => code < 0,
+        }
+    }
+}
+impl fmt::Display for NativeErrorCode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Intentionally no system FormatMessage/localized external text.
+        match *self {
+            Self::Win32(code) => write!(formatter, "Win32 {code}"),
+            Self::HResult(code) => write!(formatter, "HRESULT 0x{:08X}", code as u32),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureKind {
@@ -237,8 +261,10 @@ pub enum FailureKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureStage {
+    Pending,
     Preparing,
     Scanning,
+    AwaitingConfirmation,
     BackingUp,
     Uninstalling,
     Cleaning,
@@ -246,11 +272,46 @@ pub enum FailureStage {
     Recovery,
 }
 
+impl FailureStage {
+    /// The exact active phase, never a guess from an operation's final status.
+    /// Recovery is a distinct future workflow, not an alias for reboot.
+    pub const fn from_phase(status: OperationStatus) -> Option<Self> {
+        use OperationStatus as S;
+        match status {
+            S::Pending => Some(Self::Pending),
+            S::Preparing => Some(Self::Preparing),
+            S::Scanning => Some(Self::Scanning),
+            S::AwaitingConfirmation => Some(Self::AwaitingConfirmation),
+            S::BackingUp => Some(Self::BackingUp),
+            S::Uninstalling => Some(Self::Uninstalling),
+            S::Cleaning => Some(Self::Cleaning),
+            S::Verifying => Some(Self::Verifying),
+            S::Completed | S::PartiallyCompleted | S::Cancelled | S::Failed | S::RebootRequired => {
+                None
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationFailure {
     pub kind: FailureKind,
     pub code: Option<NativeErrorCode>,
     pub stage: FailureStage,
+}
+
+impl OperationFailure {
+    /// For new evidence only, compare the stage against the actual active
+    /// operation phase. Legacy step outcomes retain their original typed data;
+    /// missing historical phase cannot be reconstructed from current status.
+    pub fn validate_for_stage(&self, phase: OperationStatus) -> Result<(), DomainError> {
+        if FailureStage::from_phase(phase) != Some(self.stage)
+            || self.code.is_some_and(|code| !code.indicates_failure())
+        {
+            return Err(DomainError::InvalidOperationFailure);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -303,6 +364,15 @@ pub enum StepDisposition {
 }
 
 impl StepDisposition {
+    /// Exactly the recorded typed failure, never an inferred error for a
+    /// skipped, cancelled, or reboot-required result.
+    pub const fn failure(self) -> Option<OperationFailure> {
+        match self {
+            Self::Failed { failure, .. } | Self::Uncertain { failure } => Some(failure),
+            _ => None,
+        }
+    }
+
     /// An uncertain result requires verification, not a retry.
     pub const fn requires_reconciliation(self) -> bool {
         matches!(

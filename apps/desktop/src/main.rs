@@ -3,6 +3,7 @@ mod app;
 mod component_gallery;
 #[cfg(test)]
 mod fixture;
+mod history_state;
 mod inventory;
 mod loaded_scope;
 mod navigation;
@@ -27,7 +28,8 @@ use gpui::{
 use rustyclear_ui::{
     assets::{BundledAssets, register_fonts},
     components::{
-        loaded_scope::bind_loaded_scope_keys, programs::bind_program_keys, search::bind_search_keys,
+        bind_history_keys, loaded_scope::bind_loaded_scope_keys, programs::bind_program_keys,
+        search::bind_search_keys,
     },
     theme::geometry,
 };
@@ -36,7 +38,10 @@ use rustyclear_ui::{
 fn main() -> ExitCode {
     run_desktop()
 }
-fn run_desktop(#[cfg(test)] fixture: inventory::Catalog) -> ExitCode {
+fn run_desktop(
+    #[cfg(test)] fixture: inventory::Catalog,
+    #[cfg(test)] fixture_page: app::Page,
+) -> ExitCode {
     // The local Store actor loads preferences before any window exists. A
     // bounded timeout falls back without ever applying geometry later.
     let (mut storage, initial_theme) = storage_worker::StorageState::startup();
@@ -49,6 +54,7 @@ fn run_desktop(#[cfg(test)] fixture: inventory::Catalog) -> ExitCode {
             bind_search_keys(cx);
             bind_program_keys(cx);
             bind_loaded_scope_keys(cx);
+            bind_history_keys(cx);
             cx.bind_keys([
                 KeyBinding::new("tab", FocusNext, None),
                 KeyBinding::new("shift-tab", FocusPrevious, None),
@@ -74,6 +80,7 @@ fn run_desktop(#[cfg(test)] fixture: inventory::Catalog) -> ExitCode {
                 KeyBinding::new("ctrl-f", FocusSearch, Some("RustyClearPrograms")),
                 KeyBinding::new("escape", CloseDetails, Some("RustyClearPrograms")),
                 KeyBinding::new("escape", CloseDetails, Some("RustyClearLoadedScope")),
+                KeyBinding::new("escape", CloseDetails, Some("RustyClearHistoryDetailPage")),
                 KeyBinding::new("enter", CloseDetails, Some("RustyClearDetails")),
                 KeyBinding::new("space", CloseDetails, Some("RustyClearDetails")),
             ]);
@@ -98,7 +105,10 @@ fn run_desktop(#[cfg(test)] fixture: inventory::Catalog) -> ExitCode {
                         {
                             #[cfg(test)]
                             {
-                                "RustyClear QA — 10 000 synthetic rows"
+                                match fixture_page {
+                                    app::Page::History => "RustyClear QA — synthetic history",
+                                    _ => "RustyClear QA — 10 000 synthetic rows",
+                                }
                             }
                             #[cfg(not(test))]
                             {
@@ -126,6 +136,10 @@ fn run_desktop(#[cfg(test)] fixture: inventory::Catalog) -> ExitCode {
                     {
                         let mut desktop = desktop;
                         desktop.seed_fixture(fixture.clone(), window, cx);
+                        if fixture_page == app::Page::History {
+                            desktop.dispatch(app::Command::Open(app::Page::History), window, cx);
+                            window.focus(&desktop.history_focus);
+                        }
                         desktop
                     }
                     #[cfg(not(test))]

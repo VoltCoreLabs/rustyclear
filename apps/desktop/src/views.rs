@@ -68,16 +68,35 @@ pub(super) fn render(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                     .child(navigation::render(desktop, palette, compact, narrow, cx))
                     .child(
                         div()
-                            .id("page-scroll")
+                            .id(if desktop.page == Page::History {
+                                if desktop.history.detail_id.is_some() {
+                                    "history-detail-scroll"
+                                } else {
+                                    "history-list-page"
+                                }
+                            } else {
+                                "page-scroll"
+                            })
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
-                            .when(desktop.page != Page::Programs, |this| {
-                                this.overflow_y_scroll()
-                            })
-                            .when(desktop.page == Page::Programs, |this| {
-                                this.flex().flex_col().overflow_hidden()
-                            })
+                            .when(
+                                desktop.page != Page::Programs
+                                    && (desktop.page != Page::History
+                                        || desktop.history.detail_id.is_some()),
+                                |this| this.overflow_y_scroll(),
+                            )
+                            .when(
+                                desktop.page == Page::History
+                                    && desktop.history.detail_id.is_some(),
+                                |this| this.track_scroll(&desktop.history_detail_scroll),
+                            )
+                            .when(
+                                desktop.page == Page::Programs
+                                    || (desktop.page == Page::History
+                                        && desktop.history.detail_id.is_none()),
+                                |this| this.flex().flex_col().overflow_hidden(),
+                            )
                             .p(px(geometry::CONTENT_PADDING))
                             .child(content),
                     ),
@@ -219,6 +238,17 @@ fn status_bar(desktop: &Desktop, palette: Palette) -> Div {
         "Настройки не сохранены · закрытие через 5 с повторным нажатием"
     } else if desktop.closing_since.is_some() {
         "Сохранение перед выходом · повторное закрытие через 5 с — без гарантии"
+    } else if desktop.page == Page::History && desktop.history.loading() {
+        "Читаем сохранённые записи журнала"
+    } else if desktop.page == Page::History
+        && matches!(
+            &desktop.history.read,
+            crate::history_state::HistoryRead::Error(_)
+        )
+    {
+        "Не удалось прочитать записи журнала"
+    } else if desktop.page == Page::History && desktop.history.copy_feedback.is_some() {
+        "Код ошибки передан буферу обмена"
     } else if desktop.review.loading() {
         "Предварительная проверка · без изменения Windows"
     } else if desktop.inventory.phase == ScanPhase::Running {

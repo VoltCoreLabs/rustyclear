@@ -1,12 +1,13 @@
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use rustyclear_domain::{
-    ActualChange, KnownChange, OperationHeader, OperationId, OperationStatus, PlanAction, PlanMode,
-    StepDisposition, StepIntent, StepOutcome, TimestampMs,
+    ActualChange, AuditSequence, KnownChange, OperationFailure, OperationHeader, OperationId,
+    OperationPhaseTransition, OperationStatus, PlanAction, PlanMode, StepDisposition, StepIntent,
+    StepOutcome, TimestampMs,
 };
 
 use crate::{
     Store,
-    application::read_plan,
+    application::{read_application, read_plan},
     codec::{decode, encode},
     error::{StorageError, sql},
 };
@@ -57,6 +58,12 @@ impl Store {
             "INSERT INTO operations(id,plan_id,plan_revision,application_id,created_at,updated_at,record) VALUES(?1,?2,?3,?4,?5,?5,?6)",
             params![&id, header.plan_id().to_string(), header.plan_revision().get(), header.application_id().to_string(), header.created_at().get(), encode(header)?],
         ))?;
+        let application = read_application(&txn, header.application_id())?
+            .ok_or(StorageError::CorruptDatabase)?;
+        if application.scope != *plan.scope() {
+            return Err(StorageError::Conflict("operation application scope"));
+        }
+        sql("operation_history_context",txn.execute("INSERT INTO operation_history_context(operation_id,application_name) VALUES(?1,?2)",params![&id,application.name]))?;
         audit(&txn, &id, None, 1, header.created_at())?;
         sql("operation_commit", txn.commit())
     }
@@ -148,6 +155,11 @@ impl Store {
             .steps()
             .get(outcome.key.step_index as usize)
             .ok_or(StorageError::CorruptDatabase)?;
+        if let Some(failure) = outcome.disposition.failure() {
+            failure
+                .validate_for_stage(header.status())
+                .map_err(|_| StorageError::InvalidRecord("outcome failure"))?;
+        }
         if !phase_allows(header.status(), step.action) {
             return Err(StorageError::Conflict("outcome phase"));
         }
@@ -194,12 +206,26 @@ impl Store {
         next: OperationStatus,
         at: TimestampMs,
     ) -> Result<(), StorageError> {
+        self.transition_operation_with_failure(id, next, at, None)
+    }
+
+    /// The caller records an actual typed operation-level error only when
+    /// available. Existing calls do not invent a failure code or cause.
+    pub fn transition_operation_with_failure(
+        &mut self,
+        id: OperationId,
+        next: OperationStatus,
+        at: TimestampMs,
+        failure: Option<OperationFailure>,
+    ) -> Result<(), StorageError> {
         let txn = sql(
             "transition_begin",
             self.connection
                 .transaction_with_behavior(TransactionBehavior::Immediate),
         )?;
         let (mut header, effective_time) = operation(&txn, id)?;
+        let transition = OperationPhaseTransition::new(header.status(), next, at, failure)
+            .map_err(|_| StorageError::Conflict("invalid transition detail"))?;
         if at < effective_time {
             return Err(StorageError::Conflict("transition time"));
         }
@@ -291,19 +317,29 @@ impl Store {
         header
             .transition(next, at)
             .map_err(|_| StorageError::Conflict("invalid transition"))?;
-        sql(
+        let changed = sql(
             "transition_record",
             txn.execute(
                 "UPDATE operations SET updated_at=?2,record=?3 WHERE id=?1",
                 params![id.to_string(), at.get(), encode(&header)?],
             ),
         )?;
-        audit(&txn, &id.to_string(), None, 4, at)?;
+        if changed != 1 {
+            return Err(StorageError::CorruptDatabase);
+        }
+        let sequence = audit(&txn, &id.to_string(), None, 4, at)?;
+        sql(
+            "transition_audit_detail",
+            txn.execute(
+                "INSERT INTO audit_phase_transitions(audit_sequence,record) VALUES(?1,?2)",
+                params![sequence.get(), encode(&transition)?],
+            ),
+        )?;
         sql("transition_commit", txn.commit())
     }
 }
 
-fn phase_allows(status: OperationStatus, action: PlanAction) -> bool {
+pub(crate) fn phase_allows(status: OperationStatus, action: PlanAction) -> bool {
     use OperationStatus as S;
     use PlanAction as A;
     matches!(
@@ -370,13 +406,29 @@ fn audit(
     index: Option<u32>,
     event: u8,
     at: TimestampMs,
-) -> Result<(), StorageError> {
-    sql(
+) -> Result<AuditSequence, StorageError> {
+    let changed = sql(
         "audit_append",
         txn.execute(
             "INSERT INTO audit(operation_id,step_index,event,recorded_at) VALUES(?1,?2,?3,?4)",
             params![id, index, event, at.get()],
         ),
     )?;
-    Ok(())
+    if changed != 1 {
+        return Err(StorageError::CorruptDatabase);
+    }
+    let sequence =
+        AuditSequence::new(txn.last_insert_rowid()).map_err(|_| StorageError::CorruptDatabase)?;
+    let legacy: i64 = sql(
+        "audit_append_watermark",
+        txn.query_row(
+            "SELECT legacy_audit_through FROM history_version WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        ),
+    )?;
+    if legacy < 0 || sequence.get() <= legacy {
+        return Err(StorageError::CorruptDatabase);
+    }
+    Ok(sequence)
 }

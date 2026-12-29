@@ -2,11 +2,12 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable, Font, IntoElement, Pixels,
-    Point, Render, ScrollStrategy, Subscription, Window, actions, point,
+    Point, Render, ScrollHandle, ScrollStrategy, Subscription, Window, actions, point, px,
 };
-use rustyclear_domain::ApplicationId;
+use rustyclear_domain::{ApplicationId, OperationId};
 use rustyclear_ui::{
     components::{
+        HistoryErrorLocation,
         navigation::SidebarPreference,
         programs::{
             ProgramColumn, ProgramIcon, ProgramInspectorResizeEvent, ProgramMenuAction,
@@ -19,6 +20,7 @@ use rustyclear_ui::{
 use rustyclear_windows::{HostStatus, probe_host};
 
 use crate::{
+    history_state::{HistoryRequest, HistoryView},
     inventory::{
         Inventory, ScanPhase,
         icons::Icons,
@@ -93,6 +95,11 @@ pub(super) enum Command {
     ToggleSidebarCompact,
     ToggleSidebarGroup(SidebarGroup),
     RetryShellSave,
+    HistoryRefresh(u64),
+    HistoryListMove(u64, bool),
+    HistoryStepMove(u64, bool),
+    HistoryAuditMove(u64, bool),
+    HistoryBack(u64),
 }
 
 pub(super) struct Desktop {
@@ -150,6 +157,20 @@ pub(super) struct Desktop {
     _search: Subscription,
     pub overview_focus: FocusHandle,
     pub history_focus: FocusHandle,
+    pub history: HistoryView,
+    pub history_row_focus: Vec<FocusHandle>,
+    pub history_row_scroll: ScrollHandle,
+    pub history_detail_scroll: ScrollHandle,
+    history_row_subscriptions: Vec<Subscription>,
+    pub history_copy_focus: Vec<(HistoryErrorLocation, FocusHandle)>,
+    pub history_back_focus: FocusHandle,
+    pub history_refresh_focus: FocusHandle,
+    pub history_list_prev_focus: FocusHandle,
+    pub history_list_next_focus: FocusHandle,
+    pub history_step_prev_focus: FocusHandle,
+    pub history_step_next_focus: FocusHandle,
+    pub history_audit_prev_focus: FocusHandle,
+    pub history_audit_next_focus: FocusHandle,
     pub settings_focus: FocusHandle,
     pub refresh_focus: FocusHandle,
     pub theme_focus: [FocusHandle; 3],
@@ -301,6 +322,20 @@ impl Desktop {
             _search: search_subscription,
             overview_focus: cx.focus_handle().tab_index(-6).tab_stop(true),
             history_focus: cx.focus_handle().tab_index(-2).tab_stop(true),
+            history: HistoryView::default(),
+            history_row_focus: Vec::new(),
+            history_row_scroll: ScrollHandle::new(),
+            history_detail_scroll: ScrollHandle::new(),
+            history_row_subscriptions: Vec::new(),
+            history_copy_focus: Vec::new(),
+            history_back_focus: cx.focus_handle().tab_index(5).tab_stop(true),
+            history_refresh_focus: cx.focus_handle().tab_index(6).tab_stop(true),
+            history_list_prev_focus: cx.focus_handle().tab_index(7).tab_stop(true),
+            history_list_next_focus: cx.focus_handle().tab_index(8).tab_stop(true),
+            history_step_prev_focus: cx.focus_handle().tab_index(7).tab_stop(true),
+            history_step_next_focus: cx.focus_handle().tab_index(8).tab_stop(true),
+            history_audit_prev_focus: cx.focus_handle().tab_index(9).tab_stop(true),
+            history_audit_next_focus: cx.focus_handle().tab_index(10).tab_stop(true),
             settings_focus: cx.focus_handle().tab_index(-1).tab_stop(true),
             refresh_focus: cx.focus_handle().tab_index(5).tab_stop(true),
             theme_focus: [
@@ -323,6 +358,12 @@ impl Desktop {
             };
             view.update(cx, |this, cx| {
                 this.loaded_scope.leave();
+                this.history.leave();
+                this.history.active = this.page == Page::History;
+                this.storage.cancel_history();
+                this.history_row_focus.clear();
+                this.history_row_subscriptions.clear();
+                this.history_copy_focus.clear();
                 // A final own-window sample includes movement immediately
                 // before closing, even while the debounce timer is pending.
                 this.capture_shell_bounds(window, cx);
@@ -413,9 +454,15 @@ impl Desktop {
                 self.program_menu = None;
                 self.path_actions.cancel();
                 self.inventory.layout.cancel(&mut self.inventory.columns);
+                self.history.leave();
+                self.history_row_focus.clear();
+                self.history_row_subscriptions.clear();
+                self.history_copy_focus.clear();
+                self.storage.cancel_history();
                 self.page = page;
                 if page == Page::History {
-                    self.storage.refresh();
+                    let request = self.history.enter();
+                    self.queue_history(request, window, cx);
                 }
             }
             Command::SetTheme(mode) => {
@@ -444,6 +491,8 @@ impl Desktop {
                     } else {
                         self.start_inventory(window, cx);
                     }
+                } else if self.page == Page::History {
+                    self.refresh_history(window, cx);
                 } else {
                     if self.page == Page::Overview {
                         self.refresh_host(cx);
@@ -512,6 +561,40 @@ impl Desktop {
                     self.shell.mark_group(index, Instant::now());
                     self.sync_sidebar_focus(window);
                     self.schedule_shell_save(window, cx);
+                }
+            }
+            Command::HistoryRefresh(generation) => {
+                if self.history_current(generation) {
+                    self.refresh_history(window, cx);
+                }
+            }
+            Command::HistoryListMove(generation, next) => {
+                if self.history_current(generation)
+                    && let Some(request) = self.history.list_move(next)
+                {
+                    self.queue_history(request, window, cx);
+                }
+            }
+            Command::HistoryStepMove(generation, next) => {
+                if self.history_current(generation)
+                    && let Some(request) = self.history.step_move(next)
+                {
+                    self.queue_history(request, window, cx);
+                }
+            }
+            Command::HistoryAuditMove(generation, next) => {
+                if self.history_current(generation)
+                    && let Some(request) = self.history.audit_move(next)
+                {
+                    self.queue_history(request, window, cx);
+                }
+            }
+            Command::HistoryBack(generation) => {
+                if self.history_current(generation)
+                    && let Some(request) = self.history.back()
+                {
+                    window.focus(&self.history_refresh_focus);
+                    self.queue_history(request, window, cx);
                 }
             }
             Command::RetryShellSave => {
@@ -743,6 +826,186 @@ impl Desktop {
         }
     }
 
+    fn history_current(&self, generation: u64) -> bool {
+        self.page == Page::History && self.history.active && self.history.generation() == generation
+    }
+
+    fn refresh_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page == Page::History
+            && let Some(request) = self.history.refresh()
+        {
+            self.queue_history(request, window, cx);
+        }
+    }
+
+    fn queue_history(
+        &mut self,
+        request: HistoryRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.history_copy_focus.clear();
+        self.history_row_subscriptions.clear();
+        if self.history.detail_id.is_some() {
+            self.history_detail_scroll.set_offset(point(px(0.), px(0.)));
+        } else {
+            if self.history.return_focus.is_none() {
+                self.history_row_scroll.set_offset(point(px(0.), px(0.)));
+            }
+            if self
+                .history_row_focus
+                .iter()
+                .any(|focus| focus.is_focused(window))
+                || self.history_list_prev_focus.is_focused(window)
+                || self.history_list_next_focus.is_focused(window)
+            {
+                window.focus(&self.history_refresh_focus);
+            }
+        }
+        if self.history.detail_id.is_some()
+            && !self.history_back_focus.is_focused(window)
+            && !self.history_refresh_focus.is_focused(window)
+        {
+            window.focus(&self.history_back_focus);
+        }
+        self.storage.queue_history(request);
+        self.accept_history_result(window, cx);
+        self.poll_storage(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_history_detail(
+        &mut self,
+        generation: u64,
+        index: usize,
+        operation: OperationId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.history_current(generation) {
+            return;
+        }
+        if let Some(request) = self.history.open(generation, index, operation) {
+            window.focus(&self.history_back_focus);
+            self.queue_history(request, window, cx);
+        }
+    }
+
+    fn accept_history_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(result) = self.storage.history_result.take() else {
+            return;
+        };
+        if self.page != Page::History || !self.history.accept(result) {
+            return;
+        }
+        self.history_copy_focus.clear();
+        if self.history.ready() {
+            if let Some(detail) = &self.history.detail {
+                if self.native_scan_available() {
+                    let mut keys = vec![HistoryErrorLocation::Operation];
+                    keys.extend(
+                        detail
+                            .steps
+                            .rows
+                            .iter()
+                            .map(|step| HistoryErrorLocation::Step(step.intent.key.step_index)),
+                    );
+                    keys.extend(
+                        detail
+                            .audit
+                            .rows
+                            .iter()
+                            .map(|event| HistoryErrorLocation::Audit(event.sequence.get())),
+                    );
+                    let generation = self.history.generation();
+                    let id = detail.entry.operation_id;
+                    self.history_copy_focus = keys
+                        .into_iter()
+                        .filter(|key| self.history.error_code(generation, id, *key).is_some())
+                        .enumerate()
+                        .map(|(index, key)| {
+                            (
+                                key,
+                                cx.focus_handle()
+                                    .tab_index(11 + index as isize)
+                                    .tab_stop(true),
+                            )
+                        })
+                        .collect();
+                }
+            } else if let Some(page) = &self.history.page {
+                self.history_row_focus = (0..page.rows.len())
+                    .map(|index| {
+                        cx.focus_handle()
+                            .tab_index(9 + index as isize)
+                            .tab_stop(true)
+                    })
+                    .collect();
+                let generation = self.history.generation();
+                self.history_row_subscriptions = self
+                    .history_row_focus
+                    .iter()
+                    .enumerate()
+                    .map(|(index, focus)| {
+                        cx.on_focus_in(focus, window, move |this, window, cx| {
+                            if this.history_current(generation)
+                                && this.history.ready()
+                                && this.history.detail_id.is_none()
+                                && this
+                                    .history_row_focus
+                                    .get(index)
+                                    .is_some_and(|focus| focus.is_focused(window))
+                            {
+                                this.history_row_scroll.scroll_to_item(index);
+                                cx.notify();
+                            }
+                        })
+                    })
+                    .collect();
+                if let Some(operation) = self.history.return_focus.take()
+                    && self.history_refresh_focus.is_focused(window)
+                {
+                    if let Some(index) = page
+                        .rows
+                        .iter()
+                        .position(|row| row.operation_id == operation)
+                    {
+                        self.history_row_scroll.scroll_to_item(index);
+                        window.focus(&self.history_row_focus[index]);
+                    } else {
+                        window.focus(&self.history_refresh_focus);
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn copy_history_code(
+        &mut self,
+        generation: u64,
+        operation: OperationId,
+        location: HistoryErrorLocation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.native_scan_available()
+            || !self.history_current(generation)
+            || !window.is_window_active()
+            || !self
+                .history_copy_focus
+                .iter()
+                .any(|(key, focus)| *key == location && focus.is_focused(window))
+        {
+            return;
+        }
+        if let Some(code) = self.history.error_code(generation, operation, location) {
+            cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()));
+            self.history.copy_feedback = Some("Код ошибки передан буферу обмена.");
+            cx.notify();
+        }
+    }
+
     fn poll_storage(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.storage.polling || !self.storage.busy() {
             return;
@@ -758,6 +1021,7 @@ impl Desktop {
                     this.accept_loaded_shell(window, cx);
                     this.accept_inventory_commit(window, cx);
                     this.accept_review_result(window, cx);
+                    this.accept_history_result(window, cx);
                     let busy = this.storage.busy();
                     if !busy {
                         this.storage.polling = false;

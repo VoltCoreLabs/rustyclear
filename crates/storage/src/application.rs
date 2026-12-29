@@ -112,25 +112,7 @@ impl Store {
     }
 
     pub fn load_application(&self, id: ApplicationId) -> Result<Option<Application>, StorageError> {
-        let row: Option<(Vec<u8>, Vec<u8>)> = sql(
-            "application_load",
-            self.connection.query_row(
-                "SELECT a.record,i.identity FROM applications a JOIN identities i ON i.application_id=a.id WHERE a.id=?1",
-                params![id.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            ).optional(),
-        )?;
-        row.map(|(bytes, identity)| {
-            let application: Application = decode(&bytes)?;
-            application
-                .validate()
-                .map_err(|_| StorageError::CorruptDatabase)?;
-            if application.id != id || encode(&application.identity)? != identity {
-                return Err(StorageError::CorruptDatabase);
-            }
-            Ok(application)
-        })
-        .transpose()
+        read_application(&self.connection, id)
     }
 
     /// A plan revision is immutable after insertion. A new review must use a
@@ -223,6 +205,31 @@ impl Store {
     ) -> Result<Option<Plan>, StorageError> {
         read_plan(&self.connection, id, revision)
     }
+}
+
+pub(crate) fn read_application(
+    connection: &rusqlite::Connection,
+    id: ApplicationId,
+) -> Result<Option<Application>, StorageError> {
+    let row: Option<(Vec<u8>, Vec<u8>)> = sql(
+            "application_load",
+            connection.query_row(
+                "SELECT a.record,i.identity FROM applications a JOIN identities i ON i.application_id=a.id WHERE a.id=?1",
+                params![id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional(),
+        )?;
+    row.map(|(bytes, identity)| {
+        let application: Application = decode(&bytes)?;
+        application
+            .validate()
+            .map_err(|_| StorageError::CorruptDatabase)?;
+        if application.id != id || encode(&application.identity)? != identity {
+            return Err(StorageError::CorruptDatabase);
+        }
+        Ok(application)
+    })
+    .transpose()
 }
 
 pub(crate) fn read_plan(

@@ -1,6 +1,11 @@
 //! Read-only history presentation. The owning screen supplies actual store results.
 
-use gpui::{Div, FontWeight, ParentElement, SharedString, Styled, div, px};
+use gpui::{
+    App, Div, ElementId, FocusHandle, FontWeight, InteractiveElement, KeyBinding, ParentElement,
+    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, actions, div,
+    px,
+};
+use std::rc::Rc;
 
 use crate::{
     assets::{IconName, IconSize, icon},
@@ -41,9 +46,94 @@ pub enum HistoryState<'a> {
     Error(&'a str),
 }
 
-/// A display-only panel. Loading or error may retain the last successful page.
-/// The owning screen controls refresh, scrolling and navigation.
+const HISTORY_KEY_CONTEXT: &str = "RustyClearHistoryDetail";
+actions!(rustyclear_history, [OpenHistoryDetails]);
+
+pub fn bind_history_keys(cx: &mut App) {
+    super::history_detail::bind_history_copy_keys(cx);
+    cx.bind_keys([
+        KeyBinding::new("enter", OpenHistoryDetails, Some(HISTORY_KEY_CONTEXT)),
+        KeyBinding::new("space", OpenHistoryDetails, Some(HISTORY_KEY_CONTEXT)),
+    ]);
+}
+
+/// The owner associates the current page/generation with a typed operation ID.
+/// This key and index identify only a visible presentation row.
+#[derive(Clone)]
+pub struct HistorySelectionRow {
+    pub data: HistoryRowData,
+    pub key: ElementId,
+    pub focus: FocusHandle,
+}
+
+/// A display-only panel, usable for the overview or a stale snapshot.
 pub fn history_panel(rows: &[HistoryRowData], state: HistoryState<'_>, palette: Palette) -> Div {
+    let panel = history_shell(rows.len(), state, palette);
+    if rows.is_empty() {
+        return panel;
+    }
+    panel.child(
+        div()
+            .flex()
+            .flex_col()
+            .child(table_header(palette))
+            .children(
+                rows.iter()
+                    .take(HISTORY_PAGE_LIMIT)
+                    .map(|row| table_row(row, palette)),
+            ),
+    )
+}
+
+/// Actual open-details controls only while the current history page is ready.
+/// Stale loading/error rows retain their passive display, not old actions.
+pub fn history_panel_selectable(
+    rows: &[HistorySelectionRow],
+    state: HistoryState<'_>,
+    palette: Palette,
+    scroll: &ScrollHandle,
+    on_open: impl Fn(usize, &mut Window, &mut App) + 'static,
+) -> Div {
+    // The owner supplies a bounded height. Keep the header fixed and make each
+    // operation row a direct child of the tracked viewport for exact focus scroll.
+    let panel = history_shell(rows.len(), state, palette).flex_1().min_h_0();
+    if rows.is_empty() {
+        return panel;
+    }
+    let body = div()
+        .id("history-rows-scroll")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .track_scroll(scroll);
+    let body = if state == HistoryState::Ready {
+        let handler = Rc::new(on_open);
+        body.children(
+            rows.iter()
+                .take(HISTORY_PAGE_LIMIT)
+                .enumerate()
+                .map(|(index, row)| selectable_row(index, row, palette, handler.clone())),
+        )
+    } else {
+        // Previous rows remain readable, but stale rows have no open action.
+        body.children(
+            rows.iter()
+                .take(HISTORY_PAGE_LIMIT)
+                .map(|row| table_row(&row.data, palette)),
+        )
+    };
+    panel.child(
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(table_header(palette).flex_shrink_0())
+            .child(body),
+    )
+}
+
+fn history_shell(count: usize, state: HistoryState<'_>, palette: Palette) -> Div {
     let mut panel = div()
         .flex()
         .flex_col()
@@ -58,7 +148,7 @@ pub fn history_panel(rows: &[HistoryRowData], state: HistoryState<'_>, palette: 
     panel = match state {
         HistoryState::Loading => panel.child(notice(
             "Читаем журнал",
-            if rows.is_empty() {
+            if count == 0 {
                 "Получаем сохранённые записи."
             } else {
                 "Пока показаны данные последней успешной загрузки."
@@ -73,7 +163,7 @@ pub fn history_panel(rows: &[HistoryRowData], state: HistoryState<'_>, palette: 
                 HistoryTone::Danger,
                 palette,
             ));
-            if rows.is_empty() {
+            if count == 0 {
                 panel
             } else {
                 panel.child(notice(
@@ -84,7 +174,7 @@ pub fn history_panel(rows: &[HistoryRowData], state: HistoryState<'_>, palette: 
                 ))
             }
         }
-        HistoryState::Ready if rows.is_empty() => panel.child(notice(
+        HistoryState::Ready if count == 0 => panel.child(notice(
             "Записей пока нет",
             "Журнал не содержит сохранённых операций.",
             HistoryTone::Neutral,
@@ -93,11 +183,11 @@ pub fn history_panel(rows: &[HistoryRowData], state: HistoryState<'_>, palette: 
         HistoryState::Ready => panel,
     };
 
-    if rows.is_empty() {
+    if count == 0 {
         return panel;
     }
 
-    let shown = rows.len().min(HISTORY_PAGE_LIMIT);
+    let shown = count.min(HISTORY_PAGE_LIMIT);
     panel = panel.child(
         TextStyle::Caption.apply(
             div()
@@ -105,25 +195,19 @@ pub fn history_panel(rows: &[HistoryRowData], state: HistoryState<'_>, palette: 
                 .child(format!("Записей в выборке: {shown}")),
         ),
     );
-    if rows.len() > shown {
+    if count > shown {
         panel = panel.child(notice(
             "Показана только часть выборки",
-            format!("Отображено {shown} из {} переданных записей.", rows.len()),
+            format!("Отображено {shown} из {} переданных записей.", count),
             HistoryTone::Info,
             palette,
         ));
     }
 
-    panel.child(
-        div()
-            .flex()
-            .flex_col()
-            .child(table_header(palette))
-            .children(rows.iter().take(shown).map(|row| table_row(row, palette))),
-    )
+    panel
 }
 
-fn tone_roles(tone: HistoryTone) -> (IconName, ColorRole, ColorRole) {
+pub(super) fn tone_roles(tone: HistoryTone) -> (IconName, ColorRole, ColorRole) {
     use ColorRole as C;
     match tone {
         HistoryTone::Neutral => (IconName::History, C::TextSecondary, C::SurfaceSubtle),
@@ -134,7 +218,7 @@ fn tone_roles(tone: HistoryTone) -> (IconName, ColorRole, ColorRole) {
     }
 }
 
-fn notice(
+pub(super) fn notice(
     title: &'static str,
     detail: impl Into<SharedString>,
     tone: HistoryTone,
@@ -191,7 +275,7 @@ fn table_header(palette: Palette) -> Div {
         .font_weight(FontWeight::MEDIUM)
 }
 
-fn table_row(row: &HistoryRowData, palette: Palette) -> Div {
+fn row_content(row: &HistoryRowData, palette: Palette, details: bool) -> Div {
     let mut result = cell()
         .flex()
         .flex_col()
@@ -212,16 +296,78 @@ fn table_row(row: &HistoryRowData, palette: Palette) -> Div {
         );
     }
 
+    if details {
+        result = result.child(
+            TextStyle::Caption.apply(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(Spacing::S4.px())
+                    .text_color(palette.color(ColorRole::AccentText))
+                    .child(icon(
+                        IconName::Info,
+                        IconSize::Inline,
+                        palette.color(ColorRole::AccentText),
+                    ))
+                    .child(cell().child("Сведения")),
+            ),
+        );
+    }
     TextStyle::Table.apply(
         table_line(geometry::TABLE_ROW_HEIGHT)
-            .border_t_1()
-            .border_color(palette.color(ColorRole::Border))
             .child(cell().child(row.when.clone()))
             .child(cell().child(row.application.clone()))
             .child(cell().child(row.operation.clone()))
             .child(cell().child(status_badge(row, palette)))
             .child(result),
     )
+}
+
+fn table_row(row: &HistoryRowData, palette: Palette) -> Div {
+    row_content(row, palette, false)
+        .border_t_1()
+        .border_color(palette.color(ColorRole::Border))
+}
+
+fn selectable_row(
+    index: usize,
+    row: &HistorySelectionRow,
+    palette: Palette,
+    handler: Rc<impl Fn(usize, &mut Window, &mut App) + 'static>,
+) -> Stateful<Div> {
+    let keyboard = handler.clone();
+    let click_focus = row.focus.clone();
+    let key_focus = row.focus.clone();
+    let clear = palette.color(ColorRole::Window).opacity(0.);
+    let focus = palette.color(ColorRole::Focus);
+    let hover = palette.color(ColorRole::SurfaceHover);
+    let pressed = palette.color(ColorRole::SurfacePressed);
+    row_content(&row.data, palette, true)
+        .id(row.key.clone())
+        // Reserve ring space without shifting the aligned column padding.
+        .px(Spacing::S12.px() - px(geometry::FOCUS_RING))
+        .py(Spacing::S8.px() - px(geometry::FOCUS_RING))
+        .rounded(Radius::Control.px())
+        .border_2()
+        .border_color(clear)
+        .track_focus(&row.focus)
+        .tab_stop(true)
+        .key_context(HISTORY_KEY_CONTEXT)
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .active(move |style| style.bg(pressed))
+        .focus(move |style| style.border_color(focus))
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            window.focus(&click_focus);
+            handler(index, window, cx);
+        })
+        .on_action(move |_: &OpenHistoryDetails, window, cx| {
+            if key_focus.is_focused(window) {
+                cx.stop_propagation();
+                keyboard(index, window, cx);
+            }
+        })
 }
 
 fn status_badge(row: &HistoryRowData, palette: Palette) -> Div {
