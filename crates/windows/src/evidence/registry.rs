@@ -13,7 +13,7 @@ use std::{cmp::Ordering, collections::HashSet, ops::ControlFlow};
 use windows::{
     Win32::{
         Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, FILETIME},
-        System::Registry::{HKEY, REG_VALUE_TYPE, RegEnumValueW, RegQueryInfoKeyW},
+        System::Registry::{HKEY, RegEnumValueW, RegQueryInfoKeyW},
     },
     core::PWSTR,
 };
@@ -94,7 +94,7 @@ fn value_metadata(
 ) -> Result<Option<(RegistryValueName, u32, u32)>, ValueFailure> {
     let mut name = vec![0u16; MAX_VALUE_NAME_UNITS];
     let mut units = name.len() as u32;
-    let mut kind = REG_VALUE_TYPE::default();
+    let mut kind = 0u32;
     let mut bytes = 0u32;
     // SAFETY: real exact selected key, bounded writable name buffer and type/size
     // slots. lpData is NULL: never fetch raw value contents, regardless of type.
@@ -129,7 +129,7 @@ fn value_metadata(
         name.truncate(count);
         RegistryValueName::Named(WindowsText::new(name).map_err(|_| ValueFailure::Unavailable)?)
     };
-    Ok(Some((value, kind.0, bytes)))
+    Ok(Some((value, kind, bytes)))
 }
 fn read_locator<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
     selected: &SelectedArp,
