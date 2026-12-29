@@ -49,7 +49,7 @@ fn action(
 
 pub(crate) fn rules_screen(
     desktop: &Desktop,
-    window: &Window,
+    _window: &Window,
     palette: Palette,
     cx: &Context<Desktop>,
 ) -> Div {

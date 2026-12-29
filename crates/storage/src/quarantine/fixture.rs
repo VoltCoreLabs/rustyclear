@@ -113,7 +113,9 @@ impl Store {
         if raw.len() > MAX_MANIFEST_RECORD {
             return Err(StorageError::Limit("quarantine manifest"));
         }
-        sql("fixture_quarantine_manifest",txn.execute("INSERT INTO quarantine_manifests(id,backup_ref,operation_id,step_index,plan_id,plan_revision,created_at,expected_bytes,record) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![manifest.id.to_string(),manifest.backup_ref.to_string(),key.operation_id.to_string(),key.step_index,manifest.plan_id.to_string(),manifest.plan_revision.get(),at.get(),expected_bytes,raw]))?;
+        let sql_bytes = i64::try_from(expected_bytes)
+            .map_err(|_| StorageError::InvalidRecord("quarantine expected bytes"))?;
+        sql("fixture_quarantine_manifest",txn.execute("INSERT INTO quarantine_manifests(id,backup_ref,operation_id,step_index,plan_id,plan_revision,created_at,expected_bytes,record) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![manifest.id.to_string(),manifest.backup_ref.to_string(),key.operation_id.to_string(),key.step_index,manifest.plan_id.to_string(),manifest.plan_revision.get(),at.get(),sql_bytes,raw]))?;
         append(
             &txn,
             manifest.id,
@@ -147,11 +149,13 @@ impl Store {
             .validate_manifest(&record.manifest)
             .map_err(|_| StorageError::InvalidRecord("quarantine receipt"))?;
         current_backup(&txn, record.manifest.step, receipt.verified_at, watermark)?;
+        let sql_bytes = i64::try_from(receipt.bytes)
+            .map_err(|_| StorageError::InvalidRecord("quarantine receipt bytes"))?;
         sql(
             "fixture_receipt",
             txn.execute(
                 "INSERT INTO quarantine_receipts(item_id,stored_bytes,record) VALUES(?1,?2,?3)",
-                params![id.to_string(), receipt.bytes, encode(receipt)?],
+                params![id.to_string(), sql_bytes, encode(receipt)?],
             ),
         )?;
         append(
