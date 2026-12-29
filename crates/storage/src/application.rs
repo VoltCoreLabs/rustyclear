@@ -16,16 +16,16 @@ impl Store {
             .validate()
             .map_err(|_| StorageError::InvalidRecord("identity"))?;
         let key = encode(identity)?;
-        let id: Option<String> = sql(
-            "identity_lookup",
-            self.connection
-                .query_row(
-                    "SELECT application_id FROM identities WHERE identity=?1",
-                    params![key],
-                    |row| row.get(0),
-                )
-                .optional(),
-        )?;
+        let mut statement=sql("identity_lookup",self.connection.prepare(
+            "SELECT application_id FROM identities WHERE identity=?1 UNION ALL SELECT application_id FROM identity_aliases WHERE identity=?1"))?;
+        let mut rows = sql("identity_rows", statement.query(params![key]))?;
+        let id = sql("identity_row", rows.next())?
+            .map(|row| row.get::<_, String>(0))
+            .transpose()
+            .map_err(|_| StorageError::CorruptDatabase)?;
+        if sql("identity_duplicate", rows.next())?.is_some() {
+            return Err(StorageError::CorruptDatabase);
+        }
         id.map(|id| ApplicationId::parse_str(&id).map_err(|_| StorageError::CorruptDatabase))
             .transpose()
     }
@@ -53,6 +53,17 @@ impl Store {
             )
             .optional(),
         )?;
+        let alias: bool = sql(
+            "identity_alias_owner",
+            txn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM identity_aliases WHERE identity=?1)",
+                params![&key],
+                |row| row.get(0),
+            ),
+        )?;
+        if alias {
+            return Err(StorageError::Conflict("application identity alias"));
+        }
         let previous_key: Option<Vec<u8>> = sql(
             "application_identity",
             txn.query_row(

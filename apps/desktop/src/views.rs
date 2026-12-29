@@ -3,6 +3,7 @@ use rustyclear_ui::theme::{ColorRole, Palette, Spacing, TextStyle, geometry};
 
 use crate::{
     app::{Activate, Command, Desktop, FocusNext, FocusPrevious, Page, Refresh},
+    inventory::ScanPhase,
     navigation, screens,
     storage_worker::{ReadState, ThemeState},
 };
@@ -12,6 +13,7 @@ pub(super) fn render(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
     let compact = window.viewport_size().width < px(geometry::COMPACT_SIDEBAR_THRESHOLD);
     let content = match desktop.page {
         Page::Overview => screens::overview(desktop, window, palette, cx),
+        Page::Programs => screens::programs(desktop, window, palette, cx),
         Page::History => screens::history(desktop, palette, cx),
         Page::Settings => screens::settings(desktop, palette, cx),
     };
@@ -47,7 +49,12 @@ pub(super) fn render(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
-                            .overflow_y_scroll()
+                            .when(desktop.page != Page::Programs, |this| {
+                                this.overflow_y_scroll()
+                            })
+                            .when(desktop.page == Page::Programs, |this| {
+                                this.flex().flex_col().overflow_hidden()
+                            })
                             .p(px(geometry::CONTENT_PADDING))
                             .child(content),
                     ),
@@ -65,6 +72,7 @@ pub(super) fn control(
     let click_focus = handle.clone();
     let key_focus = handle.clone();
     element
+        .key_context("RustyClearControl")
         .track_focus(handle)
         .tab_stop(true)
         .on_click(cx.listener(move |this, _, window, cx| {
@@ -82,6 +90,18 @@ pub(super) fn control(
 fn status_bar(desktop: &Desktop, palette: Palette) -> Div {
     let phase = if desktop.closing_since.is_some() {
         "Сохранение перед выходом · повторное закрытие через 5 с — без гарантии"
+    } else if desktop.inventory.phase == ScanPhase::Running {
+        "Обнаружение программ · только чтение"
+    } else if desktop.inventory.phase == ScanPhase::Cancelling {
+        "Ожидаем завершения отмены обнаружения"
+    } else if desktop.inventory.phase == ScanPhase::Error {
+        "Каталог не обновлён"
+    } else if desktop.inventory.phase == ScanPhase::Cancelled {
+        "Обнаружение отменено"
+    } else if desktop.inventory.phase == ScanPhase::Ready && !desktop.inventory.persisted {
+        "Каталог только в памяти · сохранение не подтверждено"
+    } else if desktop.inventory.phase == ScanPhase::Saving {
+        "Сохраняем локальный каталог"
     } else if matches!(desktop.storage.theme, ThemeState::Pending) {
         "Сохраняем тему"
     } else if matches!(desktop.storage.theme, ThemeState::Error(_)) {

@@ -1,23 +1,44 @@
 //! The UI sends only bounded, typed storage requests. The connection is created,
 //! used and dropped by the dedicated worker thread; SQLite never runs on GPUI.
 use std::{
-    sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, SyncSender, TryRecvError},
+    },
     thread,
 };
 
+use crate::inventory::{CommitRequest, CommitResult, query::IndexedApplication};
 use rustyclear_domain::ThemePreference;
 use rustyclear_storage::{StorageSnapshot, Store};
 use rustyclear_ui::theme::ThemeMode;
 
 const WORKER_ERROR: &str = "Поток локального хранилища недоступен.";
 
-#[derive(Clone, Copy)]
 enum Request {
     Snapshot,
     SaveTheme {
         generation: u64,
         mode: ThemePreference,
     },
+    Inventory(CommitRequest),
+}
+
+#[derive(Clone, Copy)]
+enum InFlight {
+    Snapshot,
+    SaveTheme,
+    Inventory(u64),
+}
+
+impl Request {
+    fn kind(&self) -> InFlight {
+        match self {
+            Self::Snapshot => InFlight::Snapshot,
+            Self::SaveTheme { .. } => InFlight::SaveTheme,
+            Self::Inventory(request) => InFlight::Inventory(request.generation),
+        }
+    }
 }
 
 enum Outcome {
@@ -26,6 +47,7 @@ enum Outcome {
         generation: u64,
         result: Result<(), String>,
     },
+    Inventory(CommitResult),
 }
 
 struct Worker {
@@ -53,6 +75,25 @@ impl Worker {
                                 db.save_theme(mode).map_err(|error| error.to_string())
                             }),
                         },
+                        Request::Inventory(request) => Outcome::Inventory(CommitResult {
+                            generation: request.generation,
+                            result: opened.and_then(|db| {
+                                db.reconcile_inventory(request.records, request.coverage)
+                                    .map(|commit| {
+                                        (
+                                            Arc::new(
+                                                commit
+                                                    .applications
+                                                    .into_iter()
+                                                    .map(IndexedApplication::new)
+                                                    .collect(),
+                                            ),
+                                            commit.conflicts,
+                                        )
+                                    })
+                                    .map_err(|error| error.to_string())
+                            }),
+                        }),
                     };
                     if outgoing.send(response).is_err() {
                         break;
@@ -92,7 +133,9 @@ pub(super) struct StorageState {
     pub theme: ThemeState,
     pub polling: bool,
     worker: Option<Worker>,
-    in_flight: Option<Request>,
+    in_flight: Option<InFlight>,
+    inventory_queued: Option<CommitRequest>,
+    pub inventory_result: Option<CommitResult>,
     refresh_queued: bool,
     desired_theme: Option<Request>,
     theme_generation: u64,
@@ -107,6 +150,8 @@ impl StorageState {
             polling: false,
             worker: None,
             in_flight: None,
+            inventory_queued: None,
+            inventory_result: None,
             refresh_queued: false,
             desired_theme: None,
             theme_generation: 0,
@@ -115,7 +160,7 @@ impl StorageState {
 
     pub fn refresh(&mut self) {
         // A refresh requested during a snapshot is already represented by it.
-        if matches!(self.in_flight, Some(Request::Snapshot)) {
+        if matches!(self.in_flight, Some(InFlight::Snapshot)) {
             return;
         }
         self.refresh_queued = true;
@@ -132,6 +177,19 @@ impl StorageState {
             generation: self.theme_generation,
             mode: domain_theme(mode),
         });
+        self.pump();
+    }
+
+    pub fn queue_inventory(&mut self, request: CommitRequest) {
+        if self.inventory_queued.is_some() || matches!(self.in_flight, Some(InFlight::Inventory(_)))
+        {
+            self.inventory_result = Some(CommitResult {
+                generation: request.generation,
+                result: Err("Сохранение списка уже выполняется.".into()),
+            });
+            return;
+        }
+        self.inventory_queued = Some(request);
         self.pump();
     }
 
@@ -184,6 +242,7 @@ impl StorageState {
                 }
                 self.read = ReadState::Error(error);
             }
+            Outcome::Inventory(result) => self.inventory_result = Some(result),
             Outcome::Saved { generation, result } => {
                 if generation != self.theme_generation {
                     return;
@@ -208,12 +267,14 @@ impl StorageState {
         }
         let next = if let Some(request) = self.desired_theme.take() {
             request
+        } else if let Some(request) = self.inventory_queued.take() {
+            Request::Inventory(request)
         } else if std::mem::take(&mut self.refresh_queued) {
             Request::Snapshot
         } else {
             return;
         };
-        self.in_flight = Some(next);
+        self.in_flight = Some(next.kind());
         if self.worker.is_none() {
             match Worker::start() {
                 Ok(worker) => self.worker = Some(worker),
@@ -234,7 +295,20 @@ impl StorageState {
 
     fn fail_worker(&mut self) {
         self.worker = None;
-        self.in_flight = None;
+        let pending_inventory = match self.in_flight.take() {
+            Some(InFlight::Inventory(generation)) => Some(generation),
+            _ => self
+                .inventory_queued
+                .as_ref()
+                .map(|request| request.generation),
+        };
+        self.inventory_queued = None;
+        if let Some(generation) = pending_inventory {
+            self.inventory_result = Some(CommitResult {
+                generation,
+                result: Err(WORKER_ERROR.to_owned()),
+            });
+        }
         self.refresh_queued = false;
         self.desired_theme = None;
         self.read = ReadState::Error(WORKER_ERROR.to_owned());

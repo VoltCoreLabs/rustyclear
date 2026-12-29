@@ -5,13 +5,13 @@ use rusqlite::{Connection, TransactionBehavior, limits::Limit};
 use crate::error::{StorageError, sql};
 
 pub(crate) const APPLICATION_ID: u32 = 0x52535443;
-pub(crate) const SCHEMA_VERSION: u32 = 1;
+pub(crate) const SCHEMA_VERSION: u32 = 2;
 pub(crate) const MAX_DATABASE_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const MAX_RECORD_BYTES: usize = 2 * 1024 * 1024;
 
 // Each definition is also used to verify an existing schema. Avoid user SQL,
 // triggers and generic query/DDL entry points.
-const SCHEMA: &[(&str, &str, &str)] = &[
+const SCHEMA_V1: &[(&str, &str, &str)] = &[
     (
         "table",
         "applications",
@@ -51,6 +51,34 @@ const SCHEMA: &[(&str, &str, &str)] = &[
         "index",
         "operation_history",
         "CREATE INDEX operation_history ON operations(updated_at DESC,id)",
+    ),
+];
+
+const SCHEMA_V2: &[(&str, &str, &str)] = &[
+    (
+        "table",
+        "scans",
+        "CREATE TABLE scans (id TEXT PRIMARY KEY NOT NULL, observed_at INTEGER NOT NULL, coverage BLOB NOT NULL, conflicts INTEGER NOT NULL CHECK(conflicts >= 0))",
+    ),
+    (
+        "table",
+        "identity_aliases",
+        "CREATE TABLE identity_aliases (identity BLOB PRIMARY KEY NOT NULL, application_id TEXT NOT NULL REFERENCES applications(id), proof INTEGER NOT NULL CHECK(proof IN (1,2)), first_scan TEXT NOT NULL REFERENCES scans(id))",
+    ),
+    (
+        "table",
+        "sources",
+        "CREATE TABLE sources (identity BLOB NOT NULL, source INTEGER NOT NULL CHECK(source BETWEEN 1 AND 7), application_id TEXT NOT NULL REFERENCES applications(id), last_scan TEXT NOT NULL REFERENCES scans(id), observed_at INTEGER NOT NULL, msi_registration INTEGER NOT NULL CHECK(msi_registration IN (0,1)), PRIMARY KEY(identity,source))",
+    ),
+    (
+        "index",
+        "alias_application",
+        "CREATE INDEX alias_application ON identity_aliases(application_id)",
+    ),
+    (
+        "index",
+        "source_application",
+        "CREATE INDEX source_application ON sources(application_id)",
     ),
 ];
 
@@ -105,10 +133,10 @@ pub(crate) fn initialize(connection: &mut Connection, created: bool) -> Result<(
         if own_id != APPLICATION_ID {
             return Err(StorageError::ForeignDatabase);
         }
-        if version != SCHEMA_VERSION {
+        if !(1..=SCHEMA_VERSION).contains(&version) {
             return Err(StorageError::UnsupportedVersion(version));
         }
-        validate_schema(connection)?;
+        validate_schema(connection, version)?;
         let check: String = sql(
             "quick_check",
             connection.query_row("PRAGMA quick_check(1)", [], |row| row.get(0)),
@@ -165,33 +193,77 @@ pub(crate) fn initialize(connection: &mut Connection, created: bool) -> Result<(
     if actual_limit <= 0 || actual_limit > page_limit {
         return Err(StorageError::Limit("database"));
     }
-    if created {
+    if created || version < SCHEMA_VERSION {
         let txn = sql(
             "migration_begin",
             connection.transaction_with_behavior(TransactionBehavior::Immediate),
         )?;
-        for (_, _, definition) in SCHEMA {
-            sql("migration_schema", txn.execute_batch(definition))?;
+        let locked_brand: u32 = sql(
+            "migration_brand_check",
+            txn.pragma_query_value(None, "application_id", |row| row.get(0)),
+        )?;
+        let locked_version: u32 = sql(
+            "migration_version_check",
+            txn.pragma_query_value(None, "user_version", |row| row.get(0)),
+        )?;
+        if locked_brand != own_id || locked_version != version {
+            return Err(StorageError::Conflict("schema changed"));
         }
-        sql(
-            "migration_settings",
-            txn.execute("INSERT INTO settings(singleton,theme) VALUES(1,0)", []),
-        )?;
-        sql(
-            "migration_brand",
-            txn.pragma_update(None, "application_id", APPLICATION_ID),
-        )?;
+        if created {
+            let count: i64 = sql(
+                "migration_empty",
+                txn.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |row| row.get(0)),
+            )?;
+            if count != 0 {
+                return Err(StorageError::ForeignDatabase);
+            }
+            create_v1(&txn)?;
+        } else {
+            validate_schema(&txn, version)?;
+        }
+        // v1→v2 is additive, preserving all prior identity/history/plan rows.
+        for (_, _, definition) in SCHEMA_V2 {
+            sql("migration_v2", txn.execute_batch(definition))?;
+        }
         sql(
             "migration_version",
             txn.pragma_update(None, "user_version", SCHEMA_VERSION),
         )?;
+        validate_schema(&txn, SCHEMA_VERSION)?;
         sql("migration_commit", txn.commit())?;
-        validate_schema(connection)?;
     }
     Ok(())
 }
 
-fn validate_schema(connection: &Connection) -> Result<(), StorageError> {
+fn create_v1(connection: &Connection) -> Result<(), StorageError> {
+    for (_, _, definition) in SCHEMA_V1 {
+        sql("migration_v1", connection.execute_batch(definition))?;
+    }
+    sql(
+        "migration_settings",
+        connection.execute("INSERT INTO settings(singleton,theme) VALUES(1,0)", []),
+    )?;
+    sql(
+        "migration_brand",
+        connection.pragma_update(None, "application_id", APPLICATION_ID),
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn create_v1_fixture(connection: &mut Connection) -> Result<(), StorageError> {
+    let txn = sql("fixture_v1", connection.transaction())?;
+    create_v1(&txn)?;
+    sql(
+        "fixture_version",
+        txn.pragma_update(None, "user_version", 1),
+    )?;
+    validate_schema(&txn, 1)?;
+    sql("fixture_commit", txn.commit())
+}
+
+fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageError> {
+    let additions = if version >= 2 { SCHEMA_V2 } else { &[] };
     let mut statement = sql(
         "schema_read",
         connection.prepare(
@@ -211,19 +283,18 @@ fn validate_schema(connection: &Connection) -> Result<(), StorageError> {
     let mut found = 0usize;
     for row in rows {
         let (kind, name, definition) = sql("schema_row", row)?;
-        if !SCHEMA
-            .iter()
-            .any(|(expected_kind, expected_name, expected_definition)| {
+        if !SCHEMA_V1.iter().chain(additions.iter()).any(
+            |(expected_kind, expected_name, expected_definition)| {
                 kind == *expected_kind
                     && name == *expected_name
                     && definition.as_deref() == Some(*expected_definition)
-            })
-        {
+            },
+        ) {
             return Err(StorageError::CorruptDatabase);
         }
         found += 1;
     }
-    if found != SCHEMA.len() {
+    if found != SCHEMA_V1.len() + additions.len() {
         return Err(StorageError::CorruptDatabase);
     }
     Ok(())

@@ -4,6 +4,7 @@ mod application;
 mod codec;
 mod error;
 mod history;
+mod inventory;
 mod journal;
 mod profile;
 mod schema;
@@ -16,6 +17,10 @@ use rustyclear_domain::ThemePreference;
 
 pub use error::StorageError;
 pub use history::{HistoryEntry, StorageSnapshot, UnresolvedStep};
+pub use inventory::{
+    InventoryCommit, InventoryCoverage, InventoryCoverageStatus, InventoryItem,
+    InventoryObservation, InventoryRecord, InventorySource, arp_product_code,
+};
 
 pub struct Store {
     // Drop the database connection before the profile's held handles.

@@ -1,0 +1,12 @@
+[package]
+name = "rustyclear-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+rustyclear-domain.workspace = true
+rustyclear-windows.workspace = true
+rustyclear-storage.workspace = true
+uuid.workspace = true

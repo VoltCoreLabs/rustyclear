@@ -1,5 +1,5 @@
 [workspace]
-members = ["apps/desktop", "crates/ui", "crates/windows", "crates/domain", "crates/storage"]
+members = ["apps/desktop", "crates/ui", "crates/windows", "crates/domain", "crates/storage", "crates/engine"]
 default-members = ["apps/desktop"]
 resolver = "3"
 
@@ -22,3 +22,4 @@ rustyclear-ui = { path = "crates/ui" }
 rustyclear-windows = { path = "crates/windows" }
 rustyclear-domain = { path = "crates/domain" }
 rustyclear-storage = { path = "crates/storage" }
+rustyclear-engine = { path = "crates/engine" }
