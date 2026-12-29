@@ -234,7 +234,7 @@ pub(crate) fn open_selected_arp(
         return Err(());
     };
     let prefix: Vec<u16> = PATH_PREFIX.encode_utf16().collect();
-    let leaf = key.as_wide().strip_prefix(&prefix).ok_or(())?;
+    let leaf = key.as_wide().strip_prefix(prefix.as_slice()).ok_or(())?;
     if leaf.is_empty() || leaf.len() > MAX_KEY_UNITS || leaf.contains(&0) || leaf.contains(&92) {
         return Err(());
     }

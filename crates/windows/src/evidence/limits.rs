@@ -273,10 +273,10 @@ impl<'a, F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>> Scan<'a, F> {
     }
     fn binding_deadline_ok(&mut self) -> bool {
         if Instant::now() >= self.binding_deadline {
-            if !self.binding_invalidated {
-                if let Some(source) = self.active {
-                    self.issue(source);
-                }
+            if !self.binding_invalidated
+                && let Some(source) = self.active
+            {
+                self.issue(source);
             }
             self.binding_invalidated = true;
             self.halt = Some(Status::Partial);
