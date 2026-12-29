@@ -1,6 +1,9 @@
 //! MSI key path only, never every file belonging to a component. An installer
 //! registry/source/outside/unobserved path is typed status, never followed.
-use super::api::{self, Budget, Context, Failure, KeyPath};
+use super::{
+    api::{self, Budget, Context, Failure, KeyPath},
+    registry_context::{self, Proof as RegistryProof},
+};
 use crate::evidence::{
     app_paths,
     files::HeldTree,
@@ -9,7 +12,9 @@ use crate::evidence::{
 };
 use crate::storage_guard::native::{HeldPath, qualified_prefixes};
 use rustyclear_domain::{
-    EvidenceMsiFileLink, EvidenceMsiKeyPathStatus as Status, EvidenceNativeEvent, WindowsText,
+    EvidenceMsiFileLink, EvidenceMsiKeyPathStatus as Status, EvidenceMsiRegistryObservation,
+    EvidenceMsiRegistryOutcome as RegistryOutcome, EvidenceNativeEvent, TimestampMs, UserSid,
+    WindowsText,
 };
 use std::{ffi::OsString, ops::ControlFlow, os::windows::ffi::OsStringExt, path::PathBuf};
 use uuid::Uuid;
@@ -48,16 +53,35 @@ struct Physical {
 pub(super) struct PathProof {
     pub status: Status,
     physical: Option<Physical>,
+    registry: Option<RegistryProof>,
+    file_checked: bool,
 }
 impl PathProof {
     fn status(status: Status) -> Self {
         Self {
             status,
             physical: None,
+            registry: None,
+            file_checked: status != Status::NotChecked,
         }
     }
-    pub(super) fn link(self) -> Option<EvidenceMsiFileLink> {
-        self.physical.map(|proof| proof.link)
+    pub(super) fn parts(
+        self,
+        component_code: Uuid,
+        observed_at: TimestampMs,
+    ) -> (
+        Option<EvidenceMsiFileLink>,
+        Option<EvidenceMsiRegistryObservation>,
+    ) {
+        (
+            self.physical.map(|proof| proof.link),
+            self.registry.map(|proof| EvidenceMsiRegistryObservation {
+                component_code,
+                observed_at,
+                outcome: proof.outcome,
+                key: proof.key(),
+            }),
+        )
     }
 }
 pub(super) struct PathRequest<'a, 'owner> {
@@ -67,6 +91,8 @@ pub(super) struct PathRequest<'a, 'owner> {
     pub held: Option<&'a HeldTree>,
     pub index: &'a ObservedFiles,
     pub deadline: std::time::Instant,
+    /// Actual current owner only when explicit D2 registry scope is on.
+    pub registry_owner: Option<&'owner UserSid>,
 }
 impl PathRequest<'_, '_> {
     fn read<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
@@ -82,34 +108,70 @@ impl PathRequest<'_, '_> {
             &mut || std::time::Instant::now() < self.deadline && scan.binding_checkpoint(),
         )
     }
-    /// No call at all without a previously accepted physically held root and
-    /// actual emitted ordinary file candidates. All unmatched paths are discarded
-    /// after lexical comparison, with no arbitrary/registry/outside handle open.
+    /// One actual selected LOCAL locator query shared between requested D1
+    /// prior-file proof and separately consented D2 containing-key context.
+    /// With D2 off and no prior file candidates there is still no path query.
     pub(super) fn initial<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
         &self,
         budget: &mut Budget,
+        registry_budget: &mut registry_context::Budget,
         scan: &mut Scan<'_, F>,
     ) -> Result<PathProof, Failure> {
-        let Some(held) = self
+        let held = self
             .held
-            .filter(|_| self.index.values().any(Option::is_some))
-        else {
+            .filter(|_| self.index.values().any(Option::is_some));
+        if held.is_none() && self.registry_owner.is_none() {
             return Ok(PathProof::status(Status::NotChecked));
+        }
+        let read = self.read(budget, scan);
+        if matches!(&read, Err(Failure::Stopped)) {
+            return Err(Failure::Stopped);
+        }
+        if matches!(&read, Err(Failure::Limit)) && budget.remaining() == 0 {
+            return Err(Failure::Limit);
+        }
+        let registry = self.registry_owner.map(|owner| match &read {
+            Ok(KeyPath::Local(raw)) => {
+                RegistryProof::initial(raw, self.context.tag, owner, registry_budget, &mut || {
+                    std::time::Instant::now() < self.deadline && scan.binding_checkpoint()
+                })
+            }
+            Ok(KeyPath::NotLocal) => RegistryProof::status(RegistryOutcome::NoLocalRegistryLocator),
+            Err(_) => RegistryProof::status(RegistryOutcome::LocatorUnavailable),
+        });
+        let mut proof = if let Some(held) = held {
+            match &read {
+                Ok(KeyPath::Local(raw)) => self.file_initial(raw, held, scan),
+                Ok(KeyPath::NotLocal) => PathProof::status(Status::NotLocal),
+                Err(_) => PathProof::status(Status::Unavailable),
+            }
+        } else {
+            let mut proof = PathProof::status(Status::NotChecked);
+            // D2 explicitly obtained a selected numeric key locator even
+            // without a file index. Report that actual registry reference,
+            // but never manufacture a requested D1 file check.
+            if matches!(&read,Ok(KeyPath::Local(raw)) if numeric_registry(raw.as_wide())) {
+                proof.status = Status::RegistryReference;
+            }
+            proof
         };
-        let raw = match self.read(budget, scan) {
-            Ok(KeyPath::NotLocal) => return Ok(PathProof::status(Status::NotLocal)),
-            Ok(KeyPath::Local(raw)) => raw,
-            Err(Failure::Stopped) => return Err(Failure::Stopped),
-            Err(Failure::Limit) if budget.remaining() == 0 => return Err(Failure::Limit),
-            Err(_) => return Ok(PathProof::status(Status::Unavailable)),
-        };
-        let file = match observed(&raw, self.index) {
+        proof.registry = registry;
+        Ok(proof)
+    }
+    // Existing D1 exact prior-file proof; no new candidate or arbitrary path.
+    fn file_initial<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
+        &self,
+        raw: &WindowsText,
+        held: &HeldTree,
+        scan: &mut Scan<'_, F>,
+    ) -> PathProof {
+        let file = match observed(raw, self.index) {
             Ok(file) => file,
-            Err(status) => return Ok(PathProof::status(status)),
+            Err(status) => return PathProof::status(status),
         };
         let path = PathBuf::from(OsString::from_wide(file.path.as_wide()));
         let Some(root) = held.root.last() else {
-            return Ok(PathProof::status(Status::PhysicalMismatch));
+            return PathProof::status(Status::PhysicalMismatch);
         };
         let Some(chain) = relative::exact_reference_chain(
             root,
@@ -118,10 +180,10 @@ impl PathRequest<'_, '_> {
             |path, part| !held.tree.competing(path) && !held.tree.excluded(part),
             || std::time::Instant::now() < self.deadline && scan.binding_checkpoint(),
         ) else {
-            return Ok(PathProof::status(Status::PhysicalMismatch));
+            return PathProof::status(Status::PhysicalMismatch);
         };
         let Some(leaf) = chain.last() else {
-            return Ok(PathProof::status(Status::PhysicalMismatch));
+            return PathProof::status(Status::PhysicalMismatch);
         };
         let Some(stamp) = relative::recheck(leaf, false).filter(|stamp| {
             stamp.identity == file.identity
@@ -130,9 +192,9 @@ impl PathRequest<'_, '_> {
                 && stamp.links == 1
                 && stamp.attributes & 4 == 0
         }) else {
-            return Ok(PathProof::status(Status::PhysicalMismatch));
+            return PathProof::status(Status::PhysicalMismatch);
         };
-        Ok(PathProof {
+        PathProof {
             status: Status::MatchedObservedFile,
             physical: Some(Physical {
                 chain,
@@ -142,7 +204,9 @@ impl PathRequest<'_, '_> {
                     identity: file.identity,
                 },
             }),
-        })
+            registry: None,
+            file_checked: true,
+        }
     }
     /// A positive file link survives only the second exact selected key-path
     /// reply plus same already held physical metadata chain. Other statuses do
@@ -151,9 +215,10 @@ impl PathRequest<'_, '_> {
         &self,
         proof: &mut PathProof,
         budget: &mut Budget,
+        registry_budget: &mut registry_context::Budget,
         scan: &mut Scan<'_, F>,
     ) -> Result<bool, Failure> {
-        if proof.status == Status::NotChecked {
+        if !proof.file_checked && proof.registry.is_none() {
             return Ok(true);
         }
         let final_read = self.read(budget, scan);
@@ -162,6 +227,21 @@ impl PathRequest<'_, '_> {
         }
         if matches!(&final_read, Err(Failure::Limit)) && budget.remaining() == 0 {
             return Err(Failure::Limit);
+        }
+        if let (Some(registry), Some(owner)) = (proof.registry.as_mut(), self.registry_owner) {
+            let raw = match &final_read {
+                Ok(KeyPath::Local(raw)) => Ok(Some(raw)),
+                Ok(KeyPath::NotLocal) => Ok(None),
+                Err(_) => Err(()),
+            };
+            registry.finish(raw, self.context.tag, owner, registry_budget, &mut || {
+                std::time::Instant::now() < self.deadline && scan.binding_checkpoint()
+            });
+        }
+        // D2-only locator observation does not fabricate a requested D1 file
+        // status or let key-context omissions invalidate selected membership.
+        if !proof.file_checked {
+            return Ok(true);
         }
         if let Some(physical) = proof.physical.as_ref() {
             let stable = matches!(&final_read,Ok(KeyPath::Local(raw)) if app_paths::same_exact_dos_spelling(raw.as_wide(),physical.link.path.as_wide()))

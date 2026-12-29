@@ -202,8 +202,9 @@ pub fn scan_selected_app(
 ) -> EvidenceNativeSummary {
     use rustyclear_domain::{
         EvidenceCoverage, EvidenceCoverageStatus, EvidenceFileOrigin, EvidenceFileOriginCoverage,
-        EvidenceMsiCoverage, EvidenceMsiNativeSummary, EvidenceMsiScope, EvidenceOrigin,
-        EvidenceOriginCoverage, EvidenceOriginReason, EvidenceSourceKind,
+        EvidenceMsiCoverage, EvidenceMsiNativeSummary, EvidenceMsiRegistryCoverage,
+        EvidenceMsiRegistryNativeSummary, EvidenceMsiRegistryScope, EvidenceMsiScope,
+        EvidenceOrigin, EvidenceOriginCoverage, EvidenceOriginReason, EvidenceSourceKind,
     };
     EvidenceNativeSummary {
         msi: (request.msi_scope == EvidenceMsiScope::SelectedProductComponents).then(|| {
@@ -212,6 +213,25 @@ pub fn scan_selected_app(
                 .as_ref()
                 .and_then(|binding| binding.context().ok());
             EvidenceMsiNativeSummary {
+                registry: (request.msi_registry_scope
+                    == EvidenceMsiRegistryScope::SelectedSharedKeyContexts)
+                    .then(|| EvidenceMsiRegistryNativeSummary {
+                        coverage: EvidenceMsiRegistryCoverage {
+                            status: EvidenceCoverageStatus::Unavailable,
+                            reason: if request.msi_binding.is_none() {
+                                EvidenceOriginReason::NoExactAnchor
+                            } else {
+                                EvidenceOriginReason::Unsupported
+                            },
+                            components: 0,
+                            registry_locators: 0,
+                            eligible: 0,
+                            emitted: 0,
+                            metadata_attempts: 0,
+                            issues: 0,
+                        },
+                        observations: vec![],
+                    }),
                 coverage: EvidenceMsiCoverage {
                     context,
                     status: EvidenceCoverageStatus::Unavailable,

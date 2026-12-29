@@ -3,10 +3,15 @@
 
 mod coverage;
 mod details;
+mod registry;
 mod table;
 
 pub use coverage::msi_coverage_panel;
 pub use details::msi_component_details;
+pub use registry::{
+    MsiRegistryCoverageData, MsiRegistryKeyData, MsiRegistryOrigin, MsiRegistryOutcome,
+    MsiRegistryRelationData, msi_registry_context_panel, msi_registry_coverage_panel,
+};
 pub use table::{msi_component_row, msi_components_table};
 
 use gpui::{ElementId, SharedString};
@@ -86,6 +91,7 @@ pub struct MsiComponentRowData {
     pub unknown_clients: u32,
     pub partial: bool,
     pub file_linked: bool,
+    pub registry_context: Option<MsiRegistryOutcome>,
 }
 
 #[derive(Clone)]
