@@ -1,6 +1,7 @@
 //! Documented user-mode NtCreateFile existing-only, single relative component
 //! opens. Metadata by default; only private exact consented .lnk proof and
-//! Portable EXE header capabilities read bounded data, never unrelated content.
+//! Portable EXE header and fixed receipt-bound vault capabilities read bounded
+//! data, never unrelated content.
 //! No create, overwrite,
 //! delete, write, execute, DOS descendant fallback or raw persistence. Directory
 //! list access follows observed type/identity. Known recall/offline flags are
@@ -23,7 +24,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use windows::Win32::{
-    Foundation::HANDLE,
+    Foundation::{HANDLE, STATUS_OBJECT_NAME_NOT_FOUND},
     Storage::FileSystem::{FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx},
 };
 
@@ -83,6 +84,12 @@ enum Access {
     List,
     ShortcutRead,
     PortableHeaderRead,
+    QuarantineRead,
+}
+#[derive(Clone, Copy)]
+enum NativeOpenFailure {
+    Status(i32),
+    Invalid,
 }
 fn open_native(
     parent: HANDLE,
@@ -90,9 +97,21 @@ fn open_native(
     case_insensitive: bool,
     access: Access,
 ) -> Option<File> {
-    let bytes = u16::try_from(name.len().checked_mul(2)?).ok()?;
+    open_native_checked(parent, name, case_insensitive, access).ok()
+}
+fn open_native_checked(
+    parent: HANDLE,
+    name: &[u16],
+    case_insensitive: bool,
+    access: Access,
+) -> Result<File, NativeOpenFailure> {
+    let bytes = name
+        .len()
+        .checked_mul(2)
+        .and_then(|length| u16::try_from(length).ok())
+        .ok_or(NativeOpenFailure::Invalid)?;
     if bytes == 0 || name.contains(&0) {
-        return None;
+        return Err(NativeOpenFailure::Invalid);
     }
     let mut name = name.to_vec();
     let mut string = UnicodeString {
@@ -126,9 +145,10 @@ fn open_native(
             Access::List => FILE_TRAVERSE | FILE_LIST_DIRECTORY,
             Access::ShortcutRead => 0x1, // FILE_READ_DATA on independently observed .lnk
             Access::PortableHeaderRead => 0x1, // exact separately consented EXE header
+            Access::QuarantineRead => 0x1, // exact receipt-bound vault payload only
         };
     let sharing = match access {
-        Access::ShortcutRead | Access::PortableHeaderRead => 0x1,
+        Access::ShortcutRead | Access::PortableHeaderRead | Access::QuarantineRead => 0x1,
         _ => SHARE_READ_WRITE_NO_DELETE,
     };
     // SAFETY: documented NtCreateFile existing-only, type-neutral FILE_OPEN_REPARSE_POINT,
@@ -150,15 +170,18 @@ fn open_native(
             0,
         )
     };
-    if result < 0 || handle.is_invalid() {
-        return None;
+    if result < 0 {
+        return Err(NativeOpenFailure::Status(result));
+    }
+    if handle.is_invalid() {
+        return Err(NativeOpenFailure::Invalid);
     }
     // SAFETY: successful native call returned an owned kernel file handle.
     let file = unsafe { File::from_raw_handle(handle.0) };
     if result != 0 || status.information != FILE_OPENED {
-        return None;
+        return Err(NativeOpenFailure::Invalid);
     }
-    Some(file)
+    Ok(file)
 }
 pub(super) fn id(entry: &HeldPath) -> FileIdentity {
     FileIdentity {
@@ -397,6 +420,119 @@ pub(super) fn observed_child(
         return None;
     }
     Some(list)
+}
+
+/// Fixed existing quarantine child names. No general relative path inputs
+/// from a caller, no creation/listing or fallback. Payload UUID is non-nil.
+#[derive(Clone, Copy)]
+pub(super) enum QuarantineChild {
+    App,
+    Vault,
+    Payload(uuid::Uuid),
+}
+impl QuarantineChild {
+    fn basename(self) -> Option<String> {
+        match self {
+            Self::App => Some("RustyClear".into()),
+            Self::Vault => Some("quarantine".into()),
+            Self::Payload(id) if !id.is_nil() => Some(format!("payload-{}.bin", id.hyphenated())),
+            Self::Payload(_) => None,
+        }
+    }
+    fn directory(self) -> bool {
+        !matches!(self, Self::Payload(_))
+    }
+}
+#[derive(Clone, Copy)]
+pub(super) enum QuarantineOpenError {
+    Missing,
+    Unavailable,
+    Unsafe,
+}
+fn quarantine_open(
+    parent: &HeldPath,
+    child: QuarantineChild,
+    access: Access,
+    mut checkpoint: impl FnMut() -> bool,
+) -> Result<HeldPath, QuarantineOpenError> {
+    use QuarantineOpenError as E;
+    let basename = child.basename().ok_or(E::Unsafe)?;
+    let path = parent.path.join(&basename);
+    let name: Vec<_> = basename.encode_utf16().collect();
+    if !checkpoint() {
+        return Err(E::Unavailable);
+    }
+    recheck(parent, true).ok_or(E::Unsafe)?;
+    if !checkpoint() {
+        return Err(E::Unavailable);
+    }
+    let file = open_native_checked(HANDLE(parent.file.as_raw_handle()), &name, false, access)
+        .map_err(|failure| match failure {
+            NativeOpenFailure::Status(code) if code == STATUS_OBJECT_NAME_NOT_FOUND.0 => E::Missing,
+            NativeOpenFailure::Invalid => E::Unsafe,
+            _ => E::Unavailable,
+        })?;
+    if !checkpoint() {
+        return Err(E::Unavailable);
+    }
+    let item = entry(path, file, child.directory()).ok_or(E::Unsafe)?;
+    if id(&item).volume_serial != id(parent).volume_serial {
+        return Err(E::Unsafe);
+    }
+    if !checkpoint() {
+        return Err(E::Unavailable);
+    }
+    recheck(parent, true).ok_or(E::Unsafe)?;
+    if !checkpoint() {
+        return Err(E::Unavailable);
+    }
+    Ok(item)
+}
+/// Metadata/traverse/READ_CONTROL on the exact existing fixed child only.
+/// No directory LIST even for the vault. Distinct not-found result only from
+/// the actual single-component native call on an independently held parent.
+pub(super) fn quarantine_child(
+    parent: &HeldPath,
+    child: QuarantineChild,
+    checkpoint: impl FnMut() -> bool,
+) -> Result<HeldPath, QuarantineOpenError> {
+    quarantine_open(
+        parent,
+        child,
+        if child.directory() {
+            Access::Traverse
+        } else {
+            Access::Metadata
+        },
+        checkpoint,
+    )
+}
+/// Content-read handle solely for a receipt-bound fixed UUID payload after
+/// prior exact metadata identity/length/stamp/ACL proof. Caller repeats actual
+/// ACL and identity checks on this same held read-only handle before hashing.
+pub(super) fn quarantine_payload(
+    parent: &HeldPath,
+    id: uuid::Uuid,
+    selected: &HeldPath,
+    expected: Stamp,
+    mut checkpoint: impl FnMut() -> bool,
+) -> Result<HeldPath, QuarantineOpenError> {
+    use QuarantineOpenError as E;
+    let child = QuarantineChild::Payload(id);
+    if !checkpoint()
+        || selected.path != parent.path.join(child.basename().ok_or(E::Unsafe)?)
+        || expected.links != 1
+        || expected.logical > rustyclear_domain::MAX_QUARANTINE_PAYLOAD_BYTES
+        || expected.attributes & 4 != 0
+        || recheck(selected, false) != Some(expected)
+    {
+        return Err(E::Unsafe);
+    }
+    let item = quarantine_open(parent, child, Access::QuarantineRead, &mut checkpoint)?;
+    if !checkpoint() || recheck(&item, false) != Some(expected) || !checkpoint() {
+        return Err(E::Unsafe);
+    }
+    Ok(item)
 }
 
 /// Portable: exact user-selected one literal file leaf, metadata-only,

@@ -1,5 +1,11 @@
 # Изменения
 
+## 2026-12-29 — F06 A, durable quarantine catalogue v16 (приёмка ожидается)
+
+- Additive v16 manifest/optional receipt/append-only events and future-only retention/quota policy (default30d/2GiB; bounded choices), exact durable actual non-preview BackUp step+typed phase/intent/app/plan/object scope and chronological outcome. Legacy unresolved gaps shown without migration/fabricated copies. Historical recorded receipt vs original source unknown, actual unresolved step blocks expiry eligibility and retains reservations. No production writer, backup/source effect/restore/purge or auto expiry/replay/eviction.
+- Normal Quarantine real catalogue/detail/gaps and policy CAS, explicit selected stored-copy full byte verification only, no source path/hash/contents displayed or state rewrite. Native fixed current-user protected app vault only, separate metadata-only adapters, exact Store-derived manifest owner compared to actual current owner before access, receipt physical IDs/nonzero stamp/ACL/size/≤512MiB SHA comparison/EOF/recheck; QA profile disables production vault probes. No original read/enumeration/creation/orphan adoption, current comparison not authority.
+- Compact synthetic DB lifecycle/migration/reopen/quota/legacy/uncertain fixture and scoped source checks; own Windows CI/native qualification pending. B/C/D separately qualified file/registry fixture backup/restore/recovery, F05 residual ownership/native gates and F04 protected helper blockers remain open. No user data read/write.
+
 ## 2026-12-29 — F05 D3, separate manual Portable catalogue v15 (приёмка ожидается)
 
 - Ordinary Portable screen with explicit native folder/EXE picker, selected exact path consent, read-only native observation, actual Preview then separate Save. Strict current-owner app-specific fixed local scope with protected/personal/foreign/root/ancestor overlap/unresolved redirects/reparse/offline refusals; folder one-level aggregate only up to256 examined entries, known distinct one-link regular file sizes, own immediate dirs/skip/partial/truncated, no child filename list/recursion/contents; EXE exactly one file, optional separately consented architecture-only PE header default off each read, no resources/version/icon/signature/launch. No automatic discovery/PWA guessing or installed identity.

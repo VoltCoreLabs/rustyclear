@@ -9,6 +9,7 @@ mod journal;
 mod portable;
 mod preferences;
 mod profile;
+mod quarantine;
 mod review;
 mod schema;
 mod shell_preferences;
@@ -34,6 +35,11 @@ pub use inventory::{
 };
 pub use portable::{PortableEntry, PortableRefreshResult};
 pub use preferences::{CatalogDensity, CatalogSortColumn, ProgramTablePreferences};
+pub use quarantine::{
+    QuarantineAccounting, QuarantineCatalogPage, QuarantineCursor, QuarantineDetail,
+    QuarantineExpiryStatus, QuarantineGap, QuarantineGapSummary, QuarantineInspectionMaterial,
+    QuarantineListEntry,
+};
 pub use shell_preferences::{ShellPreferences, SidebarPreference, WindowGeometry};
 
 pub use review::{

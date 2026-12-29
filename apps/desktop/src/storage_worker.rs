@@ -19,6 +19,7 @@ use crate::{
     inventory::{CommitRequest, CommitResult, query::IndexedApplication},
     local_rules::{RuleCompletion, RuleEvaluationState, RuleFailure, RuleJob},
     portable::{PortableStorageCompletion, PortableStorageJob},
+    quarantine::{QuarantineStorageCompletion, QuarantineStorageJob},
     review::{ReviewCompletion, ReviewRequest},
 };
 use rustyclear_domain::ThemePreference;
@@ -140,6 +141,7 @@ enum Request {
     History(HistoryRequest),
     Evidence(Box<EvidenceStorageJob>),
     Portable(Box<PortableStorageJob>),
+    Quarantine(Box<QuarantineStorageJob>),
 }
 
 #[derive(Clone, Copy)]
@@ -153,6 +155,7 @@ enum InFlight {
     History(HistoryRequest),
     Evidence(EvidenceStorageKind),
     Portable(u64),
+    Quarantine(u64),
 }
 
 impl Request {
@@ -167,6 +170,7 @@ impl Request {
             Self::History(request) => InFlight::History(*request),
             Self::Evidence(request) => InFlight::Evidence(request.kind()),
             Self::Portable(request) => InFlight::Portable(request.generation),
+            Self::Quarantine(request) => InFlight::Quarantine(request.generation),
         }
     }
 }
@@ -190,6 +194,7 @@ enum Outcome {
     History(Box<HistoryCompletion>),
     Evidence(Box<EvidenceStorageCompletion>),
     Portable(Box<PortableStorageCompletion>),
+    Quarantine(Box<QuarantineStorageCompletion>),
 }
 
 struct Worker {
@@ -256,6 +261,9 @@ impl Worker {
                                     .map_err(|error| error.to_string())
                             }),
                         }),
+                        Request::Quarantine(request) => {
+                            Outcome::Quarantine(Box::new(request.run(opened)))
+                        }
                         Request::Portable(request) => {
                             Outcome::Portable(Box::new(request.run(opened)))
                         }
@@ -347,6 +355,8 @@ pub(super) struct StorageState {
     pub evidence_result: Option<EvidenceStorageCompletion>,
     portable_queued: Option<Box<PortableStorageJob>>,
     pub portable_result: Option<PortableStorageCompletion>,
+    quarantine_queued: Option<Box<QuarantineStorageJob>>,
+    pub quarantine_result: Option<QuarantineStorageCompletion>,
     refresh_queued: bool,
     desired_theme: Option<Request>,
     theme_generation: u64,
@@ -379,6 +389,8 @@ impl StorageState {
             evidence_result: None,
             portable_queued: None,
             portable_result: None,
+            quarantine_queued: None,
+            quarantine_result: None,
             refresh_queued: false,
             desired_theme: None,
             theme_generation: 0,
@@ -524,6 +536,20 @@ impl StorageState {
         self.pump();
     }
 
+    pub fn queue_quarantine(&mut self, job: QuarantineStorageJob) {
+        if self.quarantine_queued.is_some()
+            || matches!(self.in_flight, Some(InFlight::Quarantine(_)))
+        {
+            self.quarantine_result = Some(QuarantineStorageCompletion::failed(
+                job.generation,
+                WORKER_ERROR,
+            ));
+            return;
+        }
+        self.quarantine_queued = Some(Box::new(job));
+        self.pump();
+    }
+
     pub fn busy(&self) -> bool {
         self.in_flight.is_some()
     }
@@ -608,6 +634,7 @@ impl StorageState {
             Outcome::History(result) => self.history_result = Some(*result),
             Outcome::Evidence(result) => self.evidence_result = Some(*result),
             Outcome::Portable(result) => self.portable_result = Some(*result),
+            Outcome::Quarantine(result) => self.quarantine_result = Some(*result),
             Outcome::Saved { generation, result } => {
                 if generation != self.theme_generation {
                     return;
@@ -642,6 +669,8 @@ impl StorageState {
             Request::Review(request)
         } else if let Some(request) = self.evidence_queued.take() {
             Request::Evidence(request)
+        } else if let Some(request) = self.quarantine_queued.take() {
+            Request::Quarantine(request)
         } else if let Some(request) = self.portable_queued.take() {
             Request::Portable(request)
         } else if let Some(request) = self.history_queued.take() {
@@ -733,6 +762,20 @@ impl StorageState {
         if let Some(generation) = pending_portable {
             self.portable_result =
                 Some(PortableStorageCompletion::failed(generation, WORKER_ERROR));
+        }
+        let pending_quarantine =
+            self.quarantine_queued
+                .take()
+                .map(|job| job.generation)
+                .or(match in_flight {
+                    Some(InFlight::Quarantine(generation)) => Some(generation),
+                    _ => None,
+                });
+        if let Some(generation) = pending_quarantine {
+            self.quarantine_result = Some(QuarantineStorageCompletion::failed(
+                generation,
+                WORKER_ERROR,
+            ));
         }
         self.refresh_queued = false;
         self.desired_theme = None;

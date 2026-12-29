@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior, limits::Limit};
 use crate::error::{StorageError, sql};
 
 pub(crate) const APPLICATION_ID: u32 = 0x52535443;
-pub(crate) const SCHEMA_VERSION: u32 = 15;
+pub(crate) const SCHEMA_VERSION: u32 = 16;
 pub(crate) const MAX_DATABASE_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const MAX_RECORD_BYTES: usize = 2 * 1024 * 1024;
 
@@ -319,6 +319,36 @@ const SCHEMA_V15: &[(&str, &str, &str)] = &[(
     "CREATE TABLE portable_entries (id TEXT PRIMARY KEY NOT NULL CHECK(typeof(id)='text' AND length(id)=36), revision INTEGER NOT NULL CHECK(typeof(revision)='integer' AND revision BETWEEN 1 AND 4294967295), path_key BLOB NOT NULL UNIQUE CHECK(typeof(path_key)='blob' AND length(path_key) BETWEEN 8 AND 8192 AND length(path_key)%2=0), identity_key BLOB NOT NULL UNIQUE CHECK(typeof(identity_key)='blob' AND length(identity_key)=24), record BLOB NOT NULL CHECK(typeof(record)='blob' AND length(record) BETWEEN 1 AND 65536))",
 )];
 
+// Durable local quarantine catalogue only. Immutable exact manifest and
+// separate optional payload receipt, append-only historical state events.
+const SCHEMA_V16: &[(&str, &str, &str)] = &[
+    (
+        "table",
+        "quarantine_preferences",
+        "CREATE TABLE quarantine_preferences (singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL CHECK(typeof(revision)='integer' AND revision BETWEEN 1 AND 4294967295), retention INTEGER NOT NULL CHECK(typeof(retention)='integer' AND retention BETWEEN 1 AND 5), quota INTEGER NOT NULL CHECK(typeof(quota)='integer' AND quota BETWEEN 1 AND 5), legacy_audit_through INTEGER NOT NULL CHECK(typeof(legacy_audit_through)='integer' AND legacy_audit_through>=0))",
+    ),
+    (
+        "table",
+        "quarantine_manifests",
+        "CREATE TABLE quarantine_manifests (id TEXT PRIMARY KEY NOT NULL CHECK(typeof(id)='text' AND length(id)=36), backup_ref TEXT NOT NULL UNIQUE CHECK(typeof(backup_ref)='text' AND length(backup_ref)=36), operation_id TEXT NOT NULL, step_index INTEGER NOT NULL CHECK(typeof(step_index)='integer' AND step_index>=0), plan_id TEXT NOT NULL, plan_revision INTEGER NOT NULL, created_at INTEGER NOT NULL CHECK(typeof(created_at)='integer' AND created_at>=0), expected_bytes INTEGER NOT NULL CHECK(typeof(expected_bytes)='integer' AND expected_bytes BETWEEN 0 AND 536870912), record BLOB NOT NULL CHECK(typeof(record)='blob' AND length(record) BETWEEN 1 AND 524288), UNIQUE(operation_id,step_index), FOREIGN KEY(operation_id,step_index) REFERENCES steps(operation_id,step_index), FOREIGN KEY(plan_id,plan_revision) REFERENCES plans(id,revision))",
+    ),
+    (
+        "index",
+        "quarantine_catalogue_order",
+        "CREATE INDEX quarantine_catalogue_order ON quarantine_manifests(created_at DESC,id)",
+    ),
+    (
+        "table",
+        "quarantine_receipts",
+        "CREATE TABLE quarantine_receipts (item_id TEXT PRIMARY KEY NOT NULL REFERENCES quarantine_manifests(id), stored_bytes INTEGER NOT NULL CHECK(typeof(stored_bytes)='integer' AND stored_bytes BETWEEN 0 AND 536870912), record BLOB NOT NULL CHECK(typeof(record)='blob' AND length(record) BETWEEN 1 AND 4096))",
+    ),
+    (
+        "table",
+        "quarantine_events",
+        "CREATE TABLE quarantine_events (item_id TEXT NOT NULL REFERENCES quarantine_manifests(id), revision INTEGER NOT NULL CHECK(typeof(revision)='integer' AND revision BETWEEN 1 AND 3), at INTEGER NOT NULL CHECK(typeof(at)='integer' AND at>=0), kind INTEGER NOT NULL CHECK(typeof(kind)='integer' AND kind BETWEEN 1 AND 3), PRIMARY KEY(item_id,revision))",
+    ),
+];
+
 pub(crate) fn configure(connection: &Connection) -> Result<(), StorageError> {
     sql(
         "busy_timeout",
@@ -614,6 +644,12 @@ pub(crate) fn initialize(connection: &mut Connection, created: bool) -> Result<(
                 sql("migration_v15", txn.execute_batch(definition))?;
             }
         }
+        if version < 16 {
+            for (_, _, definition) in SCHEMA_V16 {
+                sql("migration_v16", txn.execute_batch(definition))?;
+            }
+            sql("quarantine_preferences_initial",txn.execute("INSERT INTO quarantine_preferences(singleton,revision,retention,quota,legacy_audit_through) VALUES(1,1,3,3,(SELECT COALESCE(MAX(sequence),0) FROM audit))",[]))?;
+        }
         sql(
             "migration_version",
             txn.pragma_update(None, "user_version", SCHEMA_VERSION),
@@ -760,6 +796,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
     let rules = if version >= 13 { SCHEMA_V13 } else { &[] };
     let services = if version >= 14 { SCHEMA_V14 } else { &[] };
     let portable = if version >= 15 { SCHEMA_V15 } else { &[] };
+    let quarantine = if version >= 16 { SCHEMA_V16 } else { &[] };
     let mut statement = sql(
         "schema_read",
         connection.prepare(
@@ -795,6 +832,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
             .chain(rules.iter())
             .chain(services.iter())
             .chain(portable.iter())
+            .chain(quarantine.iter())
             .any(|(expected_kind, expected_name, expected_definition)| {
                 kind == *expected_kind
                     && name == *expected_name
@@ -821,6 +859,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
             + rules.len()
             + services.len()
             + portable.len()
+            + quarantine.len()
     {
         return Err(StorageError::CorruptDatabase);
     }
