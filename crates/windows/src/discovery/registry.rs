@@ -1,0 +1,600 @@
+//! Read only fixed uninstall registrations; refuse registry symbolic links.
+use super::{
+    limits::{MAX_ENUMERATED_PER_SOURCE, Scan},
+    record::*,
+};
+use rustyclear_domain::{
+    IdentityKey, NativeErrorCode, RegistryHive, RegistryView, UserSid, WindowsText,
+};
+use std::{collections::HashSet, ops::ControlFlow};
+use windows::{
+    Win32::{
+        Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_KEY_DELETED, ERROR_MORE_DATA,
+            ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, FILETIME,
+        },
+        System::Registry::{
+            HKEY, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE,
+            KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_LINK, REG_OPTION_OPEN_LINK, REG_SAM_FLAGS,
+            REG_VALUE_TYPE, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryInfoKeyW,
+            RegQueryValueExW,
+        },
+    },
+    core::{PCWSTR, PWSTR, w},
+};
+
+const PARTS: [&str; 5] = [
+    "Software",
+    "Microsoft",
+    "Windows",
+    "CurrentVersion",
+    "Uninstall",
+];
+const PATH_PREFIX: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\";
+const MAX_KEY_UNITS: usize = 1024;
+const RETRIES: usize = 3;
+
+struct OwnedKey(HKEY);
+impl Drop for OwnedKey {
+    fn drop(&mut self) {
+        // SAFETY: this is a non-predefined, successfully opened HKEY.
+        let _ = unsafe { RegCloseKey(self.0) };
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ReadFailure {
+    Native(u32),
+    SymbolicLink,
+    Malformed,
+    Limit,
+    Stopped,
+}
+
+impl ReadFailure {
+    fn absent(self) -> bool {
+        matches!(self, Self::Native(code) if code == ERROR_FILE_NOT_FOUND.0 || code == ERROR_PATH_NOT_FOUND.0)
+    }
+
+    fn report<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
+        self,
+        scan: &mut Scan<'_, F>,
+        source: DiscoverySource,
+        stage: IssueStage,
+    ) {
+        let (kind, code) = match self {
+            Self::Native(code) => {
+                let kind = if code == ERROR_ACCESS_DENIED.0 {
+                    IssueKind::AccessDenied
+                } else if code == ERROR_FILE_NOT_FOUND.0
+                    || code == ERROR_PATH_NOT_FOUND.0
+                    || code == ERROR_KEY_DELETED.0
+                {
+                    IssueKind::ChangedDuringScan
+                } else {
+                    IssueKind::NativeFailure
+                };
+                (kind, Some(NativeErrorCode::Win32(code)))
+            }
+            Self::SymbolicLink => (IssueKind::SymbolicLink, None),
+            Self::Malformed => (IssueKind::MalformedValue, None),
+            Self::Limit => (IssueKind::LimitExceeded, None),
+            Self::Stopped => return,
+        };
+        scan.issue(source, stage, kind, code);
+    }
+}
+
+fn checkpoint<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
+    scan: &mut Scan<'_, F>,
+    source: DiscoverySource,
+) -> Result<(), ReadFailure> {
+    if scan.checkpoint(source) {
+        Ok(())
+    } else {
+        Err(ReadFailure::Stopped)
+    }
+}
+
+fn nul(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+fn link_check<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
+    scan: &mut Scan<'_, F>,
+    source: DiscoverySource,
+    key: HKEY,
+) -> Result<(), ReadFailure> {
+    checkpoint(scan, source)?;
+    let mut value_type = REG_VALUE_TYPE::default();
+    let mut size = 0;
+    // SAFETY: live borrowed HKEY, fixed NUL-terminated property and writable type/size.
+    // Query metadata only; never read the link's destination string.
+    let code = unsafe {
+        RegQueryValueExW(
+            key,
+            w!("SymbolicLinkValue"),
+            None,
+            Some(&mut value_type),
+            None,
+            Some(&mut size),
+        )
+    };
+    if code == ERROR_FILE_NOT_FOUND {
+        return Ok(());
+    }
+    if code != ERROR_SUCCESS {
+        return Err(ReadFailure::Native(code.0));
+    }
+    if value_type == REG_LINK {
+        Err(ReadFailure::SymbolicLink)
+    } else {
+        Ok(())
+    }
+}
+
+fn open_key<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
+    scan: &mut Scan<'_, F>,
+    source: DiscoverySource,
+    parent: HKEY,
+    name: &[u16],
+    view: REG_SAM_FLAGS,
+    enumerate: bool,
+) -> Result<OwnedKey, ReadFailure> {
+    checkpoint(scan, source)?;
+    if name.is_empty() || name.contains(&0) || name.contains(&92) {
+        return Err(ReadFailure::Malformed);
+    }
+    let mut name = name.to_vec();
+    name.push(0);
+    let access = KEY_QUERY_VALUE
+        | view
+        | if enumerate {
+            KEY_ENUMERATE_SUB_KEYS
+        } else {
+            REG_SAM_FLAGS(0)
+        };
+    let mut opened = HKEY::default();
+    // SAFETY: live borrowed parent, single NUL-terminated component, read-only view
+    // access and initialized output. OPEN_LINK deliberately opens the link itself.
+    let code = unsafe {
+        RegOpenKeyExW(
+            parent,
+            PCWSTR(name.as_ptr()),
+            Some(REG_OPTION_OPEN_LINK.0),
+            access,
+            &mut opened,
+        )
+    };
+    if code != ERROR_SUCCESS {
+        return Err(ReadFailure::Native(code.0));
+    }
+    if opened.is_invalid() {
+        return Err(ReadFailure::Malformed);
+    }
+    let owned = OwnedKey(opened);
+    link_check(scan, source, owned.0)?;
+    Ok(owned)
+}
+
+fn open_uninstall<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
+    scan: &mut Scan<'_, F>,
+    source: DiscoverySource,
+    root: HKEY,
+    view: REG_SAM_FLAGS,
+) -> Result<OwnedKey, ReadFailure> {
+    // Open each path component separately so a symbolic link in an intermediate
+    // component cannot silently divert the read into an unrelated registry hive.
+    let mut current: Option<OwnedKey> = None;
+    for component in PARTS {
+        let parent = current.as_ref().map_or(root, |key| key.0);
+        let name: Vec<u16> = component.encode_utf16().collect();
+        current = Some(open_key(scan, source, parent, &name, view, true)?);
+    }
+    current.ok_or(ReadFailure::Malformed)
+}
+
+fn next_key<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
+    scan: &mut Scan<'_, F>,
+    source: DiscoverySource,
+    root: HKEY,
+    index: u32,
+) -> Result<Option<Vec<u16>>, ReadFailure> {
+    let mut capacity = 256usize;
+    for _ in 0..RETRIES {
+        checkpoint(scan, source)?;
+        let mut buffer = vec![0u16; capacity];
+        let mut units = capacity as u32;
+        // SAFETY: live opened enumeration key, initialized UTF-16 output and size.
+        // No class data, metadata pointers or writes requested.
+        let code = unsafe {
+            RegEnumKeyExW(
+                root,
+                index,
+                Some(PWSTR(buffer.as_mut_ptr())),
+                &mut units,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        if code == ERROR_NO_MORE_ITEMS {
+            return Ok(None);
+        }
+        if code == ERROR_MORE_DATA {
+            capacity = capacity
+                .saturating_mul(2)
+                .max((units as usize).saturating_add(1));
+            if capacity > MAX_KEY_UNITS {
+                return Err(ReadFailure::Limit);
+            }
+            continue;
+        }
+        if code != ERROR_SUCCESS {
+            return Err(ReadFailure::Native(code.0));
+        }
+        let length = units as usize;
+        if length == 0 || length >= buffer.len() {
+            return Err(ReadFailure::Malformed);
+        }
+        buffer.truncate(length);
+        if buffer.contains(&0) || buffer.contains(&92) {
+            return Err(ReadFailure::Malformed);
+        }
+        return Ok(Some(buffer));
+    }
+    Err(ReadFailure::Limit)
+}
+
+fn read_value<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
+    scan: &mut Scan<'_, F>,
+    source: DiscoverySource,
+    key: HKEY,
+    property: ArpProperty,
+) -> Result<Option<RawRegistryValue>, ReadFailure> {
+    let name = nul(property.name());
+    for _ in 0..RETRIES {
+        checkpoint(scan, source)?;
+        let mut kind = REG_VALUE_TYPE::default();
+        let mut size = 0u32;
+        // SAFETY: live key, fixed NUL-terminated property, writable output metadata.
+        let code = unsafe {
+            RegQueryValueExW(
+                key,
+                PCWSTR(name.as_ptr()),
+                None,
+                Some(&mut kind),
+                None,
+                Some(&mut size),
+            )
+        };
+        if code == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if code != ERROR_SUCCESS {
+            return Err(ReadFailure::Native(code.0));
+        }
+        if size as usize > MAX_VALUE_BYTES {
+            return Err(ReadFailure::Limit);
+        }
+        // Keep a valid output pointer even for zero-byte values.
+        let mut bytes = vec![0u8; (size as usize).max(1)];
+        let mut actual_kind = REG_VALUE_TYPE::default();
+        let mut written = size;
+        checkpoint(scan, source)?;
+        // SAFETY: live borrowed key; initialized writable buffer of at least size bytes;
+        // Windows updates written to actual byte count, not a string length.
+        let code = unsafe {
+            RegQueryValueExW(
+                key,
+                PCWSTR(name.as_ptr()),
+                None,
+                Some(&mut actual_kind),
+                Some(bytes.as_mut_ptr()),
+                Some(&mut written),
+            )
+        };
+        if code == ERROR_MORE_DATA {
+            continue;
+        }
+        if code == ERROR_FILE_NOT_FOUND {
+            return Err(ReadFailure::Native(code.0));
+        }
+        if code != ERROR_SUCCESS {
+            return Err(ReadFailure::Native(code.0));
+        }
+        if actual_kind != kind || written > size || written as usize > bytes.len() {
+            return Err(ReadFailure::Malformed);
+        }
+        bytes.truncate(written as usize);
+        return RawRegistryValue::new(actual_kind.0, bytes)
+            .map(Some)
+            .map_err(|_| ReadFailure::Limit);
+    }
+    Err(ReadFailure::Limit)
+}
+
+fn read_row<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
+    scan: &mut Scan<'_, F>,
+    source: DiscoverySource,
+    root: HKEY,
+    view: REG_SAM_FLAGS,
+    hive: &RegistryHive,
+    logical_view: RegistryView,
+    name: &[u16],
+) -> Result<ArpRecord, ReadFailure> {
+    let key = open_key(scan, source, root, name, view, false)?;
+    let mut full: Vec<u16> = PATH_PREFIX.encode_utf16().collect();
+    full.extend_from_slice(name);
+    let key_text = WindowsText::new(full).map_err(|_| ReadFailure::Malformed)?;
+    let mut total_bytes = key_text.as_wide().len() * 2
+        + match hive {
+            RegistryHive::Machine => 0,
+            RegistryHive::User(sid) => sid.as_str().len(),
+        };
+    let mut values = Vec::new();
+    for property in ArpProperty::ALL {
+        let raw = match read_value(scan, source, key.0, property) {
+            Ok(Some(raw)) => raw,
+            Ok(None) => continue,
+            Err(ReadFailure::Stopped) => return Err(ReadFailure::Stopped),
+            Err(error) => {
+                error.report(scan, source, IssueStage::ReadValue);
+                continue;
+            }
+        };
+        let valid_type = if property.is_dword() {
+            raw.dword().is_ok()
+        } else {
+            raw.text_utf16().is_ok()
+        };
+        if !valid_type {
+            scan.issue(source, IssueStage::Decode, IssueKind::MalformedValue, None);
+        }
+        let updated_bytes = total_bytes.saturating_add(raw.bytes().len());
+        if updated_bytes > super::limits::MAX_ROW_BYTES {
+            scan.issue(source, IssueStage::Limit, IssueKind::LimitExceeded, None);
+            continue;
+        }
+        total_bytes = updated_bytes;
+        values.push(ArpValue {
+            property,
+            value: raw,
+        });
+    }
+    Ok(ArpRecord {
+        source,
+        identity: IdentityKey::Arp {
+            hive: hive.clone(),
+            view: logical_view,
+            key: key_text,
+        },
+        values,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RootStamp {
+    subkeys: u32,
+    last_write: u64,
+}
+
+fn root_stamp<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
+    scan: &mut Scan<'_, F>,
+    source: DiscoverySource,
+    root: HKEY,
+) -> Result<RootStamp, ReadFailure> {
+    checkpoint(scan, source)?;
+    let mut subkeys = 0u32;
+    let mut last_write = FILETIME::default();
+    // SAFETY: live query/enumeration handle, initialized writable count/time,
+    // no key class or security metadata data requested.
+    let code = unsafe {
+        RegQueryInfoKeyW(
+            root,
+            None,
+            None,
+            None,
+            Some(&mut subkeys),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&mut last_write),
+        )
+    };
+    if code != ERROR_SUCCESS {
+        return Err(ReadFailure::Native(code.0));
+    }
+    Ok(RootStamp {
+        subkeys,
+        last_write: (u64::from(last_write.dwHighDateTime) << 32)
+            | u64::from(last_write.dwLowDateTime),
+    })
+}
+
+fn enumerate<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
+    scan: &mut Scan<'_, F>,
+    source: DiscoverySource,
+    root: OwnedKey,
+    view: REG_SAM_FLAGS,
+    logical_view: RegistryView,
+    hive: RegistryHive,
+) -> SourceStatus {
+    let initial = match root_stamp(scan, source, root.0) {
+        Ok(stamp) => Some(stamp),
+        Err(ReadFailure::Stopped) => return SourceStatus::Partial,
+        Err(error) => {
+            error.report(scan, source, IssueStage::Enumerate);
+            None
+        }
+    };
+    let mut seen = HashSet::new();
+    for index in 0..MAX_ENUMERATED_PER_SOURCE {
+        let name = match next_key(scan, source, root.0, index) {
+            Ok(Some(name)) => name,
+            Ok(None) => {
+                match root_stamp(scan, source, root.0) {
+                    Ok(final_stamp)
+                        if initial.is_some_and(|first| first != final_stamp)
+                            || final_stamp.subkeys as usize != seen.len() =>
+                    {
+                        scan.issue(
+                            source,
+                            IssueStage::Enumerate,
+                            IssueKind::ChangedDuringScan,
+                            None,
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(ReadFailure::Stopped) => return SourceStatus::Partial,
+                    Err(error) => error.report(scan, source, IssueStage::Enumerate),
+                }
+                return SourceStatus::Complete;
+            }
+            Err(error) => {
+                error.report(scan, source, IssueStage::Enumerate);
+                return SourceStatus::Partial;
+            }
+        };
+        scan.observe(source);
+        if !seen.insert(name.clone()) {
+            scan.issue(
+                source,
+                IssueStage::Enumerate,
+                IssueKind::ChangedDuringScan,
+                None,
+            );
+            scan.skip(source);
+            continue;
+        }
+        match read_row(scan, source, root.0, view, &hive, logical_view, &name) {
+            Ok(row) => {
+                if !scan.push(DiscoveryRecord::Arp(row)) {
+                    return SourceStatus::Partial;
+                }
+            }
+            Err(ReadFailure::Stopped) => return SourceStatus::Partial,
+            Err(error) => {
+                error.report(scan, source, IssueStage::Open);
+                scan.skip(source);
+            }
+        }
+    }
+    scan.truncate(source);
+    SourceStatus::Truncated
+}
+
+pub(super) fn scan_machine<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
+    scan: &mut Scan<'_, F>,
+    source: DiscoverySource,
+) -> SourceStatus {
+    let (view, logical_view) = if source == DiscoverySource::ArpMachine32 {
+        (KEY_WOW64_32KEY, RegistryView::View32)
+    } else {
+        (KEY_WOW64_64KEY, RegistryView::View64)
+    };
+    match open_uninstall(scan, source, HKEY_LOCAL_MACHINE, view) {
+        Ok(root) => enumerate(
+            scan,
+            source,
+            root,
+            view,
+            logical_view,
+            RegistryHive::Machine,
+        ),
+        Err(error) if error.absent() => SourceStatus::Complete,
+        Err(error) => {
+            error.report(scan, source, IssueStage::Open);
+            SourceStatus::Unavailable
+        }
+    }
+}
+
+pub(super) struct UserScan {
+    pub status: SourceStatus,
+    pub hive_verified: bool,
+}
+
+// Missing an already-qualified Uninstall key is ordinary absence. Missing the
+// exact own SID root itself is not evidence that the user has zero applications.
+fn root_failure_status(error: ReadFailure, hive_verified: bool) -> SourceStatus {
+    if hive_verified && error.absent() {
+        SourceStatus::Complete
+    } else {
+        SourceStatus::Unavailable
+    }
+}
+
+pub(super) fn scan_current_user<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
+    scan: &mut Scan<'_, F>,
+    sid: &UserSid,
+) -> UserScan {
+    let source = DiscoverySource::ArpCurrentUser;
+    // HKCU\Software\...\Uninstall is a shared WOW64 key on supported Windows.
+    // Open only the validated current user's loaded HKEY_USERS SID. In particular,
+    // RegOpenCurrentUser may fall back to .DEFAULT when a profile is unavailable,
+    // so using that convenience API would misattribute another registry hive.
+    let view = REG_SAM_FLAGS(0);
+    let sid_name: Vec<u16> = sid.as_str().encode_utf16().collect();
+    let own_hive = match open_key(scan, source, HKEY_USERS, &sid_name, view, true) {
+        Ok(key) => key,
+        Err(error) => {
+            error.report(scan, source, IssueStage::Open);
+            return UserScan {
+                status: root_failure_status(error, false),
+                hive_verified: false,
+            };
+        }
+    };
+    let root = open_uninstall(scan, source, own_hive.0, view);
+    match root {
+        Ok(root) => UserScan {
+            status: enumerate(
+                scan,
+                source,
+                root,
+                view,
+                RegistryView::Shared,
+                RegistryHive::User(sid.clone()),
+            ),
+            hive_verified: true,
+        },
+        Err(error) if error.absent() => UserScan {
+            status: root_failure_status(error, true),
+            hive_verified: true,
+        },
+        Err(error) => {
+            error.report(scan, source, IssueStage::Open);
+            UserScan {
+                status: SourceStatus::Unavailable,
+                hive_verified: true,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn missing_own_hive_is_not_empty_verified_user_inventory() {
+        let missing = ReadFailure::Native(ERROR_FILE_NOT_FOUND.0);
+        assert_eq!(
+            root_failure_status(missing, false),
+            SourceStatus::Unavailable
+        );
+        assert_eq!(root_failure_status(missing, true), SourceStatus::Complete);
+        assert_eq!(
+            root_failure_status(ReadFailure::SymbolicLink, true),
+            SourceStatus::Unavailable
+        );
+        assert_eq!(
+            root_failure_status(ReadFailure::Native(ERROR_ACCESS_DENIED.0), true),
+            SourceStatus::Unavailable
+        );
+    }
+}

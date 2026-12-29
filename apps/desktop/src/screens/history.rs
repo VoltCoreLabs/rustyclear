@@ -135,7 +135,7 @@ fn history_row(entry: &HistoryEntry) -> HistoryRowData {
 
 /// Unix milliseconds to an unambiguous UTC calendar label, without probing OS
 /// locale/timezone or pulling in another date/runtime dependency.
-fn utc_label(milliseconds: i64) -> String {
+pub(super) fn utc_label(milliseconds: i64) -> String {
     let seconds = milliseconds.div_euclid(1_000);
     let day = seconds.div_euclid(86_400) + 719_468;
     let era = day.div_euclid(146_097);

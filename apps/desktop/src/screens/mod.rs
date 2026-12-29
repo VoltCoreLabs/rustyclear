@@ -1,5 +1,6 @@
 mod history;
 mod overview;
+mod programs;
 mod settings;
 
 use gpui::{Div, div, prelude::*, px};
@@ -10,6 +11,7 @@ use rustyclear_ui::{
 
 pub(super) use history::history;
 pub(super) use overview::overview;
+pub(super) use programs::programs;
 pub(super) use settings::settings;
 
 fn page_layout() -> Div {

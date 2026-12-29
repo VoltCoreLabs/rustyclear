@@ -3,7 +3,9 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod data_path;
+pub mod discovery;
 mod host;
+mod query_clipboard;
 mod storage_guard;
 
 pub use host::{Architecture, HostError, HostStatus, probe_host};
@@ -12,3 +14,5 @@ pub use data_path::{DataPathError, current_user_local_app_data};
 pub use storage_guard::{
     guard_local_storage_dir, guard_regular_storage_file, publish_new_storage_db,
 };
+
+pub use query_clipboard::{QueryClipboardError, read_query_clipboard_text};

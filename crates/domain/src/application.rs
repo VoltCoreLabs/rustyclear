@@ -20,6 +20,8 @@ pub enum RegistryHive {
 pub enum RegistryView {
     View32,
     View64,
+    /// A documented shared WOW64 key (for example HKCU ARP).
+    Shared,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -38,7 +40,8 @@ pub enum MsixScope {
 }
 
 /// Authoritative identity from an actual source. Exact typed values are distinct.
-/// Windows ordinal key normalization belongs in a later native adapter.
+/// For registry identity, compare key text ordinally within the same hive/view/SID;
+/// keep the exact original UTF-16 spelling as provenance.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IdentityKey {

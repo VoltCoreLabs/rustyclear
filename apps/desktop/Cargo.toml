@@ -15,3 +15,4 @@ rustyclear-ui.workspace = true
 rustyclear-windows.workspace = true
 rustyclear-domain.workspace = true
 rustyclear-storage.workspace = true
+rustyclear-engine.workspace = true

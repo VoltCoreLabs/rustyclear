@@ -283,7 +283,7 @@ fn verify_header(file: &mut File) -> Result<(), StorageError> {
     if brand != APPLICATION_ID {
         return Err(StorageError::ForeignDatabase);
     }
-    if version != SCHEMA_VERSION {
+    if !(1..=SCHEMA_VERSION).contains(&version) {
         return Err(StorageError::UnsupportedVersion(version));
     }
     if header[18] != 1 || header[19] != 1 {

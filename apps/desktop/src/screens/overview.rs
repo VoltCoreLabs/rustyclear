@@ -6,7 +6,8 @@ use rustyclear_ui::{
 };
 
 use crate::{
-    app::{Command, Desktop},
+    app::{Command, Desktop, Page},
+    inventory::ScanPhase,
     views::control,
 };
 
@@ -117,14 +118,17 @@ pub(crate) fn overview(
                 )),
         )
         .child(storage_panel(&desktop.storage, palette))
-        .child(banner(
-            "Список программ пока недоступен",
-            "Диагностика не читает список установленного ПО и не изменяет Windows. Сканирование и удаление ещё не подключены.",
-            IconName::Info,
-            ColorRole::Info,
-            ColorRole::InfoSoft,
-            palette,
-        ))
+        .child(
+            panel(palette)
+                .child(TextStyle::SectionTitle.apply(div().child("Установленные программы")))
+                .child(TextStyle::Body.apply(div().child(if desktop.inventory.finished_at.is_some() {
+                    format!("{} приложений в {} выборке Win32/MSI.", desktop.inventory.catalog.len(), if desktop.inventory.phase == ScanPhase::Ready { "последней" } else { "предыдущей" })
+                } else {
+                    "Список ещё не получен. Обновление запускается на странице программ.".to_owned()
+                })))
+                .child(TextStyle::Caption.apply(div().text_color(palette.color(ColorRole::TextSecondary)).child("Доступно только чтение обнаруженных Win32/MSI-записей. Microsoft Store, остатки и удаления ещё не подключены.")))
+                .child(control(button("overview-programs", "Открыть список программ", ButtonVariant::Secondary, ButtonState::Enabled, palette), &desktop.overview_programs_focus, Command::Open(Page::Programs), cx)),
+        )
 }
 
 fn dpi_label(scale: f32) -> String {
