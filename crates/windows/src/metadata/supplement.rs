@@ -22,7 +22,7 @@ use std::{
     fs,
     io::Read,
     os::windows::ffi::OsStringExt,
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
