@@ -1,8 +1,11 @@
 //! Owner-bound package inventory. No native enumeration on startup or route entry.
+mod dependencies;
+use dependencies::{DependencyFailure, DependencyRequest, DependencyResponse, DependencyView};
 use gpui::{ScrollHandle, UniformListScrollHandle};
 use rustyclear_domain::{
-    PackageCatalogEntry, PackageCatalogSnapshot, PackageScanResult, PackageScanStatus,
-    PackageScanSummary, PackageSignatureKind, Protection, RegisteredPackageId, WindowsText,
+    PackageCatalogEntry, PackageCatalogSnapshot, PackageDependencyStatus, PackageDependencyTarget,
+    PackageScanResult, PackageScanStatus, PackageScanSummary, PackageSignatureKind, Protection,
+    RegisteredPackageId, WindowsText,
 };
 use rustyclear_storage::{StorageError, Store};
 use std::{
@@ -65,6 +68,8 @@ enum Stage {
     Load,
     Scan,
     Save,
+    DependencyLoad,
+    DependencyInspect,
 }
 struct Pending {
     generation: u64,
@@ -73,6 +78,7 @@ struct Pending {
 }
 pub(crate) struct PackageState {
     pub active: bool,
+    pub dependencies: DependencyView,
     generation: u64,
     pub page: PackagePage,
     pub snapshot: Option<PackageCatalogSnapshot>,
@@ -94,6 +100,7 @@ impl Default for PackageState {
     fn default() -> Self {
         Self {
             active: false,
+            dependencies: DependencyView::default(),
             generation: 0,
             page: PackagePage::List,
             snapshot: None,
@@ -116,9 +123,11 @@ impl Default for PackageState {
 enum StorageKind {
     Load,
     Save(Box<PackageScanResult>, Option<u32>, Instant),
+    Dependency(DependencyRequest),
 }
 enum StorageData {
     Loaded(Option<PackageCatalogSnapshot>),
+    Dependency(Box<DependencyResponse>),
     Saved {
         snapshot: PackageCatalogSnapshot,
         paths: HashMap<RegisteredPackageId, WindowsText>,
@@ -165,6 +174,9 @@ impl PackageStorageJob {
                     return Err(StoreFailure::Cancelled);
                 }
                 match self.kind {
+                    StorageKind::Dependency(request) => Ok(StorageData::Dependency(Box::new(
+                        request.run(db, &self.cancel),
+                    ))),
                     StorageKind::Load => db
                         .load_package_catalogue()
                         .map(StorageData::Loaded)
@@ -240,7 +252,7 @@ impl PackageState {
     pub fn writing(&self) -> bool {
         self.pending
             .as_ref()
-            .is_some_and(|p| p.stage == Stage::Save)
+            .is_some_and(|p| matches!(p.stage, Stage::Save | Stage::DependencyInspect))
     }
     pub fn cancel_requested(&self) -> bool {
         self.pending
@@ -252,6 +264,12 @@ impl PackageState {
             return Some("Отмена запрошена; ожидаем завершения текущего вызова.");
         }
         Some(match self.pending.as_ref()?.stage {
+            Stage::DependencyLoad => {
+                "Читаем сохранённый отчёт по выбранной регистрации, без обращения к графу Windows."
+            }
+            Stage::DependencyInspect => {
+                "Проверяем две выборки прямых зависимостей. Вызов Windows кооперативный; другие запросы локального хранилища могут ждать."
+            }
             Stage::Load => "Читаем сохранённые метаданные; Windows не перечисляет пакеты.",
             Stage::Scan => {
                 "Читаем регистрации пакетов текущего пользователя. Остановка кооперативная."
@@ -286,6 +304,7 @@ impl PackageState {
         self.active && self.generation == generation && !pending.cancel.load(Ordering::Acquire)
     }
     fn invalidate_view(&mut self) {
+        self.dependencies.clear();
         self.generation = self.generation.wrapping_add(1);
         self.page = PackagePage::List;
         self.selected = None;
@@ -356,8 +375,24 @@ impl PackageState {
             return;
         }
         let writing = self.writing();
+        let dependency = self
+            .pending
+            .as_ref()
+            .is_some_and(|p| matches!(p.stage, Stage::DependencyLoad | Stage::DependencyInspect));
         if let Some(p) = &self.pending {
             p.cancel.store(true, Ordering::Release)
+        }
+        if dependency {
+            self.generation = self.generation.wrapping_add(1);
+            self.dependencies.consent = false;
+            self.dependencies.loaded = false;
+            self.dependencies.current_session = false;
+            self.dependencies.notice = Some(if writing {
+                "Отмена запрошена; переданное сохранение могло завершиться. Перечитайте локальный отчёт перед новой проверкой."
+            } else {
+                "Чтение отчёта отменено; новый результат не принят."
+            });
+            return;
         }
         self.invalidate_view();
         self.error = None;
@@ -416,7 +451,34 @@ impl PackageState {
         if stage == Stage::Scan || !self.finish(completion.generation, stage) {
             return;
         }
+        if matches!(stage, Stage::DependencyLoad | Stage::DependencyInspect) {
+            match completion.result {
+                Ok(StorageData::Dependency(response))
+                    if matches!(
+                        (stage, response.as_ref()),
+                        (Stage::DependencyLoad, DependencyResponse::Loaded { .. })
+                            | (
+                                Stage::DependencyInspect,
+                                DependencyResponse::Inspected { .. }
+                            )
+                    ) =>
+                {
+                    self.accept_dependency(*response)
+                }
+                Err(error) => self.dependency_failure(match error {
+                    StoreFailure::Owner => DependencyFailure::Owner,
+                    StoreFailure::Stale => DependencyFailure::Stale,
+                    StoreFailure::Cancelled => DependencyFailure::Cancelled,
+                    StoreFailure::Unavailable => DependencyFailure::Unavailable,
+                }),
+                _ => self.dependency_failure(DependencyFailure::Unavailable),
+            }
+            return;
+        }
         match completion.result {
+            Ok(StorageData::Dependency(_)) => {
+                self.error = Some("Получен несогласованный ответ хранилища.");
+            }
             Ok(StorageData::Loaded(snapshot)) => {
                 self.snapshot = snapshot;
                 self.loaded = true;
@@ -520,6 +582,7 @@ impl PackageState {
         {
             return false;
         }
+        self.dependencies.clear();
         self.selected = Some(id);
         self.page = PackagePage::Detail(id);
         self.generation = self.generation.wrapping_add(1);
@@ -558,9 +621,198 @@ impl PackageState {
         if !self.current(generation) || self.page == PackagePage::List {
             return false;
         }
-        self.page = PackagePage::List;
+        if self.dependencies.consent {
+            self.dependencies.consent = false;
+        } else {
+            self.dependencies.clear();
+            self.page = PackagePage::List;
+        }
         self.generation = self.generation.wrapping_add(1);
         true
+    }
+
+    pub fn dependency_target(&self) -> Option<PackageDependencyTarget> {
+        let PackagePage::Detail(selected_id) = self.page else {
+            return None;
+        };
+        let snapshot = self.snapshot.as_ref()?;
+        let target = PackageDependencyTarget {
+            scan_id: snapshot.summary.id,
+            catalogue_revision: snapshot.revision,
+            selected_id,
+        };
+        target.entry(snapshot).ok()?;
+        Some(target)
+    }
+    pub fn dependency_load(
+        &mut self,
+        generation: u64,
+        target: PackageDependencyTarget,
+    ) -> Option<PackageStorageJob> {
+        if !self.current(generation) || self.dependency_target() != Some(target) {
+            return None;
+        }
+        self.dependencies.loaded = false;
+        self.dependencies.consent = false;
+        self.dependencies.current_session = false;
+        self.dependencies.error = None;
+        self.dependencies.notice = None;
+        let (generation, cancel) = self.issue(Stage::DependencyLoad);
+        Some(PackageStorageJob {
+            generation,
+            kind: StorageKind::Dependency(DependencyRequest::Load(target)),
+            cancel,
+        })
+    }
+    pub fn dependency_review(&mut self, generation: u64, target: PackageDependencyTarget) -> bool {
+        if !self.current(generation)
+            || self.dependency_target() != Some(target)
+            || !self.dependencies.loaded
+            || self.dependencies.consent
+            || self.dependencies.invalidated
+        {
+            return false;
+        }
+        self.dependencies.consent = true;
+        self.dependencies.error = None;
+        self.dependencies.notice = None;
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+    pub fn dependency_start(
+        &mut self,
+        generation: u64,
+        target: PackageDependencyTarget,
+    ) -> Option<PackageStorageJob> {
+        if !self.current(generation)
+            || self.dependency_target() != Some(target)
+            || !self.dependencies.loaded
+            || !self.dependencies.consent
+            || self.dependencies.invalidated
+        {
+            return None;
+        }
+        let expected_revision = self
+            .dependencies
+            .report
+            .as_ref()
+            .map(|report| report.revision);
+        self.dependencies.consent = false;
+        self.dependencies.current_session = false;
+        self.dependencies.attempt = None;
+        let (generation, cancel) = self.issue(Stage::DependencyInspect);
+        Some(PackageStorageJob {
+            generation,
+            kind: StorageKind::Dependency(DependencyRequest::Inspect {
+                target,
+                expected_revision,
+            }),
+            cancel,
+        })
+    }
+    fn dependency_failure(&mut self, failure: DependencyFailure) {
+        if failure == DependencyFailure::Owner {
+            self.invalidate_view();
+            self.snapshot = None;
+            self.loaded = false;
+            self.visible.clear();
+            self.last_attempt = None;
+            self.error = Some("Текущая учётная запись не подтверждена; прежний снимок скрыт.");
+        } else {
+            self.dependencies.failed(failure)
+        }
+    }
+    fn accept_dependency(&mut self, response: DependencyResponse) {
+        let target = response.target();
+        if self.dependency_target() != Some(target) {
+            self.dependency_failure(DependencyFailure::Stale);
+            return;
+        }
+        match response {
+            DependencyResponse::Loaded { result, .. } => match result {
+                Ok(report) => {
+                    if report.as_ref().is_some_and(|report| {
+                        report.target != target || {
+                            self.snapshot.as_ref().is_none_or(|snapshot| {
+                                report.validate_for_snapshot(snapshot).is_err()
+                            })
+                        }
+                    }) {
+                        self.dependency_failure(DependencyFailure::Stale);
+                        return;
+                    }
+                    self.dependencies.report = report;
+                    self.dependencies.loaded = true;
+                    self.dependencies.current_session = false;
+                }
+                Err(failure) => self.dependency_failure(failure),
+            },
+            DependencyResponse::Inspected {
+                attempt, result, ..
+            } => {
+                self.dependencies.attempt = attempt;
+                match result {
+                    Ok(Some(report)) => {
+                        if attempt.is_none_or(|attempt| {
+                            attempt.status != PackageDependencyStatus::Complete
+                                || attempt.started_at != Some(report.started_at)
+                                || attempt.finished_at != Some(report.finished_at)
+                                || attempt.first_examined != report.first_examined
+                                || attempt.second_examined != report.second_examined
+                                || attempt.first_duplicates != report.first_duplicates
+                                || attempt.second_duplicates != report.second_duplicates
+                        }) {
+                            self.dependencies.attempt = None;
+                            self.dependency_failure(DependencyFailure::Stale);
+                            return;
+                        }
+                        let previous = self.dependencies.report.as_ref().map_or(0, |r| r.revision);
+                        if report.target != target
+                            || previous.checked_add(1) != Some(report.revision)
+                            || self.snapshot.as_ref().is_none_or(|snapshot| {
+                                report.validate_for_snapshot(snapshot).is_err()
+                            })
+                        {
+                            self.dependency_failure(DependencyFailure::Stale);
+                            return;
+                        }
+                        self.dependencies.report = Some(report);
+                        self.dependencies.loaded = true;
+                        self.dependencies.current_session = true;
+                        self.dependencies.notice = Some(
+                            "Согласованные выборки сохранены. Известные связи относятся к прежнему снимку регистраций.",
+                        );
+                    }
+                    Ok(None) => {
+                        if attempt.is_none_or(|attempt| {
+                            attempt.status == PackageDependencyStatus::Complete
+                        }) {
+                            self.dependencies.attempt = None;
+                            self.dependency_failure(DependencyFailure::Stale);
+                            return;
+                        }
+                        self.dependencies.notice = Some(
+                            "Новый отчёт не сохранён; предыдущий, если есть, остаётся историческим.",
+                        );
+                        if attempt.is_some_and(|attempt| {
+                            matches!(
+                                attempt.status,
+                                PackageDependencyStatus::Changed
+                                    | PackageDependencyStatus::NotRegistered
+                            )
+                        }) {
+                            self.dependencies.invalidated = true;
+                            self.current_session = false;
+                            self.paths.clear();
+                            self.dependencies.notice = Some(
+                                "Выбранная регистрация или её граф изменились; обновите регистрации Windows. Старый отчёт не доказывает текущее состояние.",
+                            );
+                        }
+                    }
+                    Err(failure) => self.dependency_failure(failure),
+                }
+            }
+        }
     }
 }
 impl Drop for PackageState {
@@ -604,5 +856,162 @@ mod tests {
                 .is_none()
         );
         assert!(!state.busy() && state.snapshot.is_none() && state.error.is_none());
+    }
+
+    #[test]
+    fn dependency_consent_binds_selected_snapshot_and_late_cancel_is_not_a_report() {
+        use rustyclear_domain::{
+            PackageArchitecture, PackageDependencyReport, PackageIdentity, PackageLocationStatus,
+            PackageMetadata, PackageScanId, PackageVersion, TimestampMs, UserSid,
+        };
+        let id = RegisteredPackageId::new();
+        let scan_id = PackageScanId::new();
+        let time = TimestampMs::new(1).unwrap();
+        let metadata = PackageMetadata {
+            identity: PackageIdentity {
+                name: "Fixture.Package".into(),
+                full_name: "Fixture.Package_1.0.0.0_x64__0123456789abc".into(),
+                family_name: "Fixture.Package_0123456789abc".into(),
+            },
+            version: Some(PackageVersion {
+                major: 1,
+                minor: 0,
+                build: 0,
+                revision: 0,
+            }),
+            architecture: PackageArchitecture::X64,
+            publisher: None,
+            framework: Some(false),
+            resource: Some(false),
+            bundle: Some(false),
+            optional: Some(false),
+            development: Some(false),
+            signature: PackageSignatureKind::Developer,
+            status_ok: Some(true),
+            location: PackageLocationStatus::NotRequested,
+        };
+        let snapshot = PackageCatalogSnapshot {
+            revision: 1,
+            summary: PackageScanSummary {
+                id: scan_id,
+                owner: Some(UserSid::new("S-1-5-21-1-2-3-1001".into()).unwrap()),
+                started_at: Some(time),
+                finished_at: Some(time),
+                status: PackageScanStatus::Partial,
+                examined: 1,
+                emitted: 1,
+                duplicates: 0,
+                conflicting_observations: 0,
+                skipped: 0,
+                issues: 0,
+                unknown_fields: metadata.unknown_fields(),
+            },
+            rows: vec![PackageCatalogEntry { id, metadata }],
+        };
+        let mut state = PackageState::default();
+        let load = state.enter().unwrap();
+        state.accept_storage(PackageStorageCompletion {
+            generation: load.generation,
+            result: Ok(StorageData::Loaded(Some(snapshot))),
+        });
+        assert!(state.inspect(state.generation(), id));
+        let target = state.dependency_target().unwrap();
+        assert_eq!(target.scan_id, scan_id);
+        let prior = state.dependency_load(state.generation(), target).unwrap();
+        state.accept_storage(PackageStorageCompletion {
+            generation: prior.generation,
+            result: Ok(StorageData::Dependency(Box::new(
+                DependencyResponse::Loaded {
+                    target,
+                    result: Ok(None),
+                },
+            ))),
+        });
+        let before = state.generation();
+        assert!(state.dependency_start(before, target).is_none());
+        let wrong = PackageDependencyTarget {
+            catalogue_revision: 2,
+            ..target
+        };
+        assert!(!state.dependency_review(before, wrong));
+        assert!(state.dependency_review(before, target));
+        assert!(state.dependency_start(before, target).is_none());
+        let inspection = state.dependency_start(state.generation(), target).unwrap();
+        state.cancel(inspection.generation);
+        assert!(inspection.cancel.load(Ordering::Acquire));
+        let report = PackageDependencyReport {
+            target,
+            revision: 1,
+            started_at: time,
+            finished_at: time,
+            first_examined: 1,
+            second_examined: 1,
+            first_duplicates: 0,
+            second_duplicates: 0,
+            known: Vec::new(),
+            unmatched: 0,
+        };
+        state.accept_storage(PackageStorageCompletion {
+            generation: inspection.generation,
+            result: Ok(StorageData::Dependency(Box::new(
+                DependencyResponse::Inspected {
+                    target,
+                    attempt: None,
+                    result: Ok(Some(report.clone())),
+                },
+            ))),
+        });
+        assert!(!state.busy() && state.dependencies.report.is_none() && !state.dependencies.loaded);
+        let complete = dependencies::DependencyAttempt {
+            status: PackageDependencyStatus::Complete,
+            started_at: Some(time),
+            finished_at: Some(time),
+            first_examined: 1,
+            second_examined: 1,
+            first_duplicates: 0,
+            second_duplicates: 0,
+        };
+        let mismatch = dependencies::DependencyAttempt {
+            second_duplicates: 1,
+            ..complete
+        };
+        for (attempt, report) in [
+            (None, Some(report.clone())),
+            (Some(mismatch), Some(report.clone())),
+            (Some(complete), None),
+            (None, None),
+        ] {
+            let load = state.dependency_load(state.generation(), target).unwrap();
+            state.accept_storage(PackageStorageCompletion {
+                generation: load.generation,
+                result: Ok(StorageData::Dependency(Box::new(
+                    DependencyResponse::Loaded {
+                        target,
+                        result: Ok(None),
+                    },
+                ))),
+            });
+            assert!(state.dependency_review(state.generation(), target));
+            let job = state.dependency_start(state.generation(), target).unwrap();
+            state.accept_storage(PackageStorageCompletion {
+                generation: job.generation,
+                result: Ok(StorageData::Dependency(Box::new(
+                    DependencyResponse::Inspected {
+                        target,
+                        attempt,
+                        result: Ok(report),
+                    },
+                ))),
+            });
+            assert!(
+                !state.busy()
+                    && !state.dependencies.loaded
+                    && !state.dependencies.current_session
+                    && state.dependencies.report.is_none()
+                    && state.dependencies.attempt.is_none()
+            );
+        }
+        assert!(state.back(state.generation()));
+        assert!(state.dependency_target().is_none());
     }
 }

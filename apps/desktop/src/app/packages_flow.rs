@@ -82,6 +82,15 @@ impl Desktop {
     ) {
         if self.page == Page::Packages && self.packages.inspect(generation, id) {
             window.focus(&self.packages_back_focus);
+            // Reading an existing historical report is a bounded local Store
+            // request, never native dependency enumeration.
+            if let Some(target) = self.packages.dependency_target()
+                && let Some(job) = self
+                    .packages
+                    .dependency_load(self.packages.generation(), target)
+            {
+                self.queue_packages(job, window, cx);
+            }
             cx.notify();
         }
     }

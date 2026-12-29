@@ -1,4 +1,5 @@
 //! Read-only registered packages for the current ordinary Windows owner.
+mod dependencies;
 use super::{history::utc_label, page_title, panel};
 use crate::{
     app::{CloseDetails, Command, Desktop, ListNext, ListOpen, ListPrevious},
@@ -16,7 +17,7 @@ use rustyclear_ui::{
         ButtonState, ButtonVariant, button,
         packages::{
             PackageCoverageData, PackageDetailData, PackageRowData, package_consent_panel,
-            package_coverage_panel, package_detail_panel, package_row, package_table,
+            package_coverage_panel, package_row, package_table,
         },
     },
     theme::{ColorRole, Palette, Spacing, TextStyle},
@@ -195,30 +196,7 @@ pub(crate) fn packages(desktop: &Desktop, palette: Palette, cx: &Context<Desktop
             );
     }
     if let PackagePage::Detail(id) = state.page {
-        return screen
-            .child(action(
-                "packages-detail-back",
-                "Назад",
-                ButtonVariant::Secondary,
-                enabled,
-                &desktop.packages_back_focus,
-                Command::PackagesBack(generation),
-                ui,
-            ))
-            .child(
-                div()
-                    .id("packages-detail-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(state.detail(id).map_or_else(
-                        || {
-                            panel(palette)
-                                .child("Выбранная строка не подтверждена. Вернитесь к списку.")
-                        },
-                        |entry| package_detail_panel(&detail_data(desktop, entry), palette),
-                    )),
-            );
+        return dependencies::detail(desktop, id, palette, cx, screen);
     }
     screen = screen.child(
         div()
