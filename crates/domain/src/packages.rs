@@ -156,6 +156,17 @@ impl PackageIdentity {
             .map(|_| ())
             .ok_or(DomainError::InvalidIdentity)
     }
+    pub fn validate_owner(&self, owner: &UserSid) -> Result<(), DomainError> {
+        self.validate()?;
+        let sid = owner.as_str().to_ascii_lowercase();
+        if [&self.full_name, &self.family_name, &self.name]
+            .into_iter()
+            .any(|value| value.to_ascii_lowercase().contains(&sid))
+        {
+            return Err(DomainError::InvalidMetadata);
+        }
+        Ok(())
+    }
     /// A comparison key for actual ASCII package full names, never a PFN or
     /// reconstructed package identity. Exact original spelling is retained.
     pub fn logical_full_name(&self) -> String {
@@ -253,18 +264,7 @@ impl PackageMetadata {
     }
     pub fn validate_owner(&self, owner: &UserSid) -> Result<(), DomainError> {
         self.validate()?;
-        let sid = owner.as_str().to_ascii_lowercase();
-        if [
-            &self.identity.full_name,
-            &self.identity.family_name,
-            &self.identity.name,
-        ]
-        .into_iter()
-        .any(|value| value.to_ascii_lowercase().contains(&sid))
-        {
-            return Err(DomainError::InvalidMetadata);
-        }
-        Ok(())
+        self.identity.validate_owner(owner)
     }
     pub fn protection(&self) -> Protection {
         if self.framework == Some(true)

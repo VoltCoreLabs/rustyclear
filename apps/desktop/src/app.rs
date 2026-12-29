@@ -128,6 +128,9 @@ pub(super) enum Command {
     PackagesBack(u64),
     PackagesCancel(u64),
     PackagesFilter(u64, crate::packages::PackageFilter),
+    PackagesDependencyLoad(u64, rustyclear_domain::PackageDependencyTarget),
+    PackagesDependencyReview(u64, rustyclear_domain::PackageDependencyTarget),
+    PackagesDependencyStart(u64, rustyclear_domain::PackageDependencyTarget),
     PortableChoose(u64, rustyclear_domain::PortableTargetKind),
     PortableCatalog(u64),
     PortableTogglePe(u64),
@@ -313,6 +316,9 @@ pub(super) struct Desktop {
     pub packages_scan_focus: FocusHandle,
     pub packages_back_focus: FocusHandle,
     pub packages_list_focus: FocusHandle,
+    pub package_dependency_load_focus: FocusHandle,
+    pub package_dependency_review_focus: FocusHandle,
+    pub package_dependency_start_focus: FocusHandle,
     pub packages_filter_focus: [FocusHandle; 6],
     pub portable: crate::portable::PortableState,
     pub portable_focus: FocusHandle,
@@ -589,6 +595,9 @@ impl Desktop {
             packages_scan_focus: cx.focus_handle().tab_index(6).tab_stop(true),
             packages_back_focus: cx.focus_handle().tab_index(5).tab_stop(true),
             packages_list_focus: cx.focus_handle().tab_index(15).tab_stop(true),
+            package_dependency_load_focus: cx.focus_handle().tab_index(6).tab_stop(true),
+            package_dependency_review_focus: cx.focus_handle().tab_index(7).tab_stop(true),
+            package_dependency_start_focus: cx.focus_handle().tab_index(6).tab_stop(true),
             packages_filter_focus: std::array::from_fn(|i| {
                 cx.focus_handle().tab_index(9 + i as isize).tab_stop(true)
             }),
@@ -785,6 +794,9 @@ impl Desktop {
                     | Command::PackagesBack(_)
                     | Command::PackagesCancel(_)
                     | Command::PackagesFilter(_, _)
+                    | Command::PackagesDependencyLoad(_, _)
+                    | Command::PackagesDependencyReview(_, _)
+                    | Command::PackagesDependencyStart(_, _)
             )
         {
             return;
@@ -1442,6 +1454,33 @@ impl Desktop {
                 if self.page == Page::Packages && self.packages.generation() == generation {
                     self.packages.cancel(generation);
                     window.focus(&self.packages_focus)
+                }
+            }
+            Command::PackagesDependencyLoad(generation, target) => {
+                if self.page == Page::Packages
+                    && let Some(job) = self.packages.dependency_load(generation, target)
+                {
+                    window.focus(&self.packages_back_focus);
+                    self.queue_packages(job, window, cx);
+                }
+            }
+            Command::PackagesDependencyReview(generation, target) => {
+                if self.page == Page::Packages
+                    && self.native_scan_available()
+                    && window.is_window_active()
+                    && self.packages.dependency_review(generation, target)
+                {
+                    window.focus(&self.packages_back_focus);
+                }
+            }
+            Command::PackagesDependencyStart(generation, target) => {
+                if self.page == Page::Packages
+                    && self.native_scan_available()
+                    && window.is_window_active()
+                    && let Some(job) = self.packages.dependency_start(generation, target)
+                {
+                    window.focus(&self.packages_back_focus);
+                    self.queue_packages(job, window, cx);
                 }
             }
             Command::PackagesFilter(generation, filter) => {

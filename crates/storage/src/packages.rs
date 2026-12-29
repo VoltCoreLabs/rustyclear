@@ -1,10 +1,12 @@
 //! Separate own-user latest historical package metadata and stable package
 //! IDs. No F03 installed observation, Plan, operation or native path is saved.
+mod dependencies;
 use crate::{
     Store,
     codec::{decode, encode},
     error::{StorageError, sql},
 };
+pub use dependencies::PackageDependencyAnchor;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rustyclear_domain::{
     MAX_PACKAGE_EXAMINED, MAX_PACKAGE_IDENTITIES, MAX_PACKAGE_RETAINED_TEXT_BYTES,

@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior, limits::Limit};
 use crate::error::{StorageError, sql};
 
 pub(crate) const APPLICATION_ID: u32 = 0x52535443;
-pub(crate) const SCHEMA_VERSION: u32 = 19;
+pub(crate) const SCHEMA_VERSION: u32 = 20;
 pub(crate) const MAX_DATABASE_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const MAX_RECORD_BYTES: usize = 2 * 1024 * 1024;
 
@@ -383,6 +383,12 @@ const SCHEMA_V19: &[(&str, &str, &str)] = &[
     ),
 ];
 
+const SCHEMA_V20: &[(&str, &str, &str)] = &[(
+    "table",
+    "package_dependency_reports",
+    "CREATE TABLE package_dependency_reports (selected_id TEXT PRIMARY KEY NOT NULL REFERENCES package_entries(id) ON DELETE CASCADE CHECK(typeof(selected_id)='text' AND length(selected_id)=36), scan_id TEXT NOT NULL REFERENCES package_catalog_state(scan_id) CHECK(typeof(scan_id)='text' AND length(scan_id)=36), catalogue_revision INTEGER NOT NULL CHECK(typeof(catalogue_revision)='integer' AND catalogue_revision BETWEEN 1 AND 4294967295), revision INTEGER NOT NULL CHECK(typeof(revision)='integer' AND revision BETWEEN 1 AND 4294967295), started_at INTEGER NOT NULL CHECK(typeof(started_at)='integer' AND started_at>=0), finished_at INTEGER NOT NULL CHECK(typeof(finished_at)='integer' AND finished_at>=started_at), report BLOB NOT NULL CHECK(typeof(report)='blob' AND length(report) BETWEEN 1 AND 32768))",
+)];
+
 pub(crate) fn configure(connection: &Connection) -> Result<(), StorageError> {
     sql(
         "busy_timeout",
@@ -699,6 +705,11 @@ pub(crate) fn initialize(connection: &mut Connection, created: bool) -> Result<(
                 sql("migration_v19", txn.execute_batch(definition))?;
             }
         }
+        if version < 20 {
+            for (_, _, definition) in SCHEMA_V20 {
+                sql("migration_v20", txn.execute_batch(definition))?;
+            }
+        }
         sql(
             "migration_version",
             txn.pragma_update(None, "user_version", SCHEMA_VERSION),
@@ -849,6 +860,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
     let file_copy = if version >= 17 { SCHEMA_V17 } else { &[] };
     let registry_copy = if version >= 18 { SCHEMA_V18 } else { &[] };
     let package_catalogue = if version >= 19 { SCHEMA_V19 } else { &[] };
+    let package_dependencies = if version >= 20 { SCHEMA_V20 } else { &[] };
     let mut statement = sql(
         "schema_read",
         connection.prepare(
@@ -888,6 +900,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
             .chain(file_copy.iter())
             .chain(registry_copy.iter())
             .chain(package_catalogue.iter())
+            .chain(package_dependencies.iter())
             .any(|(expected_kind, expected_name, expected_definition)| {
                 kind == *expected_kind
                     && name == *expected_name
@@ -918,6 +931,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
             + file_copy.len()
             + registry_copy.len()
             + package_catalogue.len()
+            + package_dependencies.len()
     {
         return Err(StorageError::CorruptDatabase);
     }

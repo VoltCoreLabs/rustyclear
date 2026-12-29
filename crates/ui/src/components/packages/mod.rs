@@ -3,10 +3,15 @@
 //! access package files or deploy/remove packages.
 
 mod coverage;
+mod dependencies;
 mod details;
 mod table;
 
 pub use coverage::package_coverage_panel;
+pub use dependencies::{
+    PackageDependencyKnownData, PackageDependencyReportData, package_dependency_consent_panel,
+    package_dependency_report_panel,
+};
 pub use details::{package_consent_panel, package_detail_panel};
 pub use table::{package_row, package_table};
 

@@ -34,6 +34,7 @@ pub use inventory::{
     ObservedExecutable, RegistrationField, RegistrationFieldValue, RegistrationFlag,
     RegistrationMetadata, RegistrationState, arp_product_code,
 };
+pub use packages::PackageDependencyAnchor;
 pub use portable::{PortableEntry, PortableRefreshResult};
 pub use preferences::{CatalogDensity, CatalogSortColumn, ProgramTablePreferences};
 pub use quarantine::{
