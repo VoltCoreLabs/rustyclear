@@ -2,9 +2,10 @@
 //! authorizes mutation, establishes exclusive ownership or constitutes backup.
 use crate::{
     Application, ApplicationId, ApplicationScope, Candidate, DomainError, Evidence, EvidenceKind,
-    EvidencePolarity, EvidenceScanId, EvidenceSource, FileIdentity, IdentityKey, ObjectLocation,
-    ObjectSnapshot, Ownership, Protection, RegistryValueName, RestoreCapability, TimestampMs,
-    WindowsText,
+    EvidenceMsiBinding, EvidenceMsiCoverage, EvidenceMsiNativeSummary, EvidenceMsiReport,
+    EvidenceMsiScope, EvidencePolarity, EvidenceScanId, EvidenceSource, FileIdentity, IdentityKey,
+    ObjectLocation, ObjectSnapshot, Ownership, Protection, RegistryValueName, RestoreCapability,
+    TimestampMs, WindowsText,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -170,6 +171,8 @@ pub fn validate_shortcut_hints(
 pub struct EvidenceScanScope {
     pub mode: EvidenceScanMode,
     pub file_scope: EvidenceFileScope,
+    pub msi_scope: EvidenceMsiScope,
+    pub msi_binding: Option<EvidenceMsiBinding>,
     pub application: Application,
     pub registrations: Vec<IdentityKey>,
     pub competing_roots: Vec<WindowsText>,
@@ -226,6 +229,14 @@ impl EvidenceScanScope {
         }
         if !keys.contains(&self.application.identity) {
             return Err(DomainError::InvalidIdentity);
+        }
+        match (self.msi_scope, &self.msi_binding) {
+            (EvidenceMsiScope::NotRequested, None)
+            | (EvidenceMsiScope::SelectedProductComponents, None) => {}
+            (EvidenceMsiScope::SelectedProductComponents, Some(binding)) => {
+                binding.validate(self)?
+            }
+            _ => return Err(DomainError::InvalidMetadata),
         }
         Ok(())
     }
@@ -803,6 +814,7 @@ pub enum EvidenceProgress {
     Group(EvidenceCoverage),
     Origin(EvidenceOriginCoverage),
     FileOrigin(EvidenceFileOriginCoverage),
+    Msi(EvidenceMsiCoverage),
 }
 
 /// No path/content-bearing Debug formatting; raw registry bytes or file
@@ -823,9 +835,11 @@ pub enum EvidenceNativeEvent {
     Progress(EvidenceCoverage),
     OriginProgress(EvidenceOriginCoverage),
     FileOriginProgress(EvidenceFileOriginCoverage),
+    MsiProgress(EvidenceMsiCoverage),
     Batch(Vec<EvidenceNativeObject>),
 }
 pub struct EvidenceNativeSummary {
+    pub msi: Option<EvidenceMsiNativeSummary>,
     pub coverage: Vec<EvidenceCoverage>,
     pub origin_coverage: Vec<EvidenceOriginCoverage>,
     pub file_origin_coverage: Vec<EvidenceFileOriginCoverage>,
@@ -1316,6 +1330,8 @@ impl EvidenceGraphRow {
 }
 
 pub struct EvidenceScanResult {
+    pub msi_scope: EvidenceMsiScope,
+    pub msi: Option<EvidenceMsiReport>,
     pub id: EvidenceScanId,
     pub application_id: ApplicationId,
     pub mode: EvidenceScanMode,
@@ -1335,6 +1351,29 @@ impl EvidenceScanResult {
             || self.origin_coverage.len() != self.mode.origins().len()
         {
             return Err(DomainError::InvalidMetadata);
+        }
+        match (self.msi_scope, &self.msi) {
+            (EvidenceMsiScope::NotRequested, None) => {}
+            (EvidenceMsiScope::SelectedProductComponents, Some(report)) => {
+                report.validate(self.application_id, self.started_at, self.finished_at)?;
+                for component in &report.components {
+                    if let Some(object) = component.file_object
+                        && !self.rows.iter().any(|row| {
+                            row.candidate.object.id == object
+                                && row.kind == EvidenceObjectKind::File
+                                && row.source == EvidenceSourceKind::InstallTree
+                                && row.file_origin.is_some_and(|origin| {
+                                    origin != EvidenceFileOrigin::DirectShortcut
+                                })
+                                && row.link_count == Some(1)
+                                && matches!(&row.candidate.object.location, ObjectLocation::File { identity:Some(identity), .. } if Some(*identity)==component.file_identity)
+                        })
+                    {
+                        return Err(DomainError::InvalidMetadata);
+                    }
+                }
+            }
+            _ => return Err(DomainError::InvalidMetadata),
         }
         let mut sources = HashSet::new();
         let mut objects = HashSet::new();
@@ -1487,11 +1526,7 @@ impl EvidenceScanResult {
             .find(|entry| entry.origin == EvidenceOrigin::InstallTree)
             .ok_or(DomainError::InvalidMetadata)?;
         validate_file_origin_rollup(self.file_scope, &self.file_origin_coverage, file_group)?;
-        if self
-            .rows
-            .iter()
-            .any(|row| row.file_origin == Some(EvidenceFileOrigin::DirectShortcut))
-        {
+        if self.requires_emitted_root() {
             let first_root = self
                 .rows
                 .iter()
@@ -1526,6 +1561,19 @@ impl EvidenceScanResult {
         }
         Ok(())
     }
+    /// Physical links outside ordinary traversal require actual accepted root
+    /// context, not merely a caller-provided declared path or a child row.
+    pub fn requires_emitted_root(&self) -> bool {
+        self.rows
+            .iter()
+            .any(|row| row.file_origin == Some(EvidenceFileOrigin::DirectShortcut))
+            || self.msi.as_ref().is_some_and(|report| {
+                report
+                    .components
+                    .iter()
+                    .any(|component| component.file_object.is_some())
+            })
+    }
     pub fn cancelled(&self) -> bool {
         self.coverage
             .iter()
@@ -1538,5 +1586,9 @@ impl EvidenceScanResult {
                 .file_origin_coverage
                 .iter()
                 .any(|coverage| coverage.status == EvidenceCoverageStatus::Cancelled)
+            || self
+                .msi
+                .as_ref()
+                .is_some_and(|report| report.coverage.status == EvidenceCoverageStatus::Cancelled)
     }
 }

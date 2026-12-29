@@ -13,6 +13,8 @@ mod files;
 #[cfg(windows)]
 mod limits;
 #[cfg(windows)]
+mod msi;
+#[cfg(windows)]
 mod registry;
 #[cfg(windows)]
 mod relative;
@@ -33,30 +35,62 @@ pub fn scan_selected_app(
 ) -> EvidenceNativeSummary {
     use rustyclear_domain::{
         EvidenceCoverageStatus as Status, EvidenceFileOrigin as FileOrigin, EvidenceFileScope,
-        EvidenceOrigin as Origin, EvidenceOriginReason as Reason, EvidenceScanMode as Mode,
-        EvidenceSourceKind as Source,
+        EvidenceMsiScope, EvidenceOrigin as Origin, EvidenceOriginReason as Reason,
+        EvidenceScanMode as Mode, EvidenceSourceKind as Source,
     };
     let mode = request.mode;
     let file_scope = request.file_scope;
     if cancel.load(std::sync::atomic::Ordering::Acquire) {
-        return limits::cancelled(mode, file_scope);
+        return limits::cancelled(
+            mode,
+            file_scope,
+            msi::initial_summary(request, Status::Cancelled, Reason::Cancelled),
+        );
     }
     if Instant::now() >= binding_deadline {
-        return limits::expired_binding(mode, file_scope);
+        return limits::expired_binding(
+            mode,
+            file_scope,
+            msi::initial_summary(request, Status::Unavailable, Reason::Invalidated),
+        );
     }
     let owner = scope::verify_owner(request);
     if cancel.load(std::sync::atomic::Ordering::Acquire) {
-        return limits::cancelled(mode, file_scope);
+        return limits::cancelled(
+            mode,
+            file_scope,
+            msi::initial_summary(request, Status::Cancelled, Reason::Cancelled),
+        );
     }
     if Instant::now() >= binding_deadline {
-        return limits::expired_binding(mode, file_scope);
+        return limits::expired_binding(
+            mode,
+            file_scope,
+            msi::initial_summary(request, Status::Unavailable, Reason::Invalidated),
+        );
     }
     let Some(owner) = owner else {
-        return limits::unavailable(mode, file_scope);
+        return limits::unavailable(
+            mode,
+            file_scope,
+            msi::initial_summary(request, Status::Unavailable, Reason::ScopeUnavailable),
+        );
     };
-    let mut scan = limits::Scan::new(cancel, binding_deadline, mode, file_scope, emit);
+    let collect_msi_files = request.msi_scope == EvidenceMsiScope::SelectedProductComponents
+        && request.msi_binding.is_some();
+    let mut scan = limits::Scan::new(
+        cancel,
+        binding_deadline,
+        mode,
+        file_scope,
+        collect_msi_files,
+        emit,
+    );
+    let mut primary_current = false;
+    let mut msi_tree = None;
     if scan.begin(Source::Registration) {
         let registrations = registry::scan(request, &mut scan);
+        primary_current = registrations.primary_current;
         scan.end_origin(
             Origin::ExactRegistration,
             registrations.status,
@@ -132,9 +166,19 @@ pub fn scan_selected_app(
                 tree_status
             };
             scan.end(Source::InstallTree, status);
+            if collect_msi_files {
+                msi_tree = held_tree;
+            }
         }
     }
-    scan.summary()
+    let msi = msi::scan(
+        request,
+        &owner,
+        primary_current,
+        msi_tree.as_ref(),
+        &mut scan,
+    );
+    scan.summary(msi)
 }
 #[cfg(windows)]
 fn reason_for(
@@ -158,9 +202,38 @@ pub fn scan_selected_app(
 ) -> EvidenceNativeSummary {
     use rustyclear_domain::{
         EvidenceCoverage, EvidenceCoverageStatus, EvidenceFileOrigin, EvidenceFileOriginCoverage,
-        EvidenceOrigin, EvidenceOriginCoverage, EvidenceOriginReason, EvidenceSourceKind,
+        EvidenceMsiCoverage, EvidenceMsiNativeSummary, EvidenceMsiScope, EvidenceOrigin,
+        EvidenceOriginCoverage, EvidenceOriginReason, EvidenceSourceKind,
     };
     EvidenceNativeSummary {
+        msi: (request.msi_scope == EvidenceMsiScope::SelectedProductComponents).then(|| {
+            let context = request
+                .msi_binding
+                .as_ref()
+                .and_then(|binding| binding.context().ok());
+            EvidenceMsiNativeSummary {
+                coverage: EvidenceMsiCoverage {
+                    context,
+                    status: EvidenceCoverageStatus::Unavailable,
+                    reason: if request.msi_binding.is_none() {
+                        EvidenceOriginReason::NoExactAnchor
+                    } else {
+                        EvidenceOriginReason::Unsupported
+                    },
+                    indexed: 0,
+                    matched: 0,
+                    emitted: 0,
+                    api_attempts: 0,
+                    issues: 0,
+                    known_clients_limited: context.is_some()
+                        && request
+                            .msi_binding
+                            .as_ref()
+                            .is_some_and(|binding| binding.known_clients_limited),
+                },
+                components: vec![],
+            }
+        }),
         binding_invalidated: false,
         file_origin_coverage: request
             .file_scope

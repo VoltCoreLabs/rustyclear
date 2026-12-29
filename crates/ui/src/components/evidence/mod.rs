@@ -4,6 +4,7 @@
 
 mod coverage;
 mod details;
+pub mod msi;
 mod table;
 
 pub use coverage::{

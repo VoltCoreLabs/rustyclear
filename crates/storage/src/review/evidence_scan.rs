@@ -1,6 +1,7 @@
 //! An evidence scan is an explicit, read-only OS observation with local metadata
 //! persistence, not an operation or a privilege authorization.
 use super::*;
+mod msi;
 use rustyclear_domain::{
     Candidate, Evidence, EvidenceCoverage, EvidenceDeclaredRoot, EvidenceExecutableHint,
     EvidenceFileOrigin, EvidenceFileOriginCoverage, EvidenceFileScope, EvidenceGraphRow,
@@ -11,6 +12,7 @@ use rustyclear_domain::{
     MAX_EVIDENCE_SHORTCUT_HINTS, ObjectLocation, RegistryHive, RegistryLinkProof,
     RegistryValueName, RegistryView, WindowsText, validate_shortcut_hints,
 };
+use rustyclear_domain::{EvidenceMsiReport, EvidenceMsiScope};
 use serde::{Deserialize, Serialize};
 use std::{
     cmp::Ordering,
@@ -22,6 +24,8 @@ const PAGE_LIMIT: u32 = 100;
 const GRAPH_BYTES: usize = 40 * 1024 * 1024;
 
 pub struct EvidencePrepareRequest {
+    pub msi_scope: EvidenceMsiScope,
+    pub msi_selected: Option<IdentityKey>,
     pub review: DryRunRequest,
     pub version: PlanVersion,
     pub mode: EvidenceScanMode,
@@ -67,6 +71,9 @@ impl EvidenceScanAnchor {
     }
 }
 pub struct EvidenceScanHeader {
+    /// None means pre-v11 legacy report, not a component scan.
+    pub msi_scope: Option<EvidenceMsiScope>,
+    pub msi: Option<EvidenceMsiReport>,
     pub id: EvidenceScanId,
     pub application_id: ApplicationId,
     pub version: PlanVersion,
@@ -315,7 +322,7 @@ fn current_scope(
     } else {
         None
     };
-    let mut application = evidence.application;
+    let mut application = evidence.application.clone();
     application.identity = request.review.expected_identity.clone();
     application.install_location = request.declared_install_location.clone();
     application.executable = None;
@@ -454,7 +461,16 @@ fn current_scope(
             }
             (Vec::new(), false)
         };
+    let msi_binding = msi::prepare_binding(
+        connection,
+        request,
+        &evidence,
+        &registrations,
+        application.id,
+    )?;
     let scope = EvidenceScanScope {
+        msi_scope: request.msi_scope,
+        msi_binding,
         mode: request.mode,
         file_scope: request.file_scope,
         application,
@@ -753,11 +769,7 @@ impl Store {
             &result.file_origin_coverage,
         )
         .map_err(|_| StorageError::Conflict("evidence file origin scope"))?;
-        if result
-            .rows
-            .iter()
-            .any(|row| row.file_origin == Some(EvidenceFileOrigin::DirectShortcut))
-        {
+        if result.requires_emitted_root() {
             let root = anchor
                 .scope
                 .application
@@ -805,6 +817,7 @@ impl Store {
         if result.id != anchor.id
             || result.mode != anchor.scope.mode
             || result.file_scope != anchor.scope.file_scope
+            || result.msi_scope != anchor.scope.msi_scope
             || result.application_id != anchor.scope.application.id
             || result.cancelled()
             || result.started_at < anchor.prepared_at
@@ -814,6 +827,12 @@ impl Store {
             return Err(StorageError::Conflict("evidence scan stale/cancelled"));
         }
         let request = EvidencePrepareRequest {
+            msi_scope: anchor.scope.msi_scope,
+            msi_selected: anchor
+                .scope
+                .msi_binding
+                .as_ref()
+                .map(|binding| binding.selected.clone()),
             review: anchor.request.clone(),
             version: anchor.version,
             mode: anchor.scope.mode,
@@ -836,6 +855,8 @@ impl Store {
             || scope.application != anchor.scope.application
             || scope.mode != anchor.scope.mode
             || scope.file_scope != anchor.scope.file_scope
+            || scope.msi_scope != anchor.scope.msi_scope
+            || scope.msi_binding != anchor.scope.msi_binding
             || scope.shortcut_hints != anchor.scope.shortcut_hints
             || scope.shortcut_hints_limited != anchor.scope.shortcut_hints_limited
             || scope.executable_hint != anchor.scope.executable_hint
@@ -941,6 +962,7 @@ impl Store {
                 sql("evidence_dependency_insert",txn.execute("INSERT INTO evidence_dependencies(scan_id,ordinal,application_id,relationship) VALUES(?1,?2,?3,?4)",params![&scan_id,ordinal as u32,edge.application_id.to_string(),relationship]))?;
             }
         }
+        msi::persist(&txn, anchor, result, cancel)?;
         if refresh_clock {
             let (last_wall, last_effective) = self.review_clock.now().map_err(binding_error)?;
             if last_wall < now || last_effective >= anchor.expires_at {
@@ -1059,7 +1081,9 @@ fn read_header(
         read_file_origins_header(connection, id, mode, &origin_coverage, &coverage)?;
     rustyclear_domain::validate_file_origin_scope(bound.plan.scope(), &file_origin_coverage)
         .map_err(|_| StorageError::CorruptDatabase)?;
-    let header = EvidenceScanHeader {
+    let mut header = EvidenceScanHeader {
+        msi_scope: None,
+        msi: None,
         id,
         application_id,
         version,
@@ -1134,6 +1158,8 @@ fn read_header(
             }
         }
     }
+    (header.msi_scope, header.msi) =
+        msi::read_report(connection, &header, bound.plan.scope(), &bound.identity)?;
     Ok(header)
 }
 fn origin_code(code: u8) -> Result<EvidenceOrigin, StorageError> {

@@ -25,6 +25,8 @@ pub(super) struct RegistrationResult {
     pub status: Status,
     pub reason: Reason,
     pub root_confirmed: bool,
+    /// Exact actual current principal registration, not an alias or root hint.
+    pub primary_current: bool,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Stamp {
@@ -311,6 +313,7 @@ pub(super) fn scan<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
                 status: Status::Unavailable,
                 reason: Reason::ScopeUnavailable,
                 root_confirmed: false,
+                primary_current: false,
             };
         }
     };
@@ -401,6 +404,7 @@ pub(super) fn scan<F: FnMut(EvidenceNativeEvent) -> ControlFlow<()>>(
             Reason::Completed
         },
         root_confirmed: all_current && primary_matches && primary_stable,
+        primary_current: primary_stable,
     }
 }
 
