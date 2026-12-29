@@ -234,7 +234,7 @@ pub(crate) fn open_selected_arp(
         return Err(());
     };
     let prefix: Vec<u16> = PATH_PREFIX.encode_utf16().collect();
-    let leaf = key.as_wide().strip_prefix(&prefix).ok_or(())?;
+    let leaf = key.as_wide().strip_prefix(prefix.as_slice()).ok_or(())?;
     if leaf.is_empty() || leaf.len() > MAX_KEY_UNITS || leaf.contains(&0) || leaf.contains(&92) {
         return Err(());
     }
@@ -445,10 +445,10 @@ fn read_exact_value<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
         let mut actual_kind = REG_VALUE_TYPE::default();
         let mut written = size;
         checkpoint(scan, source)?;
-        if let Some(tally) = tally.as_deref_mut() {
-            if !tally.reserve(size) {
-                return Err(ReadFailure::Limit);
-            }
+        if let Some(tally) = tally.as_deref_mut()
+            && !tally.reserve(size)
+        {
+            return Err(ReadFailure::Limit);
         }
         // SAFETY: exact held key/name and bounded initialized payload buffer;
         // zero-length values still have a valid pointer. No command execution.
