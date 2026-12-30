@@ -1,4 +1,4 @@
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rustyclear_domain::{
     ActualChange, AuditSequence, KnownChange, OperationFailure, OperationHeader, OperationId,
     OperationPhaseTransition, OperationStatus, PlanAction, PlanMode, StepDisposition, StepIntent,
@@ -478,4 +478,86 @@ fn audit(
         return Err(StorageError::CorruptDatabase);
     }
     Ok(sequence)
+}
+
+// Exact post-v6 phase/intent/outcome chronology, including the missing-outcome
+// interruption. No legacy phase or synthetic terminal state is reconstructed.
+pub(crate) fn verify_provider_attempt_audit(
+    connection: &Connection,
+    key: rustyclear_domain::StepKey,
+    confirmed_at: TimestampMs,
+    observed_finished: Option<TimestampMs>,
+    status: OperationStatus,
+    effective: TimestampMs,
+) -> Result<(), StorageError> {
+    let terminal = status != OperationStatus::Uninstalling;
+    let expected = 5 + usize::from(observed_finished.is_some()) + usize::from(terminal);
+    let mut statement = sql("standard_audit_rows",connection.prepare(
+        "SELECT a.event,a.step_index,a.recorded_at,p.record,a.sequence,(SELECT legacy_audit_through FROM history_version WHERE singleton=1) FROM audit a LEFT JOIN audit_phase_transitions p ON p.audit_sequence=a.sequence WHERE a.operation_id=?1 ORDER BY a.sequence LIMIT 8"))?;
+    let rows = sql(
+        "standard_audit_query",
+        statement.query_map([key.operation_id.to_string()], |r| {
+            Ok((
+                r.get::<_, u8>(0)?,
+                r.get::<_, Option<u32>>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, Option<Vec<u8>>>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        }),
+    )?;
+    let mut count = 0usize;
+    for row in rows {
+        let (event, index, at, phase, seq, watermark) = sql("standard_audit_row", row)?;
+        if count >= expected || seq <= watermark || watermark < 0 {
+            return Err(StorageError::CorruptDatabase);
+        }
+        let at = TimestampMs::new(at).map_err(|_| StorageError::CorruptDatabase)?;
+        match count {
+            0 if event == 1 && index.is_none() && phase.is_none() && at == confirmed_at => {}
+            1..=3 if event == 4 && index.is_none() && at == confirmed_at => {
+                let (from, to) = match count {
+                    1 => (OperationStatus::Pending, OperationStatus::Preparing),
+                    2 => (
+                        OperationStatus::Preparing,
+                        OperationStatus::AwaitingConfirmation,
+                    ),
+                    _ => (
+                        OperationStatus::AwaitingConfirmation,
+                        OperationStatus::Uninstalling,
+                    ),
+                };
+                let actual: OperationPhaseTransition =
+                    decode(phase.as_deref().ok_or(StorageError::CorruptDatabase)?)?;
+                let expected = OperationPhaseTransition::new(from, to, at, None)
+                    .map_err(|_| StorageError::CorruptDatabase)?;
+                if actual != expected {
+                    return Err(StorageError::CorruptDatabase);
+                }
+            }
+            4 if event == 2 && index == Some(0) && phase.is_none() && at == confirmed_at => {}
+            5 if event == 3
+                && index == Some(0)
+                && phase.is_none()
+                && at == effective
+                && observed_finished.is_some_and(|finished| finished <= at) => {}
+            6 if terminal && event == 4 && index.is_none() && at == effective => {
+                let actual: OperationPhaseTransition =
+                    decode(phase.as_deref().ok_or(StorageError::CorruptDatabase)?)?;
+                let expected =
+                    OperationPhaseTransition::new(OperationStatus::Uninstalling, status, at, None)
+                        .map_err(|_| StorageError::CorruptDatabase)?;
+                if actual != expected {
+                    return Err(StorageError::CorruptDatabase);
+                }
+            }
+            _ => return Err(StorageError::CorruptDatabase),
+        }
+        count += 1;
+    }
+    if count != expected {
+        return Err(StorageError::CorruptDatabase);
+    }
+    Ok(())
 }

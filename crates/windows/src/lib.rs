@@ -9,6 +9,7 @@ pub mod evidence;
 pub mod helper;
 mod host;
 pub mod metadata;
+pub mod package_removal;
 pub mod portable;
 pub mod quarantine;
 mod query_clipboard;

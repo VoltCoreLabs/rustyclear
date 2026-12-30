@@ -254,6 +254,7 @@ impl PackageState {
         target: PackageDataTarget,
     ) -> Option<PackageStorageJob> {
         if !self.current(generation)
+            || self.removal.open()
             || self.family_data.open
             || self.dependencies.consent
             || self.dependencies.invalidated
@@ -271,6 +272,7 @@ impl PackageState {
         target: PackageDataTarget,
     ) -> Option<PackageStorageJob> {
         if !self.current(generation)
+            || self.removal.open()
             || !self.family_data.open
             || self.family_data_target() != Some(target)
         {
@@ -291,6 +293,7 @@ impl PackageState {
     }
     pub fn family_data_review(&mut self, generation: u64, target: PackageDataTarget) -> bool {
         if !self.current(generation)
+            || self.removal.open()
             || !self.family_data.open
             || self.family_data_target() != Some(target)
             || !self.family_data.loaded
@@ -313,6 +316,7 @@ impl PackageState {
         category: PackageDataCategory,
     ) -> bool {
         if !self.current(generation)
+            || self.removal.open()
             || !self.family_data.open
             || self.family_data_target() != Some(target)
             || !self.family_data.consent
@@ -337,6 +341,7 @@ impl PackageState {
         scope: PackageDataScope,
     ) -> Option<PackageStorageJob> {
         if !self.current(generation)
+            || self.removal.open()
             || !self.family_data.open
             || self.family_data_target() != Some(target)
             || !self.family_data.loaded

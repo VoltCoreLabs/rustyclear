@@ -13,6 +13,8 @@ mod dependencies;
 pub(crate) use dependencies::observe_data_head;
 #[cfg(windows)]
 mod native;
+#[cfg(windows)]
+pub(crate) mod removal;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackageError {

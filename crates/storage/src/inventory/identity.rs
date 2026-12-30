@@ -9,8 +9,8 @@ use crate::{
     error::{StorageError, sql},
 };
 
-const MAX_IDENTITIES: usize = 40_000;
-const MAX_IDENTITY_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_IDENTITIES: usize = 40_000;
+pub(crate) const MAX_IDENTITY_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Owner {

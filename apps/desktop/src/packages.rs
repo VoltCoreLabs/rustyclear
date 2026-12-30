@@ -1,9 +1,11 @@
 //! Owner-bound package inventory. No native enumeration on startup or route entry.
 mod dependencies;
 mod family_data;
+mod removal;
 use dependencies::{DependencyFailure, DependencyRequest, DependencyResponse, DependencyView};
 use family_data::{FamilyDataFailure, FamilyDataRequest, FamilyDataResponse, FamilyDataView};
 use gpui::{ScrollHandle, UniformListScrollHandle};
+use removal::{RemovalFailure, RemovalRequest, RemovalResponse, RemovalView};
 use rustyclear_domain::{
     PackageCatalogEntry, PackageCatalogSnapshot, PackageDependencyStatus, PackageDependencyTarget,
     PackageScanResult, PackageScanStatus, PackageScanSummary, PackageSignatureKind, Protection,
@@ -74,6 +76,7 @@ enum Stage {
     DependencyInspect,
     FamilyDataLoad,
     FamilyDataInspect,
+    RemovalInspect,
 }
 struct Pending {
     generation: u64,
@@ -84,6 +87,7 @@ pub(crate) struct PackageState {
     pub active: bool,
     pub dependencies: DependencyView,
     pub family_data: FamilyDataView,
+    pub removal: RemovalView,
     generation: u64,
     pub page: PackagePage,
     pub snapshot: Option<PackageCatalogSnapshot>,
@@ -107,6 +111,7 @@ impl Default for PackageState {
             active: false,
             dependencies: DependencyView::default(),
             family_data: FamilyDataView::default(),
+            removal: RemovalView::default(),
             generation: 0,
             page: PackagePage::List,
             snapshot: None,
@@ -131,11 +136,13 @@ enum StorageKind {
     Save(Box<PackageScanResult>, Option<u32>, Instant),
     Dependency(DependencyRequest),
     FamilyData(FamilyDataRequest),
+    Removal(Box<RemovalRequest>),
 }
 enum StorageData {
     Loaded(Option<PackageCatalogSnapshot>),
     Dependency(Box<DependencyResponse>),
     FamilyData(Box<FamilyDataResponse>),
+    Removal(Box<RemovalResponse>),
     Saved {
         snapshot: PackageCatalogSnapshot,
         paths: HashMap<RegisteredPackageId, WindowsText>,
@@ -186,6 +193,9 @@ impl PackageStorageJob {
                         request.run(db, &self.cancel),
                     ))),
                     StorageKind::FamilyData(request) => Ok(StorageData::FamilyData(Box::new(
+                        request.run(db, &self.cancel),
+                    ))),
+                    StorageKind::Removal(request) => Ok(StorageData::Removal(Box::new(
                         request.run(db, &self.cancel),
                     ))),
                     StorageKind::Load => db
@@ -278,6 +288,9 @@ impl PackageState {
             return Some("Отмена запрошена; ожидаем завершения текущего вызова.");
         }
         Some(match self.pending.as_ref()?.stage {
+            Stage::RemovalInspect => {
+                "Проверяем точную регистрацию и ограниченные выборки семейства и графа Windows. Остановка кооперативная; другие локальные запросы могут ждать."
+            }
             Stage::FamilyDataLoad => {
                 "Читаем сохранённый отчёт семейства; каталоги и файлы не открываются."
             }
@@ -326,6 +339,7 @@ impl PackageState {
     fn invalidate_view(&mut self) {
         self.dependencies.clear();
         self.family_data.clear();
+        self.removal.clear();
         self.generation = self.generation.wrapping_add(1);
         self.page = PackagePage::List;
         self.selected = None;
@@ -396,6 +410,10 @@ impl PackageState {
             return;
         }
         let writing = self.writing();
+        let removal = self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.stage == Stage::RemovalInspect);
         let dependency = self
             .pending
             .as_ref()
@@ -406,6 +424,11 @@ impl PackageState {
             .is_some_and(|p| matches!(p.stage, Stage::FamilyDataLoad | Stage::FamilyDataInspect));
         if let Some(p) = &self.pending {
             p.cancel.store(true, Ordering::Release)
+        }
+        if removal {
+            self.generation = self.generation.wrapping_add(1);
+            self.removal.cancel();
+            return;
         }
         if family {
             self.generation = self.generation.wrapping_add(1);
@@ -481,6 +504,19 @@ impl PackageState {
         if stage == Stage::Scan || !self.finish(completion.generation, stage) {
             return;
         }
+        if stage == Stage::RemovalInspect {
+            match completion.result {
+                Ok(StorageData::Removal(response)) => self.accept_removal(*response),
+                Err(error) => self.removal_failure(match error {
+                    StoreFailure::Owner => RemovalFailure::Owner,
+                    StoreFailure::Stale => RemovalFailure::Stale,
+                    StoreFailure::Cancelled => RemovalFailure::Cancelled,
+                    StoreFailure::Unavailable => RemovalFailure::Unavailable,
+                }),
+                _ => self.removal_failure(RemovalFailure::Stale),
+            }
+            return;
+        }
         if matches!(stage, Stage::FamilyDataLoad | Stage::FamilyDataInspect) {
             match completion.result {
                 Ok(StorageData::FamilyData(response))
@@ -530,7 +566,9 @@ impl PackageState {
             return;
         }
         match completion.result {
-            Ok(StorageData::Dependency(_) | StorageData::FamilyData(_)) => {
+            Ok(
+                StorageData::Dependency(_) | StorageData::FamilyData(_) | StorageData::Removal(_),
+            ) => {
                 self.error = Some("Получен несогласованный ответ хранилища.");
             }
             Ok(StorageData::Loaded(snapshot)) => {
@@ -638,6 +676,7 @@ impl PackageState {
         }
         self.dependencies.clear();
         self.family_data.clear();
+        self.removal.clear();
         self.selected = Some(id);
         self.page = PackagePage::Detail(id);
         self.generation = self.generation.wrapping_add(1);
@@ -676,7 +715,9 @@ impl PackageState {
         if !self.current(generation) || self.page == PackagePage::List {
             return false;
         }
-        if self.family_data.open {
+        if self.removal.open() {
+            self.removal.clear();
+        } else if self.family_data.open {
             if self.family_data.consent {
                 self.family_data.consent = false;
                 self.family_data.scope = rustyclear_domain::PackageDataScope::default();
@@ -713,6 +754,7 @@ impl PackageState {
     ) -> Option<PackageStorageJob> {
         if !self.current(generation)
             || self.family_data.open
+            || self.removal.open()
             || self.dependency_target() != Some(target)
         {
             return None;
@@ -732,6 +774,7 @@ impl PackageState {
     pub fn dependency_review(&mut self, generation: u64, target: PackageDependencyTarget) -> bool {
         if !self.current(generation)
             || self.family_data.open
+            || self.removal.open()
             || self.dependency_target() != Some(target)
             || !self.dependencies.loaded
             || self.dependencies.consent
@@ -752,6 +795,7 @@ impl PackageState {
     ) -> Option<PackageStorageJob> {
         if !self.current(generation)
             || self.family_data.open
+            || self.removal.open()
             || self.dependency_target() != Some(target)
             || !self.dependencies.loaded
             || !self.dependencies.consent
@@ -1168,5 +1212,33 @@ mod tests {
                 && state.family_data.report.is_none()
                 && state.family_data.error.is_some()
         );
+
+        // The separate removal preflight cannot start from a Developer
+        // observation or without its exact, fresh, explicitly reviewed witness.
+        assert!(state.back(state.generation()));
+        assert!(state.removal_target().is_none());
+        state.snapshot.as_mut().unwrap().rows[0].metadata.signature = PackageSignatureKind::Store;
+        let target = state.removal_target().unwrap();
+        let before = state.generation();
+        assert!(state.removal_start(before, target).is_none());
+        assert!(state.removal_open(before, target));
+        assert!(state.removal_start(before, target).is_none());
+        let identity = state.snapshot.as_ref().unwrap().rows[0]
+            .metadata
+            .identity
+            .clone();
+        state.snapshot.as_mut().unwrap().rows[0]
+            .metadata
+            .identity
+            .name
+            .make_ascii_lowercase();
+        assert!(state.removal_start(state.generation(), target).is_none());
+        state.snapshot.as_mut().unwrap().rows[0].metadata.identity = identity;
+        let job = state.removal_start(state.generation(), target).unwrap();
+        state.cancel(job.generation);
+        assert!(job.cancel.load(Ordering::Acquire));
+        state.accept_storage(PackageStorageCompletion::failed(job.generation));
+        assert!(!state.busy() && state.removal.report.is_none() && !state.removal.consent);
+        assert!(state.removal_start(state.generation(), target).is_none());
     }
 }

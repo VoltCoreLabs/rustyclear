@@ -134,6 +134,13 @@ pub(super) fn detail(
             None=>panel(palette).child(if deps.loaded{"Сохранённого отчёта пока нет. Это не означает отсутствие зависимостей."}else{"Сохранённый отчёт не получен или не подтверждён."}),
         })
         .child(TextStyle::Caption.apply(div().whitespace_normal().child(if state.family_data_target().is_none(){"Наблюдение данных семейства недоступно: допустимость по сохранённым признакам пакета не подтверждена."}else if deps.invalidated{"Наблюдение данных семейства требует обновления регистрации."}else{"Данные семейства доступны в отдельной области; до явного выбора категорий файлы не читаются."})))
+        .child(TextStyle::Caption.apply(div().whitespace_normal().child(if state.removal_target().is_none() {
+            "Проверка удаления недоступна: сохранённые признаки выбранной собственной регистрации не удовлетворяют ограниченной области."
+        } else if deps.invalidated {
+            "Для проверки удаления обновите регистрации Windows."
+        } else {
+            "Отдельная предварительная проверка удаления только читает регистрацию и выборки. Запуск удаления недоступен."
+        })))
         .child(package_detail_panel(&detail_data(desktop,entry),palette));
     screen
         .child(
@@ -176,6 +183,17 @@ pub(super) fn detail(
                         enabled && !deps.invalidated,
                         &desktop.package_family_open_focus,
                         Command::PackagesFamilyOpen(generation, target),
+                        ui,
+                    ))
+                })
+                .when_some(state.removal_target(), |this, target| {
+                    this.child(action(
+                        "packages-removal-open",
+                        "Предварительная проверка удаления",
+                        ButtonVariant::Secondary,
+                        enabled && !deps.invalidated && desktop.native_scan_available(),
+                        &desktop.package_removal_open_focus,
+                        Command::PackagesRemovalOpen(generation, target),
                         ui,
                     ))
                 })

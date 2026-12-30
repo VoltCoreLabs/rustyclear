@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior, limits::Limit};
 use crate::error::{StorageError, sql};
 
 pub(crate) const APPLICATION_ID: u32 = 0x52535443;
-pub(crate) const SCHEMA_VERSION: u32 = 22;
+pub(crate) const SCHEMA_VERSION: u32 = 23;
 pub(crate) const MAX_DATABASE_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const MAX_RECORD_BYTES: usize = 2 * 1024 * 1024;
 
@@ -405,6 +405,21 @@ const SCHEMA_V22: &[(&str, &str, &str)] = &[(
     "CREATE TABLE standard_uninstall_attempts (operation_id TEXT PRIMARY KEY NOT NULL CHECK(typeof(operation_id)='text' AND length(CAST(operation_id AS BLOB))=36), step_index INTEGER NOT NULL CHECK(typeof(step_index)='integer' AND step_index=0), review_plan_id TEXT NOT NULL CHECK(typeof(review_plan_id)='text' AND length(CAST(review_plan_id AS BLOB))=36), review_revision INTEGER NOT NULL CHECK(typeof(review_revision)='integer' AND review_revision BETWEEN 1 AND 4294967295), graph_id TEXT NOT NULL CHECK(typeof(graph_id)='text' AND length(CAST(graph_id AS BLOB))=36), matched_object TEXT NOT NULL CHECK(typeof(matched_object)='text' AND length(CAST(matched_object AS BLOB))=36), origin BLOB NOT NULL CHECK(typeof(origin)='blob' AND length(origin) BETWEEN 1 AND 4096), observation BLOB CHECK(observation IS NULL OR (typeof(observation)='blob' AND length(observation) BETWEEN 1 AND 4096)), FOREIGN KEY(operation_id,step_index) REFERENCES steps(operation_id,step_index), FOREIGN KEY(review_plan_id,review_revision) REFERENCES dry_run_review_seals(plan_id,revision), FOREIGN KEY(graph_id,matched_object) REFERENCES evidence_objects(scan_id,object_id), UNIQUE(review_plan_id,review_revision))",
 )];
 
+// Durable package-provider attempts use genuine reserved MSIX identities, not
+// a fabricated inventory scan or a transient catalogue foreign key.
+const SCHEMA_V23: &[(&str, &str, &str)] = &[
+    (
+        "table",
+        "package_operation_applications",
+        "CREATE TABLE package_operation_applications (package_id TEXT PRIMARY KEY NOT NULL REFERENCES package_identities(id) CHECK(typeof(package_id)='text' AND length(CAST(package_id AS BLOB))=36), application_id TEXT NOT NULL UNIQUE REFERENCES applications(id) CHECK(typeof(application_id)='text' AND length(CAST(application_id AS BLOB))=36), UNIQUE(package_id,application_id))",
+    ),
+    (
+        "table",
+        "package_removal_attempts",
+        "CREATE TABLE package_removal_attempts (operation_id TEXT PRIMARY KEY NOT NULL CHECK(typeof(operation_id)='text' AND length(CAST(operation_id AS BLOB))=36), step_index INTEGER NOT NULL CHECK(typeof(step_index)='integer' AND step_index=0), package_id TEXT NOT NULL CHECK(typeof(package_id)='text' AND length(CAST(package_id AS BLOB))=36), application_id TEXT NOT NULL CHECK(typeof(application_id)='text' AND length(CAST(application_id AS BLOB))=36), scan_id TEXT NOT NULL CHECK(typeof(scan_id)='text' AND length(CAST(scan_id AS BLOB))=36), catalogue_revision INTEGER NOT NULL CHECK(typeof(catalogue_revision)='integer' AND catalogue_revision BETWEEN 1 AND 4294967295), origin BLOB NOT NULL CHECK(typeof(origin)='blob' AND length(origin) BETWEEN 1 AND 4096), observation BLOB CHECK(observation IS NULL OR (typeof(observation)='blob' AND length(observation) BETWEEN 1 AND 4096)), FOREIGN KEY(operation_id,step_index) REFERENCES steps(operation_id,step_index), FOREIGN KEY(package_id,application_id) REFERENCES package_operation_applications(package_id,application_id), UNIQUE(package_id,scan_id,catalogue_revision))",
+    ),
+];
+
 pub(crate) fn configure(connection: &Connection) -> Result<(), StorageError> {
     sql(
         "busy_timeout",
@@ -736,6 +751,11 @@ pub(crate) fn initialize(connection: &mut Connection, created: bool) -> Result<(
                 sql("migration_v22", txn.execute_batch(definition))?;
             }
         }
+        if version < 23 {
+            for (_, _, definition) in SCHEMA_V23 {
+                sql("migration_v23", txn.execute_batch(definition))?;
+            }
+        }
         sql(
             "migration_version",
             txn.pragma_update(None, "user_version", SCHEMA_VERSION),
@@ -889,10 +909,11 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
     let package_dependencies = if version >= 20 { SCHEMA_V20 } else { &[] };
     let package_family_data = if version >= 21 { SCHEMA_V21 } else { &[] };
     let standard_attempts = if version >= 22 { SCHEMA_V22 } else { &[] };
+    let package_attempts = if version >= 23 { SCHEMA_V23 } else { &[] };
     let mut statement = sql(
         "schema_read",
         connection.prepare(
-            "SELECT type,name,sql FROM sqlite_schema WHERE NOT (type='index' AND sql IS NULL AND substr(name,1,17)='sqlite_autoindex_') LIMIT 65",
+            "SELECT type,name,sql FROM sqlite_schema WHERE NOT (type='index' AND sql IS NULL AND substr(name,1,17)='sqlite_autoindex_') LIMIT 67",
         ),
     )?;
     let rows = sql(
@@ -931,6 +952,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
             .chain(package_dependencies.iter())
             .chain(package_family_data.iter())
             .chain(standard_attempts.iter())
+            .chain(package_attempts.iter())
             .any(|(expected_kind, expected_name, expected_definition)| {
                 kind == *expected_kind
                     && name == *expected_name
@@ -964,6 +986,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
             + package_dependencies.len()
             + package_family_data.len()
             + standard_attempts.len()
+            + package_attempts.len()
     {
         return Err(StorageError::CorruptDatabase);
     }

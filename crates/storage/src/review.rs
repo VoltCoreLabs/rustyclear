@@ -62,7 +62,7 @@ impl ReviewClock {
             last_wall: wall,
         }
     }
-    fn now(&mut self) -> Result<(TimestampMs, TimestampMs), StorageError> {
+    pub(crate) fn now(&mut self) -> Result<(TimestampMs, TimestampMs), StorageError> {
         self.observe(utc_now()?, Instant::now())
     }
     fn observe(

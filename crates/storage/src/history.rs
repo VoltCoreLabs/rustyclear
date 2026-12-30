@@ -95,6 +95,7 @@ pub struct HistoryAuditPage {
 pub struct HistoryDetail {
     pub entry: HistoryEntry,
     pub standard_attempt: Option<rustyclear_domain::StandardAttemptRecord>,
+    pub package_removal_attempt: Option<rustyclear_domain::PackageRemovalAttemptRecord>,
     pub planned_steps: u32,
     pub recorded_steps: u32,
     pub audit_events: u32,
@@ -179,8 +180,13 @@ impl Store {
                 let steps = read::steps(&txn, &context, None, HISTORY_LIMIT)?;
                 let audit = read::audit(&txn, &context, None, HISTORY_LIMIT)?;
                 let standard_attempt = crate::review::read_standard_attempt(&txn, id)?;
+                let package_removal_attempt = crate::packages::read_package_attempt(&txn, id)?;
+                if standard_attempt.is_some() && package_removal_attempt.is_some() {
+                    return Err(StorageError::CorruptDatabase);
+                }
                 Some(HistoryDetail {
                     standard_attempt,
+                    package_removal_attempt,
                     planned_steps: context.plan.steps().len() as u32,
                     recorded_steps: context.recorded_steps,
                     audit_events: context.audit_events,

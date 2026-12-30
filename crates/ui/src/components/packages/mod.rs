@@ -6,6 +6,7 @@ mod coverage;
 mod data;
 mod dependencies;
 mod details;
+mod removal;
 mod table;
 
 pub use coverage::package_coverage_panel;
@@ -18,6 +19,13 @@ pub use dependencies::{
     package_dependency_report_panel,
 };
 pub use details::{package_consent_panel, package_detail_panel};
+pub use removal::{
+    PackageRemovalAttemptData, PackageRemovalDispatch, PackageRemovalEffectsData,
+    PackageRemovalExecutionData, PackageRemovalFactsData, PackageRemovalNoDispatchReason,
+    PackageRemovalPostState, PackageRemovalRegistration, PackageRemovalReviewData,
+    PackageRemovalSampleData, PackageRemovalSignature, PackageRemovalStatus,
+    package_removal_attempt_panel, package_removal_consent_panel, package_removal_review_panel,
+};
 pub use table::{package_row, package_table};
 
 use gpui::{Div, ElementId, ParentElement, SharedString, Styled, div};

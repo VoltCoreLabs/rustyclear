@@ -1,7 +1,8 @@
 //! The documented unpackaged-desktop current-user package information API.
 //! Exactly BASIC HEAD|DIRECT of a Store-bound selected package, plus private
-//! BASIC HEAD-only reproof for family-data metadata. No additional queries,
-//! graph expansion, manifest, paths or deployment action.
+//! BASIC HEAD-only reproof for family-data metadata. The separate private
+//! removal review uses the explicitly broader documented filter below, never
+//! manifest/path dereference or graph recursion. No deployment action here.
 use super::{PackageError, current_package_owner};
 use rustyclear_domain::{
     MAX_PACKAGE_DEPENDENCY_ROWS, PackageDataStatus, PackageDependencyNative,
@@ -17,8 +18,10 @@ use windows::{
         Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_FOUND, ERROR_SUCCESS},
         Storage::Packaging::Appx::{
             _PACKAGE_INFO_REFERENCE, ClosePackageInfo, GetPackageInfo, OpenPackageInfoByFullName,
-            PACKAGE_FILTER_DIRECT, PACKAGE_FILTER_HEAD, PACKAGE_INFO, PACKAGE_INFORMATION_BASIC,
-            PACKAGE_PROPERTY_DEVELOPMENT_MODE, PACKAGE_PROPERTY_DYNAMIC,
+            PACKAGE_FILTER_BUNDLE, PACKAGE_FILTER_DIRECT, PACKAGE_FILTER_DYNAMIC,
+            PACKAGE_FILTER_HEAD, PACKAGE_FILTER_HOSTRUNTIME, PACKAGE_FILTER_IS_IN_RELATED_SET,
+            PACKAGE_FILTER_OPTIONAL, PACKAGE_FILTER_RESOURCE, PACKAGE_FILTER_STATIC, PACKAGE_INFO,
+            PACKAGE_INFORMATION_BASIC, PACKAGE_PROPERTY_DEVELOPMENT_MODE, PACKAGE_PROPERTY_DYNAMIC,
             PACKAGE_PROPERTY_HOSTRUNTIME, PACKAGE_PROPERTY_IS_IN_RELATED_SET,
             PACKAGE_PROPERTY_OPTIONAL, PACKAGE_PROPERTY_STATIC,
         },
@@ -31,16 +34,31 @@ const MAX_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 const FILTER: u32 = PACKAGE_INFORMATION_BASIC | PACKAGE_FILTER_HEAD | PACKAGE_FILTER_DIRECT;
 const QA_PROFILE: &str = "RUSTYCLEAR_QA_PROFILE";
 
+pub(super) mod removal;
+
 #[derive(Clone, Copy)]
 enum InfoKind {
     Direct,
     Head,
+    RemovalGraph,
 }
 impl InfoKind {
     fn flags(self) -> u32 {
         match self {
             Self::Direct => FILTER,
             Self::Head => PACKAGE_INFORMATION_BASIC | PACKAGE_FILTER_HEAD,
+            Self::RemovalGraph => {
+                PACKAGE_INFORMATION_BASIC
+                    | PACKAGE_FILTER_HEAD
+                    | PACKAGE_FILTER_DIRECT
+                    | PACKAGE_FILTER_RESOURCE
+                    | PACKAGE_FILTER_BUNDLE
+                    | PACKAGE_FILTER_OPTIONAL
+                    | PACKAGE_FILTER_IS_IN_RELATED_SET
+                    | PACKAGE_FILTER_STATIC
+                    | PACKAGE_FILTER_DYNAMIC
+                    | PACKAGE_FILTER_HOSTRUNTIME
+            }
         }
     }
 }
@@ -594,7 +612,7 @@ pub(crate) fn observe_data_head(
 mod tests {
     use super::*;
 
-    fn identity(name: &str) -> PackageIdentity {
+    pub(super) fn identity(name: &str) -> PackageIdentity {
         PackageIdentity {
             name: name.into(),
             full_name: format!("{name}_1.2.3.4_x64__8wekyb3d8bbwe"),
@@ -603,7 +621,7 @@ mod tests {
     }
     // Synthetic initialized memory only. Do not load packages or inspect
     // the real host. Test the actual pointer-bounds parser and set semantics.
-    fn fixture(ids: &[PackageIdentity]) -> Buffer {
+    pub(super) fn fixture(ids: &[PackageIdentity]) -> Buffer {
         let count = ids.len() as u32;
         let mut words = vec![0usize; 512];
         let capacity = words.len() * size_of::<usize>();

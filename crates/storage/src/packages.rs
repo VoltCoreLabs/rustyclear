@@ -1,7 +1,9 @@
 //! Separate own-user latest historical package metadata and stable package
-//! IDs. No F03 installed observation, Plan, operation or native path is saved.
+//! IDs. Catalogue refresh saves no F03 observation, Plan, operation or native
+//! path. The separate gated removal attempt alone may create a genuine bridge.
 mod dependencies;
 mod family_data;
+mod removal;
 use crate::{
     Store,
     codec::{decode, encode},
@@ -9,6 +11,14 @@ use crate::{
 };
 pub use dependencies::PackageDependencyAnchor;
 pub use family_data::PackageDataAnchor;
+pub use removal::{
+    PackageRemovalActionConfirmation, PackageRemovalAnchor, PackageRemovalAttemptDraft,
+    PackageRemovalDurableAttempt, PackageRemovalReviewReport,
+};
+pub(crate) use removal::{
+    ensure_no_unresolved_package, read_package_attempt, reject_package_application,
+    reject_package_operation, reject_package_plan,
+};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rustyclear_domain::{
     MAX_PACKAGE_EXAMINED, MAX_PACKAGE_IDENTITIES, MAX_PACKAGE_RETAINED_TEXT_BYTES,
