@@ -12,6 +12,7 @@ pub enum PlanMode {
     Advanced,
     Deep,
     Forced,
+    BackupOnly,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,6 +160,36 @@ impl Plan {
         if self.expires_at <= self.created_at || self.steps.is_empty() || self.steps.len() > 100_000
         {
             return Err(DomainError::InvalidPlan);
+        }
+        if self.mode == PlanMode::BackupOnly {
+            let ApplicationScope::User(owner) = &self.scope else {
+                return Err(DomainError::InvalidPlan);
+            };
+            let [step] = self.steps.as_slice() else {
+                return Err(DomainError::InvalidPlan);
+            };
+            let PlanTarget::Object(object) = &step.target else {
+                return Err(DomainError::InvalidPlan);
+            };
+            if step.action != PlanAction::BackUp
+                || !matches!(&object.location,ObjectLocation::File{path,identity:Some(id),owner_sid:Some(actual)}
+                    if id.file_id!=[0;16] && owner==actual && crate::quarantine_copy_path_safe(path))
+                || object
+                    .snapshot
+                    .logical_bytes
+                    .is_none_or(|n| n > crate::MAX_QUARANTINE_COPY_BYTES)
+                || object.snapshot.allocated_bytes.is_none()
+                || object.snapshot.content_sha256.is_some()
+                || step.preconditions
+                    != [
+                        Precondition::ScopeVerified,
+                        Precondition::IdentityRevalidated,
+                        Precondition::ProtectionChecked,
+                        Precondition::ConfirmationBoundToRevision,
+                    ]
+            {
+                return Err(DomainError::InvalidPlan);
+            }
         }
         for (index, step) in self.steps.iter().enumerate() {
             if usize::try_from(step.index).ok() != Some(index)

@@ -1,3 +1,4 @@
+mod backup_copy_flow;
 mod disk_flow;
 mod export_flow;
 mod packages_flow;
@@ -216,6 +217,10 @@ pub(super) enum Command {
     StartReview,
     RecheckReview,
     OpenProvider(u64, rustyclear_storage::UninstallPreflightTarget),
+    OpenBackupCopy(crate::backup_copy::BackupSelection),
+    StartBackupCopy(u64, crate::backup_copy::BackupSelection),
+    CloseBackupCopy(u64),
+    CancelBackupCopy(u64),
     OpenStandard(crate::review::standard::StandardSelection),
     StartStandard(u64, crate::review::standard::StandardSelection),
     CloseStandard(u64),
@@ -355,6 +360,11 @@ pub(super) struct Desktop {
     pub review_open_focus: FocusHandle,
     pub review_back_focus: FocusHandle,
     pub review_recheck_focus: FocusHandle,
+    pub backup_copy: crate::backup_copy::BackupView,
+    pub backup_copy_open_focus: FocusHandle,
+    pub backup_copy_back_focus: FocusHandle,
+    pub backup_copy_start_focus: FocusHandle,
+    pub backup_copy_cancel_focus: FocusHandle,
     pub standard: crate::review::standard::StandardView,
     pub standard_open_focus: FocusHandle,
     pub standard_back_focus: FocusHandle,
@@ -699,6 +709,11 @@ impl Desktop {
             review_open_focus: cx.focus_handle().tab_index(17).tab_stop(true),
             review_back_focus: cx.focus_handle().tab_index(5).tab_stop(true),
             review_recheck_focus: cx.focus_handle().tab_index(6).tab_stop(true),
+            backup_copy: crate::backup_copy::BackupView::default(),
+            backup_copy_open_focus: cx.focus_handle().tab_index(13).tab_stop(true),
+            backup_copy_back_focus: cx.focus_handle().tab_index(5).tab_stop(true),
+            backup_copy_start_focus: cx.focus_handle().tab_index(6).tab_stop(true),
+            backup_copy_cancel_focus: cx.focus_handle().tab_index(6).tab_stop(true),
             standard: crate::review::standard::StandardView::default(),
             standard_open_focus: cx.focus_handle().tab_index(7).tab_stop(true),
             standard_back_focus: cx.focus_handle().tab_index(5).tab_stop(true),
@@ -889,6 +904,7 @@ impl Desktop {
                 }
                 this.snapshot_export.leave();
                 this.services.leave();
+                this.backup_copy.close();
                 this.standard.close();
                 this.disk.leave();
                 this.snapshots.leave();
@@ -971,6 +987,7 @@ impl Desktop {
         self.services.leave();
         self.services_search.update(cx, |input, cx| input.clear(cx));
         self.snapshots.leave();
+        self.backup_copy.close();
         self.standard.close();
         self.quarantine.leave();
         self.packages.leave();
@@ -1271,6 +1288,22 @@ impl Desktop {
         {
             return;
         }
+        if self.backup_copy.visible()
+            && !matches!(
+                command,
+                Command::Open(_)
+                    | Command::SetTheme(_)
+                    | Command::SetSidebarPreference(_)
+                    | Command::ToggleSidebarCompact
+                    | Command::ToggleSidebarGroup(_)
+                    | Command::RetryShellSave
+                    | Command::StartBackupCopy(_, _)
+                    | Command::CloseBackupCopy(_)
+                    | Command::CancelBackupCopy(_)
+            )
+        {
+            return;
+        }
         if self.standard.visible()
             && !matches!(
                 command,
@@ -1324,6 +1357,10 @@ impl Desktop {
                     | Command::ToggleSidebarGroup(_)
                     | Command::RetryShellSave
                     | Command::Refresh
+                    | Command::OpenBackupCopy(_)
+                    | Command::StartBackupCopy(_, _)
+                    | Command::CloseBackupCopy(_)
+                    | Command::CancelBackupCopy(_)
                     | Command::StartEvidence(_)
                     | Command::SelectEvidenceMode(_, _)
                     | Command::SelectEvidenceFileScope(_, _)
@@ -1596,6 +1633,14 @@ impl Desktop {
             }
             Command::StartReview => self.start_review(false, window, cx),
             Command::RecheckReview => self.start_review(true, window, cx),
+            Command::OpenBackupCopy(selection) => self.open_backup_copy(selection, window, cx),
+            Command::StartBackupCopy(generation, selection) => {
+                self.start_backup_copy(generation, selection, window, cx)
+            }
+            Command::CloseBackupCopy(generation) => self.close_backup_copy(generation, window, cx),
+            Command::CancelBackupCopy(generation) => {
+                self.cancel_backup_copy(generation, window, cx)
+            }
             Command::OpenStandard(selection) => self.open_standard(selection, window, cx),
             Command::StartStandard(generation, selection) => {
                 self.start_standard(generation, selection, window, cx)
@@ -2198,6 +2243,7 @@ impl Desktop {
         if self.page != Page::Programs || self.inventory.busy() || self.loaded_scope.active {
             return;
         }
+        self.backup_copy.close();
         self.standard.close();
         self.review.close();
         self.program_menu = None;
@@ -2868,6 +2914,7 @@ impl Desktop {
 
     fn open_evidence(&mut self, sequence: u64, window: &mut Window, cx: &mut Context<Self>) {
         if self.standard.busy()
+            || self.backup_copy.busy()
             || self.evidence.active.is_some()
             || self
                 .review
@@ -3051,6 +3098,7 @@ impl Desktop {
         }
         self.validate_rule_target();
         self.validate_standard_target();
+        self.validate_backup_copy_target();
     }
     fn propagate_evidence_invalidation(&mut self) {
         if self
@@ -3330,6 +3378,7 @@ impl Desktop {
             stamp;
         if !window.is_window_active()
             || self.rules.busy()
+            || self.backup_copy.busy()
             || self.evidence.generation() != generation
         {
             return;
@@ -3396,6 +3445,9 @@ impl Desktop {
             }
             EvidenceStorageCompletion::Provider(completion) => self.accept_provider(*completion),
             EvidenceStorageCompletion::Standard(completion) => self.accept_standard(*completion),
+            EvidenceStorageCompletion::BackupCopy(completion) => {
+                self.accept_backup_copy(*completion)
+            }
             EvidenceStorageCompletion::Snapshots(completion) => self.accept_snapshot(*completion),
             EvidenceStorageCompletion::Export(completion) => {
                 self.accept_export(*completion, window, cx)
@@ -3903,6 +3955,7 @@ impl Desktop {
             cx.notify();
             return;
         }
+        self.backup_copy.close();
         self.standard.close();
         let Some(request) = self.review.begin(target, recheck) else {
             cx.notify();
@@ -3972,6 +4025,7 @@ impl Desktop {
     }
 
     fn close_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.backup_copy.close();
         self.standard.close();
         self.rules.leave();
         self.evidence.leave();
@@ -4360,6 +4414,7 @@ impl Render for Desktop {
                 .update(cx, |search, cx| search.set_palette(palette, cx));
         }
         self.validate_snapshot_export();
+        self.validate_backup_copy_target();
         views::render(self, window, cx)
     }
 }

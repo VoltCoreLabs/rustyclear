@@ -121,6 +121,9 @@ impl Store {
     pub fn insert_plan(&mut self, plan: &Plan) -> Result<(), StorageError> {
         plan.validate()
             .map_err(|_| StorageError::InvalidRecord("plan"))?;
+        if plan.mode() == rustyclear_domain::PlanMode::BackupOnly {
+            return Err(StorageError::Conflict("reserved backup-only plan"));
+        }
         let bytes = encode(plan)?;
         let txn = sql(
             "plan_begin",

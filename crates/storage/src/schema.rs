@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior, limits::Limit};
 use crate::error::{StorageError, sql};
 
 pub(crate) const APPLICATION_ID: u32 = 0x52535443;
-pub(crate) const SCHEMA_VERSION: u32 = 23;
+pub(crate) const SCHEMA_VERSION: u32 = 24;
 pub(crate) const MAX_DATABASE_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const MAX_RECORD_BYTES: usize = 2 * 1024 * 1024;
 
@@ -420,6 +420,14 @@ const SCHEMA_V23: &[(&str, &str, &str)] = &[
     ),
 ];
 
+// Dedicated BackupOnly attempts bind the actual immutable prior graph and
+// reserved quarantine manifest to a common journal step.
+const SCHEMA_V24: &[(&str, &str, &str)] = &[(
+    "table",
+    "quarantine_copy_attempts",
+    "CREATE TABLE quarantine_copy_attempts (operation_id TEXT PRIMARY KEY NOT NULL CHECK(typeof(operation_id)='text' AND length(CAST(operation_id AS BLOB))=36), step_index INTEGER NOT NULL CHECK(typeof(step_index)='integer' AND step_index=0), manifest_id TEXT NOT NULL UNIQUE REFERENCES quarantine_manifests(id) CHECK(typeof(manifest_id)='text' AND length(CAST(manifest_id AS BLOB))=36), review_plan_id TEXT NOT NULL CHECK(typeof(review_plan_id)='text' AND length(CAST(review_plan_id AS BLOB))=36), review_revision INTEGER NOT NULL CHECK(typeof(review_revision)='integer' AND review_revision BETWEEN 1 AND 4294967295), graph_id TEXT NOT NULL CHECK(typeof(graph_id)='text' AND length(CAST(graph_id AS BLOB))=36), root_object TEXT NOT NULL CHECK(typeof(root_object)='text' AND length(CAST(root_object AS BLOB))=36), selected_object TEXT NOT NULL CHECK(typeof(selected_object)='text' AND length(CAST(selected_object AS BLOB))=36), origin BLOB NOT NULL CHECK(typeof(origin)='blob' AND length(origin) BETWEEN 1 AND 4096), observation BLOB CHECK(observation IS NULL OR (typeof(observation)='blob' AND length(observation) BETWEEN 1 AND 4096)), FOREIGN KEY(operation_id,step_index) REFERENCES steps(operation_id,step_index), FOREIGN KEY(review_plan_id,review_revision) REFERENCES dry_run_review_seals(plan_id,revision), FOREIGN KEY(graph_id,root_object) REFERENCES evidence_objects(scan_id,object_id), FOREIGN KEY(graph_id,selected_object) REFERENCES evidence_objects(scan_id,object_id), UNIQUE(review_plan_id,review_revision,graph_id,selected_object))",
+)];
+
 pub(crate) fn configure(connection: &Connection) -> Result<(), StorageError> {
     sql(
         "busy_timeout",
@@ -756,6 +764,11 @@ pub(crate) fn initialize(connection: &mut Connection, created: bool) -> Result<(
                 sql("migration_v23", txn.execute_batch(definition))?;
             }
         }
+        if version < 24 {
+            for (_, _, definition) in SCHEMA_V24 {
+                sql("migration_v24", txn.execute_batch(definition))?;
+            }
+        }
         sql(
             "migration_version",
             txn.pragma_update(None, "user_version", SCHEMA_VERSION),
@@ -910,10 +923,11 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
     let package_family_data = if version >= 21 { SCHEMA_V21 } else { &[] };
     let standard_attempts = if version >= 22 { SCHEMA_V22 } else { &[] };
     let package_attempts = if version >= 23 { SCHEMA_V23 } else { &[] };
+    let copy_attempts = if version >= 24 { SCHEMA_V24 } else { &[] };
     let mut statement = sql(
         "schema_read",
         connection.prepare(
-            "SELECT type,name,sql FROM sqlite_schema WHERE NOT (type='index' AND sql IS NULL AND substr(name,1,17)='sqlite_autoindex_') LIMIT 67",
+            "SELECT type,name,sql FROM sqlite_schema WHERE NOT (type='index' AND sql IS NULL AND substr(name,1,17)='sqlite_autoindex_') LIMIT 68",
         ),
     )?;
     let rows = sql(
@@ -953,6 +967,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
             .chain(package_family_data.iter())
             .chain(standard_attempts.iter())
             .chain(package_attempts.iter())
+            .chain(copy_attempts.iter())
             .any(|(expected_kind, expected_name, expected_definition)| {
                 kind == *expected_kind
                     && name == *expected_name
@@ -987,6 +1002,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
             + package_family_data.len()
             + standard_attempts.len()
             + package_attempts.len()
+            + copy_attempts.len()
     {
         return Err(StorageError::CorruptDatabase);
     }

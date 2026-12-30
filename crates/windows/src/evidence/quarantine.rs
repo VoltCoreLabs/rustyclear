@@ -30,6 +30,10 @@ const DEADLINE: Duration = Duration::from_secs(30);
 const CHUNK: usize = 64 * 1024;
 const QA_ENV: &str = "RUSTYCLEAR_QA_PROFILE";
 
+// Separate explicit BackupOnly review/effect capability; existing vault checks
+// above/below remain read-only and never enter it.
+pub(crate) mod copy;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Failure {
     Absent,

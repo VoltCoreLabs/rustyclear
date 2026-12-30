@@ -86,6 +86,25 @@ pub(super) fn read(
     Ok(lifecycle)
 }
 
+/// Dedicated backup-only copy uses the same canonical source-sample event
+/// inside its already validated actual receipt/outcome transaction.
+pub(super) fn record_backup_copy_source_in(
+    connection: &Connection,
+    id: QuarantineId,
+    source: &QuarantineFileSourceSample,
+    at: TimestampMs,
+) -> Result<(), StorageError> {
+    let event = FileEvent::SourceSample(source.clone());
+    sql(
+        "backup_file_source_event",
+        connection.execute(
+            "INSERT INTO quarantine_file_events(item_id,sequence,at,record) VALUES(?1,1,?2,?3)",
+            params![id.to_string(), at.get(), encode(&event)?],
+        ),
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod fixture {
     use super::*;

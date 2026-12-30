@@ -12,6 +12,7 @@ pub mod metadata;
 pub mod package_removal;
 pub mod portable;
 pub mod quarantine;
+pub mod quarantine_copy;
 mod query_clipboard;
 pub mod security;
 pub mod services;

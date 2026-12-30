@@ -11,6 +11,7 @@ use std::{
 };
 
 use crate::{
+    backup_copy::{BackupCompletion, BackupJob, BackupStamp},
     disk_analysis::{DiskCompletion, DiskJob, DiskStamp},
     evidence_scan::{
         EvidenceCommitCompletion, EvidenceCommitJob, EvidenceFailure, EvidencePhase,
@@ -42,6 +43,7 @@ pub(crate) enum EvidenceStorageJob {
     Rule(Box<RuleJob>),
     Provider(Box<ProviderJob>),
     Standard(Box<StandardJob>),
+    BackupCopy(Box<BackupJob>),
     Snapshots(Box<SnapshotJob>),
     Export(Box<ExportJob>),
     Disk(Box<DiskJob>),
@@ -53,6 +55,7 @@ enum EvidenceStorageKind {
     Rule(u64),
     Provider(ProviderStamp),
     Standard(StandardStamp),
+    BackupCopy(BackupStamp),
     Snapshots(SnapshotStamp),
     Export(ExportStamp),
     Disk(DiskStamp),
@@ -63,6 +66,7 @@ pub(crate) enum EvidenceStorageCompletion {
     Rule(Box<RuleCompletion>),
     Provider(Box<ProviderCompletion>),
     Standard(Box<StandardCompletion>),
+    BackupCopy(Box<BackupCompletion>),
     Snapshots(Box<SnapshotCompletion>),
     Export(Box<ExportCompletion>),
     Disk(Box<DiskCompletion>),
@@ -75,6 +79,7 @@ impl EvidenceStorageJob {
             Self::Rule(job) => EvidenceStorageKind::Rule(job.generation),
             Self::Provider(job) => EvidenceStorageKind::Provider(job.stamp),
             Self::Standard(job) => EvidenceStorageKind::Standard(job.stamp),
+            Self::BackupCopy(job) => EvidenceStorageKind::BackupCopy(job.stamp),
             Self::Snapshots(job) => EvidenceStorageKind::Snapshots(job.stamp),
             Self::Export(job) => EvidenceStorageKind::Export(job.stamp),
             Self::Disk(job) => EvidenceStorageKind::Disk(job.stamp),
@@ -126,6 +131,9 @@ impl EvidenceStorageJob {
             Self::Rule(job) => EvidenceStorageCompletion::Rule(Box::new(job.run(opened))),
             Self::Provider(job) => EvidenceStorageCompletion::Provider(Box::new(job.run(opened))),
             Self::Standard(job) => EvidenceStorageCompletion::Standard(Box::new(job.run(opened))),
+            Self::BackupCopy(job) => {
+                EvidenceStorageCompletion::BackupCopy(Box::new(job.run(opened)))
+            }
             Self::Snapshots(job) => EvidenceStorageCompletion::Snapshots(Box::new(job.run(opened))),
             Self::Export(job) => EvidenceStorageCompletion::Export(Box::new(job.run(opened))),
             Self::Disk(job) => EvidenceStorageCompletion::Disk(Box::new(job.run(opened))),
@@ -161,6 +169,9 @@ impl EvidenceStorageKind {
                     stamp,
                     result: Err(ProviderFailure::Unavailable),
                 }))
+            }
+            Self::BackupCopy(stamp) => {
+                EvidenceStorageCompletion::BackupCopy(Box::new(BackupCompletion::failed(stamp)))
             }
             Self::Standard(stamp) => {
                 EvidenceStorageCompletion::Standard(Box::new(StandardCompletion::failed(stamp)))

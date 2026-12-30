@@ -22,6 +22,11 @@ impl Store {
                 .transaction_with_behavior(TransactionBehavior::Immediate),
         )?;
         crate::review::reject_standard_plan(&txn, header.plan_id())?;
+        let plan = read_plan(&txn, header.plan_id(), header.plan_revision())?
+            .ok_or(StorageError::NotFound("plan"))?;
+        if plan.mode() == PlanMode::BackupOnly {
+            return Err(StorageError::Conflict("reserved backup-only operation"));
+        }
         begin_operation_in(&txn, header)?;
         sql("operation_commit", txn.commit())
     }

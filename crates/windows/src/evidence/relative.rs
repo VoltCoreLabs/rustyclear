@@ -88,6 +88,7 @@ enum Access {
     ShortcutRead,
     PortableHeaderRead,
     QuarantineRead,
+    BackupRead,      // exact selected, sealed BackupOnly source after durable intent
     StandardRead,    // exact prior selected standard uninstaller image only
     TrustModuleMeta, // fixed protected System32 WinTrust metadata only
     #[cfg(all(windows, test))]
@@ -153,6 +154,7 @@ fn open_native_checked(
             Access::ShortcutRead => 0x1, // FILE_READ_DATA on independently observed .lnk
             Access::PortableHeaderRead => 0x1, // exact separately consented EXE header
             Access::QuarantineRead => 0x1, // exact receipt-bound vault payload only
+            Access::BackupRead => 0x1,   // exact already qualified copy-only source
             Access::StandardRead => 0x1, // exact prior selected standard EXE only
             #[cfg(all(windows, test))]
             Access::FixtureRead => 0x1, // controlled synthetic test only
@@ -161,6 +163,7 @@ fn open_native_checked(
         Access::ShortcutRead
         | Access::PortableHeaderRead
         | Access::QuarantineRead
+        | Access::BackupRead
         | Access::StandardRead
         | Access::TrustModuleMeta => 0x1,
         #[cfg(all(windows, test))]
@@ -864,6 +867,7 @@ impl ShortcutContent {
     }
 }
 
+pub(super) mod backup;
 pub(super) mod report_export;
 
 #[cfg(all(windows, test))]

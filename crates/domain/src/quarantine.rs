@@ -5,6 +5,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+mod copy_attempt;
+pub use copy_attempt::*;
 mod file_lifecycle;
 pub use file_lifecycle::*;
 mod registry_lifecycle;

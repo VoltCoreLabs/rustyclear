@@ -606,6 +606,7 @@ fn standard_plan(
 }
 
 pub(crate) fn ensure_no_unresolved_standard(connection: &Connection) -> Result<(), StorageError> {
+    crate::quarantine::copy_attempt::ensure_no_unresolved_copy(connection)?;
     crate::packages::ensure_no_unresolved_package(connection)?;
     let unresolved:bool=sql("standard_unresolved_guard",connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM standard_uninstall_attempts a LEFT JOIN steps s ON s.operation_id=a.operation_id AND s.step_index=a.step_index WHERE a.observation IS NULL OR s.outcome IS NULL OR s.reconciliation<>0)",
@@ -634,6 +635,7 @@ pub(crate) fn reject_standard_operation(
     connection: &Connection,
     id: OperationId,
 ) -> Result<(), StorageError> {
+    crate::quarantine::copy_attempt::reject_copy_operation(connection, id)?;
     crate::packages::reject_package_operation(connection, id)?;
     let exists: bool = sql(
         "standard_operation_guard",
@@ -653,6 +655,7 @@ pub(crate) fn reject_standard_plan(
     connection: &Connection,
     id: PlanId,
 ) -> Result<(), StorageError> {
+    crate::quarantine::copy_attempt::reject_copy_plan(connection, id)?;
     crate::packages::reject_package_plan(connection, id)?;
     let exists:bool=sql("standard_plan_guard",connection.query_row("SELECT EXISTS(SELECT 1 FROM standard_uninstall_attempts a JOIN operations o ON o.id=a.operation_id WHERE o.plan_id=?1)",[id.to_string()],|r|r.get(0)))?;
     if exists {

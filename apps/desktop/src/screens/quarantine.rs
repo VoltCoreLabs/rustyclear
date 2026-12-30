@@ -46,7 +46,7 @@ use rustyclear_ui::{
 fn utc(time: TimestampMs) -> SharedString {
     format!("{} UTC", utc_label(time.get())).into()
 }
-fn retention(value: Retention) -> QuarantineRetention {
+pub(super) fn retention(value: Retention) -> QuarantineRetention {
     match value {
         Retention::Days7 => QuarantineRetention::Days7,
         Retention::Days14 => QuarantineRetention::Days14,
@@ -55,7 +55,7 @@ fn retention(value: Retention) -> QuarantineRetention {
         Retention::Forever => QuarantineRetention::Forever,
     }
 }
-fn quota(value: Quota) -> QuarantineQuota {
+pub(super) fn quota(value: Quota) -> QuarantineQuota {
     match value {
         Quota::MiB512 => QuarantineQuota::MiB512,
         Quota::GiB1 => QuarantineQuota::GiB1,
@@ -117,6 +117,9 @@ fn row_data(entry: &QuarantineListEntry) -> QuarantineRowData {
         },
         journal_unresolved: entry.journal_unresolved,
         restore_unresolved: entry.restore_unresolved,
+        copy_disposition: entry
+            .copy_disposition
+            .map(super::quarantine_copy::disposition),
         expected_bytes: record.manifest.expected_bytes,
         recorded_bytes: record.receipt.as_ref().map(|receipt| receipt.bytes),
         created_at: utc(record.manifest.created_at),
@@ -183,10 +186,10 @@ fn detail_data(detail: &QuarantineDetail) -> QuarantineDetailData {
         )
         .into(),
         application_provenance: application_name(&detail.entry.application_name).1,
-        // A C private registry fixture has no user-facing original locator.
-        // Legacy manifest metadata and file lifecycle records retain the
-        // previously approved historical, sanitized selected location.
-        original_location: if detail.registry_lifecycle.is_some() {
+        // A C private registry fixture and an E actual BackupOnly attempt
+        // withhold the original locator outside the explicit source consent.
+        // Legacy A/B historical sanitized selected locations stay unchanged.
+        original_location: if detail.registry_lifecycle.is_some() || detail.copy_attempt.is_some() {
             None
         } else {
             original_label(&record.manifest.original.location)
@@ -218,8 +221,15 @@ fn detail_data(detail: &QuarantineDetail) -> QuarantineDetailData {
             Restore::PartiallyCompleted => QuarantineRestoreResult::PartiallyCompleted,
             Restore::Failed => QuarantineRestoreResult::Failed,
         },
-        file_lifecycle: detail.file_lifecycle.as_ref().map(|lifecycle| {
-            QuarantineFileLifecycleData {
+        copy_attempt_recorded: detail.copy_attempt.is_some(),
+        // E uses the same durable source-sample storage as B, but is not
+        // B's isolated fixture. The dedicated attempt and receipt below
+        // describe the actual E lifecycle without an invented restore.
+        file_lifecycle: detail
+            .file_lifecycle
+            .as_ref()
+            .filter(|_| detail.copy_attempt.is_none())
+            .map(|lifecycle| QuarantineFileLifecycleData {
                 source_bytes: lifecycle.source.bytes,
                 source_observed_at: utc(lifecycle.source.observed_at),
                 source_recorded_at: utc(lifecycle.source_recorded_at),
@@ -247,8 +257,7 @@ fn detail_data(detail: &QuarantineDetail) -> QuarantineDetailData {
                         },
                     }
                 }),
-            }
-        }),
+            }),
         registry_lifecycle: detail.registry_lifecycle.as_ref().map(|lifecycle| {
             QuarantineRegistryLifecycleData {
                 source_value_type: lifecycle.source.value_type,
@@ -587,6 +596,24 @@ pub(crate) fn quarantine(desktop: &Desktop, palette: Palette, cx: &Context<Deskt
                     .zip(state.observation_mode)
                     .map(|(artifact, mode)| check_data(detail, mode, artifact, state.checked_at));
                 panel(palette).child(quarantine_detail_panel(&data,check.as_ref().map_or(QuarantineCheckState::NotRequested,QuarantineCheckState::Ready),palette))
+                    .when(detail.copy_attempt.is_some(), |this| this.child(TextStyle::Caption.apply(div().whitespace_normal().text_color(palette.color(ColorRole::TextSecondary)).child("Исходный путь этой записи BackupOnly не отображается вне согласования выбранного объекта."))))
+                    .when_some(detail.copy_attempt.as_ref(), |this, attempt| {
+                        let record=&detail.entry.record;
+                        let manifest=&record.manifest;
+                        let origin=&attempt.origin;
+                        if manifest.id==stamp.id && record.revision==stamp.revision
+                            && origin.manifest_id==manifest.id && origin.key==manifest.step
+                            && origin.plan_id==manifest.plan_id && origin.plan_revision==manifest.plan_revision
+                            && origin.target.application_id==manifest.application_id
+                            && origin.target.object_id==manifest.original.id
+                            && origin.expected_bytes==manifest.expected_bytes
+                            && origin.settings.retention==manifest.retention
+                            && manifest.kind==Payload::File
+                            && matches!(&manifest.scope,rustyclear_domain::ApplicationScope::User(_))
+                            && super::quarantine_copy::valid_attempt(attempt)
+                        { this.child(super::quarantine_copy::attempt_panel(attempt,palette)) }
+                        else { this.child(TextStyle::Caption.apply(div().whitespace_normal().text_color(palette.color(ColorRole::Warning)).child("Дополнительная запись копирования не согласована с текущим манифестом."))) }
+                    })
                     .child(div().flex().flex_wrap().gap(Spacing::S8.px())
                         .child(action("quarantine-inspect-review","Проверить наличие и метаданные копии",ButtonVariant::Secondary,native&&state.can_verify(stamp),&desktop.quarantine_inspect_focus,Command::QuarantineReviewVerify(generation,stamp,CopyCheckMode::InspectMetadata),ui))
                         .child(action("quarantine-verify-review","Проверить байты копии",ButtonVariant::Primary,native&&state.can_verify(stamp),&desktop.quarantine_verify_focus,Command::QuarantineReviewVerify(generation,stamp,CopyCheckMode::VerifyBytes),ui)))

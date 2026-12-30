@@ -355,7 +355,7 @@ impl HeldTree {
             windows,
         })
     }
-    /// F07 only: caller has separately verified the exact current primary's
+    /// F07/F06 BackupOnly exact review: caller has separately verified the current primary's
     /// literal locator and a prior accepted root/file witness. Reuse the
     /// existing classified source without adding scope or LIST rights, force
     /// exact component spelling for this specific preflight chain.
@@ -374,7 +374,7 @@ impl HeldTree {
         tree.exact_paths = true;
         Self::open_scoped_checked(tree, false, &mut checkpoint)
     }
-    /// Physical portion only. F07 independently repeats the same selected
+    /// Physical portion only. F07/F06 independently repeat the same selected
     /// registration/locator bytes and key stamps; do not re-read aliases or
     /// duplicate locator values here. No LIST or new physical path opens.
     pub(super) fn uninstall_preflight_current(
