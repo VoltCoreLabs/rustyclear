@@ -9,6 +9,7 @@ mod programs;
 mod quarantine;
 mod review;
 mod settings;
+mod snapshots;
 
 use gpui::{Div, div, prelude::*, px};
 use rustyclear_ui::{
@@ -25,6 +26,7 @@ pub(super) use portable::portable;
 pub(super) use programs::programs;
 pub(super) use quarantine::quarantine;
 pub(super) use settings::settings;
+pub(super) use snapshots::snapshots;
 
 fn page_layout() -> Div {
     div().flex().flex_col().gap(Spacing::S20.px())

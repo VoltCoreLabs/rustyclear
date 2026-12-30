@@ -6028,3 +6028,359 @@ fn separate_packages_migrate_bind_owner_retain_exact_instance_ids_and_reopen() {
             .is_empty()
     );
 }
+
+#[test]
+fn historical_own_snapshots_compare_actual_recorded_rows_and_keyset() {
+    use crate::{
+        DryRunRequest, EvidencePrepareRequest, InventoryCoverage, InventoryCoverageStatus,
+        InventoryObservationToken, InventorySource, PlanVersion, SnapshotCompareRequest,
+        SnapshotHistoryRequest, codec::encode,
+    };
+    use rusqlite::params;
+    use rustyclear_domain::*;
+    use std::sync::atomic::AtomicBool;
+
+    let dir = fixture();
+    let mut db = store(&dir).expect("isolated own snapshot fixture");
+    let owner = UserSid::new("S-1-5-21-99".into()).expect("synthetic owner");
+    let wide = |text: &str| WindowsText::new(text.encode_utf16().collect()).expect("fixture text");
+    let mut app = application();
+    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\SnapshotFixture");
+    app.scope = ApplicationScope::User(owner.clone());
+    app.identity = IdentityKey::Arp {
+        hive: RegistryHive::User(owner.clone()),
+        view: RegistryView::Shared,
+        key: key.clone(),
+    };
+    app.observed_at = time(1000);
+    let scan = uuid::Uuid::new_v4();
+    let coverage = vec![InventoryCoverage {
+        source: InventorySource::ArpCurrentUser,
+        status: InventoryCoverageStatus::Complete,
+        observed: 1,
+        emitted: 1,
+        skipped: 0,
+        issue_count: 0,
+    }];
+    let raw = encode(&app.identity).expect("exact fixture identity");
+    db.connection
+        .execute(
+            "INSERT INTO scans(id,observed_at,coverage,conflicts) VALUES(?1,1005,?2,0)",
+            params![scan.to_string(), encode(&coverage).expect("coverage")],
+        )
+        .expect("fixture inventory");
+    db.connection
+        .execute(
+            "INSERT INTO applications(id,record) VALUES(?1,?2)",
+            params![app.id.to_string(), encode(&app).expect("app")],
+        )
+        .expect("fixture app");
+    db.connection
+        .execute(
+            "INSERT INTO identities(identity,application_id) VALUES(?1,?2)",
+            params![&raw, app.id.to_string()],
+        )
+        .expect("fixture identity");
+    db.connection.execute("INSERT INTO sources(identity,source,application_id,last_scan,observed_at,msi_registration) VALUES(?1,3,?2,?3,1000,0)",params![&raw,app.id.to_string(),scan.to_string()]).expect("actual typed fixture source");
+    let mut review = DryRunRequest {
+        observation: InventoryObservationToken(scan),
+        application_id: app.id,
+        expected_identity: app.identity.clone(),
+        expected_scope: app.scope.clone(),
+        expected_observed_at: app.observed_at,
+        previous: None,
+    };
+    let sealed = db
+        .create_dry_run_plan_at(&review, time(1100))
+        .expect("sealed fixture review");
+    let version = PlanVersion {
+        id: sealed.plan.id(),
+        revision: sealed.plan.revision(),
+    };
+    review.previous = Some(version);
+    let root = wide(r"C:\Users\Fixture\AppData\Local\SnapshotFixture");
+    let prepare = EvidencePrepareRequest {
+        review,
+        version,
+        mode: EvidenceScanMode::Quick,
+        file_scope: EvidenceFileScope::InstallTreeOnly,
+        msi_scope: EvidenceMsiScope::NotRequested,
+        msi_selected: None,
+        msi_registry_scope: EvidenceMsiRegistryScope::NotRequested,
+        msi_service_scope: EvidenceMsiServiceScope::NotRequested,
+        executable_hint: None,
+        shortcut_hints: vec![],
+        shortcut_hints_limited: false,
+        declared_install_location: Some(root.clone()),
+        competing_roots: vec![],
+    };
+    // Actual metadata commits; no real user path or registry is queried. The
+    // marker timestamps and sizes are synthetic, not a file-change assertion.
+    let commit = |db: &mut Store, index: u32| {
+        let at = time(1101 + i64::from(index) * 3);
+        let anchor = db
+            .prepare_evidence_scan_at(&prepare, at)
+            .expect("fixture graph anchor");
+        let bytes = if index == 0 { 10 } else { 20 };
+        let file = |path: WindowsText, file_id: u8, directory: bool| {
+            let mut facts = vec![
+                EvidenceFactReason::DeclaredInstallRoot.fact(at),
+                EvidenceFactReason::PhysicalFileId.fact(at),
+                EvidenceFactReason::UnverifiedProtection.fact(at),
+                EvidenceFactReason::UnverifiedOwnership.fact(at),
+            ];
+            if directory {
+                facts.push(EvidenceFactReason::DirectoryContext.fact(at));
+            }
+            let logical = (!directory).then_some(bytes);
+            EvidenceGraphRow {
+                candidate: Candidate {
+                    id: CandidateId::new(),
+                    object: ObjectRef {
+                        id: ObjectId::new(),
+                        location: ObjectLocation::File {
+                            path,
+                            identity: Some(FileIdentity {
+                                volume_serial: 1,
+                                file_id: [file_id; 16],
+                            }),
+                            owner_sid: Some(owner.clone()),
+                        },
+                        snapshot: ObjectSnapshot {
+                            observed_at: at,
+                            logical_bytes: logical,
+                            allocated_bytes: (!directory).then_some(4096),
+                            content_sha256: None,
+                        },
+                    },
+                    evidence: facts,
+                    confidence: Confidence::new(if directory { 59 } else { 72 }).expect("score"),
+                    ownership: Ownership::Unknown,
+                    protection: Protection::Unknown,
+                    category: DataCategory::Unknown,
+                    size_bytes: logical,
+                    restore: RestoreCapability::Unknown,
+                },
+                kind: if directory {
+                    EvidenceObjectKind::Directory
+                } else {
+                    EvidenceObjectKind::File
+                },
+                source: EvidenceSourceKind::InstallTree,
+                link_count: Some(1),
+                owners: vec![EvidenceOwnerEdge {
+                    application_id: app.id,
+                    relationship: EvidenceRelationship::Inferred,
+                }],
+                origins: vec![EvidenceOrigin::InstallTree],
+                registry_proof: None,
+                value_read: None,
+                file_origin: Some(EvidenceFileOrigin::StandardInstallRoot),
+                shortcut_proof: None,
+            }
+        };
+        let registry = |location: ObjectLocation, kind: EvidenceObjectKind, size: Option<u64>| {
+            EvidenceGraphRow {
+                candidate: Candidate {
+                    id: CandidateId::new(),
+                    object: ObjectRef {
+                        id: ObjectId::new(),
+                        location,
+                        snapshot: ObjectSnapshot {
+                            observed_at: at,
+                            logical_bytes: size,
+                            allocated_bytes: None,
+                            content_sha256: None,
+                        },
+                    },
+                    evidence: vec![
+                        EvidenceFactReason::ExactRegistration.fact(at),
+                        EvidenceFactReason::UnverifiedProtection.fact(at),
+                        EvidenceFactReason::UnverifiedOwnership.fact(at),
+                    ],
+                    confidence: Confidence::new(82).expect("score"),
+                    ownership: Ownership::Unknown,
+                    protection: Protection::Unknown,
+                    category: DataCategory::Unknown,
+                    size_bytes: size,
+                    restore: RestoreCapability::Unknown,
+                },
+                kind,
+                source: EvidenceSourceKind::Registration,
+                link_count: None,
+                owners: vec![EvidenceOwnerEdge {
+                    application_id: app.id,
+                    relationship: EvidenceRelationship::Declared,
+                }],
+                origins: vec![EvidenceOrigin::ExactRegistration],
+                registry_proof: Some(RegistryLinkProof::SelectedRegistration),
+                value_read: (kind == EvidenceObjectKind::RegistryValue)
+                    .then_some(EvidenceValueRead::MetadataOnly),
+                file_origin: None,
+                shortcut_proof: None,
+            }
+        };
+        let root_row = file(root.clone(), 1, true);
+        let object = file(
+            wide(r"C:\Users\Fixture\AppData\Local\SnapshotFixture\fixture.bin"),
+            2,
+            false,
+        );
+        let registry_key = registry(
+            ObjectLocation::RegistryKey {
+                hive: RegistryHive::User(owner.clone()),
+                view: RegistryView::Shared,
+                key: key.clone(),
+            },
+            EvidenceObjectKind::RegistryKey,
+            None,
+        );
+        let registry_value = registry(
+            ObjectLocation::RegistryValue {
+                hive: RegistryHive::User(owner.clone()),
+                view: RegistryView::Shared,
+                key: key.clone(),
+                value: RegistryValueName::Named(wide("SnapshotValue")),
+                value_type: if index == 0 { 3 } else { 4 },
+            },
+            EvidenceObjectKind::RegistryValue,
+            Some(bytes),
+        );
+        let result = EvidenceScanResult {
+            msi_service_scope: EvidenceMsiServiceScope::NotRequested,
+            msi_services: None,
+            msi_registry_scope: EvidenceMsiRegistryScope::NotRequested,
+            msi_registry: None,
+            msi_scope: EvidenceMsiScope::NotRequested,
+            msi: None,
+            id: anchor.id(),
+            application_id: app.id,
+            mode: EvidenceScanMode::Quick,
+            file_scope: EvidenceFileScope::InstallTreeOnly,
+            started_at: at,
+            finished_at: time(at.get() + 1),
+            coverage: [
+                EvidenceSourceKind::InstallTree,
+                EvidenceSourceKind::Registration,
+            ]
+            .into_iter()
+            .map(|source| EvidenceCoverage {
+                source,
+                status: EvidenceCoverageStatus::Complete,
+                observed: 2,
+                emitted: 2,
+                skipped: 0,
+                issues: 0,
+            })
+            .collect(),
+            origin_coverage: [
+                EvidenceOrigin::InstallTree,
+                EvidenceOrigin::ExactRegistration,
+            ]
+            .into_iter()
+            .map(|origin| EvidenceOriginCoverage {
+                origin,
+                status: EvidenceCoverageStatus::Complete,
+                reason: EvidenceOriginReason::Completed,
+                observed: 2,
+                emitted: 2,
+                skipped: 0,
+                issues: 0,
+                raw_value_reads: 0,
+                raw_bytes_read: 0,
+            })
+            .collect(),
+            file_origin_coverage: vec![EvidenceFileOriginCoverage {
+                origin: EvidenceFileOrigin::StandardInstallRoot,
+                status: EvidenceCoverageStatus::Complete,
+                reason: EvidenceOriginReason::Completed,
+                observed: 2,
+                emitted: 2,
+                skipped: 0,
+                issues: 0,
+                link_reads: 0,
+                link_bytes_read: 0,
+            }],
+            rows: vec![root_row, object, registry_key, registry_value],
+        };
+        db.commit_evidence_scan_at(&anchor, &result, time(at.get() + 2))
+            .expect("actual synthetic metadata graph")
+    };
+    let a_id = commit(&mut db, 0);
+    let b_id = commit(&mut db, 1);
+    for index in 2..101 {
+        commit(&mut db, index);
+    }
+    let cancel = AtomicBool::new(false);
+    let request = SnapshotHistoryRequest {
+        application_id: app.id,
+        cursor: None,
+    };
+    let first = db
+        .snapshot_history_for_test(&request, &owner, &cancel)
+        .expect("bounded first history page");
+    assert_eq!(first.examined, 100);
+    assert_eq!(first.entries.len(), 100);
+    let b = *first
+        .entries
+        .iter()
+        .find(|row| row.id == b_id)
+        .expect("actual B choice");
+    let next = SnapshotHistoryRequest {
+        application_id: app.id,
+        cursor: first.next,
+    };
+    let second = db
+        .snapshot_history_for_test(&next, &owner, &cancel)
+        .expect("actual examined keyset continuation");
+    assert_eq!(second.examined, 1);
+    assert!(second.next.is_none());
+    assert_eq!(second.entries[0].id, a_id);
+    let a = second.entries[0];
+    commit(&mut db, 101);
+    assert!(matches!(
+        db.snapshot_history_for_test(&next, &owner, &cancel),
+        Err(StorageError::SnapshotChanged)
+    ));
+    // An append changes the list stamp, not the two explicitly selected
+    // immutable historical observations.
+    let pair = SnapshotCompareRequest {
+        application_id: app.id,
+        a,
+        b,
+    };
+    let report = db
+        .compare_snapshots_for_test(&pair, &owner, &cancel)
+        .expect("actual same-owner two-graph comparison");
+    assert_eq!((report.a, report.b), (a, b));
+    assert_eq!(
+        report.file_comparability,
+        SnapshotFileComparability::SameRecordedRoot
+    );
+    assert_eq!(report.counts.same_recorded_metadata, 2);
+    assert_eq!(report.counts.different_recorded_metadata, 2);
+    assert_eq!(report.entries.len(), 4);
+    assert_eq!(report.counts.only_a + report.counts.only_b, 0);
+    assert!(matches!(
+        db.compare_snapshots_for_test(&SnapshotCompareRequest { b: a, ..pair }, &owner, &cancel),
+        Err(StorageError::SnapshotIncompatible(
+            SnapshotIncompatibility::SameSnapshot
+        ))
+    ));
+    let foreign = UserSid::new("S-1-5-21-100".into()).expect("other synthetic owner");
+    assert!(matches!(
+        db.compare_snapshots_for_test(&pair, &foreign, &cancel),
+        Err(StorageError::SnapshotScopeUnavailable)
+    ));
+    assert!(matches!(
+        db.compare_snapshots_for_test(&pair, &owner, &AtomicBool::new(true)),
+        Err(StorageError::SnapshotCancelled)
+    ));
+    assert!(db.snapshot().expect("history only").history.is_empty());
+    drop(db);
+    let db = store(&dir).expect("reopen same historical metadata");
+    let reopened = db
+        .compare_snapshots_for_test(&pair, &owner, &cancel)
+        .expect("immutable local report after reopen");
+    assert_eq!(reopened.counts, report.counts);
+}

@@ -60,6 +60,12 @@ const PORTABLE: Item = Item::new(
     IconName::Portable,
     Some(Page::Portable),
 );
+const SNAPSHOTS: Item = Item::new(
+    "snapshots",
+    "Снимки",
+    IconName::Snapshots,
+    Some(Page::Snapshots),
+);
 const QUARANTINE: Item = Item::new(
     "quarantine",
     "Карантин",
@@ -111,7 +117,7 @@ const GROUPS: &[(SidebarGroup, &[Item])] = &[
         SidebarGroup::Tools,
         &[
             Item::new("monitoring", "Мониторинг", IconName::Monitoring, None),
-            Item::new("snapshots", "Снимки", IconName::Snapshots, None),
+            SNAPSHOTS,
             QUARANTINE,
             HISTORY,
         ],
@@ -141,6 +147,7 @@ pub(super) fn render(
             .child(active_row(PROGRAMS, desktop, palette, true, cx))
             .child(active_row(PACKAGES, desktop, palette, true, cx))
             .child(active_row(PORTABLE, desktop, palette, true, cx))
+            .child(active_row(SNAPSHOTS, desktop, palette, true, cx))
             .child(active_row(QUARANTINE, desktop, palette, true, cx))
             .child(active_row(HISTORY, desktop, palette, true, cx))
     } else {
@@ -231,6 +238,7 @@ fn active_row(
         Some(Page::Programs) => (Page::Programs, &desktop.programs_focus),
         Some(Page::Packages) => (Page::Packages, &desktop.packages_focus),
         Some(Page::Portable) => (Page::Portable, &desktop.portable_focus),
+        Some(Page::Snapshots) => (Page::Snapshots, &desktop.snapshot_focus),
         Some(Page::Quarantine) => (Page::Quarantine, &desktop.quarantine_focus),
         Some(Page::History) => (Page::History, &desktop.history_focus),
         Some(Page::Settings) => (Page::Settings, &desktop.settings_focus),
