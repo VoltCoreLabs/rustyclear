@@ -1,4 +1,5 @@
 mod disk_flow;
+mod export_flow;
 mod packages_flow;
 mod portable_flow;
 mod provider_flow;
@@ -124,6 +125,16 @@ pub(super) enum Command {
     ServiceBack(u64),
     ServiceCancel(u64),
     OpenSnapshots(crate::snapshots::SnapshotAppKey),
+    ExportPrepare(
+        u64,
+        rustyclear_domain::EvidenceScanId,
+        rustyclear_domain::EvidenceScanId,
+    ),
+    ExportChoose(u64),
+    ExportSave(u64),
+    ExportBack(u64),
+    ExportCancel(u64),
+    ExportAcknowledge(u64),
     SnapshotRefresh(u64),
     SnapshotMove(u64, bool),
     SnapshotChoose(
@@ -360,6 +371,13 @@ pub(super) struct Desktop {
     search_palette: Palette,
     inspector_overlay: bool,
     pub programs_focus: FocusHandle,
+    pub snapshot_export: crate::snapshot_export::ExportView,
+    pub export_open_focus: FocusHandle,
+    pub export_back_focus: FocusHandle,
+    pub export_choose_focus: FocusHandle,
+    pub export_save_focus: FocusHandle,
+    pub export_cancel_focus: FocusHandle,
+    pub export_ack_focus: FocusHandle,
     pub disk: crate::disk_analysis::DiskState,
     pub disk_focus: FocusHandle,
     pub disk_open_focus: FocusHandle,
@@ -698,6 +716,13 @@ impl Desktop {
             inspector_overlay: window.viewport_size().width
                 < gpui::px(rustyclear_ui::theme::geometry::INSPECTOR_OVERLAY_THRESHOLD),
             programs_focus: cx.focus_handle().tab_index(-5).tab_stop(true),
+            snapshot_export: crate::snapshot_export::ExportView::default(),
+            export_open_focus: cx.focus_handle().tab_index(6).tab_stop(true),
+            export_back_focus: cx.focus_handle().tab_index(5).tab_stop(true),
+            export_choose_focus: cx.focus_handle().tab_index(6).tab_stop(true),
+            export_save_focus: cx.focus_handle().tab_index(7).tab_stop(true),
+            export_cancel_focus: cx.focus_handle().tab_index(30).tab_stop(true),
+            export_ack_focus: cx.focus_handle().tab_index(30).tab_stop(true),
             disk: crate::disk_analysis::DiskState::default(),
             disk_focus: cx.focus_handle().tab_index(-4).tab_stop(true),
             disk_open_focus: cx.focus_handle().tab_index(19).tab_stop(true),
@@ -842,6 +867,21 @@ impl Desktop {
                 return true;
             };
             view.update(cx, |this, cx| {
+                // A possible accepted local export create cannot be hidden by
+                // the preferences five-second fallback. Wait for the factual
+                // outcome, then require its explicit acknowledgement.
+                if this.snapshot_export.writing() {
+                    this.snapshot_export.leave();
+                    this.closing_since = None;
+                    cx.notify();
+                    return false;
+                }
+                if this.snapshot_export.receipt.is_some() {
+                    this.closing_since = None;
+                    cx.notify();
+                    return false;
+                }
+                this.snapshot_export.leave();
                 this.services.leave();
                 this.standard.close();
                 this.disk.leave();
@@ -920,6 +960,7 @@ impl Desktop {
         let snapshot_target = (page == Page::Snapshots)
             .then(|| self.snapshot_route_target())
             .flatten();
+        self.snapshot_export.leave();
         self.disk.leave();
         self.services.leave();
         self.services_search.update(cx, |input, cx| input.clear(cx));
@@ -984,6 +1025,34 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Export drain and acknowledgement are independent of active route.
+        match command {
+            Command::ExportCancel(generation) => {
+                self.export_cancel(generation, window, cx);
+                return;
+            }
+            Command::ExportAcknowledge(generation) => {
+                self.export_ack(generation, window, cx);
+                return;
+            }
+            _ => {}
+        }
+        if self.snapshot_export.visible()
+            && !matches!(
+                command,
+                Command::Open(_)
+                    | Command::SetTheme(_)
+                    | Command::SetSidebarPreference(_)
+                    | Command::ToggleSidebarCompact
+                    | Command::ToggleSidebarGroup(_)
+                    | Command::RetryShellSave
+                    | Command::ExportChoose(_)
+                    | Command::ExportSave(_)
+                    | Command::ExportBack(_)
+            )
+        {
+            return;
+        }
         if self.page == Page::Packages
             && !matches!(
                 command,
@@ -1071,6 +1140,10 @@ impl Desktop {
                     | Command::SnapshotFilter(_, _)
                     | Command::SnapshotBack(_)
                     | Command::SnapshotCancel(_)
+                    | Command::ExportPrepare(_, _, _)
+                    | Command::ExportChoose(_)
+                    | Command::ExportSave(_)
+                    | Command::ExportBack(_)
             )
         {
             return;
@@ -1280,6 +1353,13 @@ impl Desktop {
         }
         match command {
             Command::Open(page) => self.open_page(page, None, window, cx),
+            Command::ExportPrepare(generation, a, b) => {
+                self.export_prepare(generation, a, b, window, cx)
+            }
+            Command::ExportChoose(generation) => self.export_choose(generation, window, cx),
+            Command::ExportSave(generation) => self.export_save(generation, window, cx),
+            Command::ExportBack(generation) => self.export_back(generation, window, cx),
+            Command::ExportCancel(_) | Command::ExportAcknowledge(_) => {}
             Command::OpenDisk(key) => {
                 if self.page == Page::Programs
                     && self.disk_route_target().is_some_and(|app| app.key == key)
@@ -3290,6 +3370,9 @@ impl Desktop {
             EvidenceStorageCompletion::Provider(completion) => self.accept_provider(*completion),
             EvidenceStorageCompletion::Standard(completion) => self.accept_standard(*completion),
             EvidenceStorageCompletion::Snapshots(completion) => self.accept_snapshot(*completion),
+            EvidenceStorageCompletion::Export(completion) => {
+                self.accept_export(*completion, window, cx)
+            }
             EvidenceStorageCompletion::Disk(completion) => self.accept_disk(*completion),
             EvidenceStorageCompletion::Rule(completion) => {
                 self.rules.accept(*completion);
@@ -3508,6 +3591,8 @@ impl Desktop {
                         this.storage.polling = false;
                     }
                     if this.closing_since.is_some()
+                        && !this.snapshot_export.writing()
+                        && this.snapshot_export.receipt.is_none()
                         && !this.shell_unconfirmed()
                         && !this.storage.saving()
                         && !this.storage.layout_saving()
@@ -3815,6 +3900,7 @@ impl Desktop {
         if self.page == Page::Snapshots {
             self.snapshot_current();
         }
+        self.validate_snapshot_export();
         if self.page == Page::Disk {
             self.disk_current();
         }
@@ -4246,6 +4332,7 @@ impl Render for Desktop {
             self.services_search
                 .update(cx, |search, cx| search.set_palette(palette, cx));
         }
+        self.validate_snapshot_export();
         views::render(self, window, cx)
     }
 }

@@ -72,6 +72,24 @@ pub(crate) fn package_family_base_unverified(
 ) -> Result<(PathBuf, PathBuf), DataPathError> {
     native::quarantine_base_unverified(checkpoint)
 }
+/// Only these two fixed current-user destinations may be considered by the
+/// separate redacted report writer. No directory verification or creation.
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SnapshotExportFolder {
+    Documents,
+    Downloads,
+}
+#[cfg(windows)]
+pub(crate) fn snapshot_export_profile_unverified() -> Result<PathBuf, DataPathError> {
+    native::snapshot_export_profile_unverified()
+}
+#[cfg(windows)]
+pub(crate) fn snapshot_export_folder_unverified(
+    folder: SnapshotExportFolder,
+) -> Result<PathBuf, DataPathError> {
+    native::snapshot_export_folder_unverified(folder)
+}
 /// Fixed portable exclusion/own-profile roots from Known Folder metadata only.
 /// No directory creation, existence probe or remote/redirected folder traversal.
 #[cfg(windows)]
@@ -186,6 +204,18 @@ mod native {
             return Err(DataPathError::InvalidResponse);
         }
         Ok((profile, local))
+    }
+    pub(super) fn snapshot_export_profile_unverified() -> Result<PathBuf, DataPathError> {
+        unverified_path(&FOLDERID_Profile)
+    }
+    pub(super) fn snapshot_export_folder_unverified(
+        folder: super::SnapshotExportFolder,
+    ) -> Result<PathBuf, DataPathError> {
+        use super::SnapshotExportFolder;
+        unverified_path(match folder {
+            SnapshotExportFolder::Documents => &FOLDERID_Documents,
+            SnapshotExportFolder::Downloads => &FOLDERID_Downloads,
+        })
     }
     pub(super) fn program_files_x64_unverified() -> Result<PathBuf, DataPathError> {
         unverified_path(&FOLDERID_ProgramFilesX64)

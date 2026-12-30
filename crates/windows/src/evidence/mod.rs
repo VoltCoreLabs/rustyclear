@@ -28,6 +28,9 @@ mod relative;
 mod scope;
 #[cfg(windows)]
 mod shortcuts;
+// Separate explicit redacted report output; never called by selected scanning.
+#[cfg(windows)]
+pub(crate) mod snapshot_export;
 #[cfg(windows)]
 pub(crate) mod uninstall;
 

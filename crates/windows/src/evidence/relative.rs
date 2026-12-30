@@ -2,8 +2,10 @@
 //! opens. Metadata by default; only private exact consented .lnk proof and
 //! Portable EXE header and fixed receipt-bound vault capabilities read bounded
 //! data, never unrelated content.
-//! No create, overwrite,
-//! delete, write, execute, DOS descendant fallback or raw persistence. Directory
+//! Existing-only helpers below never create, overwrite, delete, write or
+//! execute. The separate report_export child is dedicated to a single
+//! explicitly chosen new redacted output; it never handles scan sources. No
+//! DOS descendant fallback or raw persistence. Directory
 //! list access follows observed type/identity. Known recall/offline flags are
 //! rejected; this is not an absolute guarantee against filesystem virtualization.
 use crate::{
@@ -29,7 +31,8 @@ use windows::Win32::{
 };
 
 // Documented ABI from Microsoft winternl.h: counted UTF-16 UNICODE_STRING,
-// OBJECT_ATTRIBUTES and IO_STATUS_BLOCK. Only FILE_OPEN is ever passed.
+// OBJECT_ATTRIBUTES and IO_STATUS_BLOCK. Existing-only helpers pass FILE_OPEN;
+// dedicated report-export / controlled test children have separate exact creation.
 #[repr(C)]
 struct UnicodeString {
     length: u16,
@@ -860,6 +863,8 @@ impl ShortcutContent {
         Some(bytes)
     }
 }
+
+pub(super) mod report_export;
 
 #[cfg(all(windows, test))]
 mod quarantine_fixture;
