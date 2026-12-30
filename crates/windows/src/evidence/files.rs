@@ -300,22 +300,29 @@ impl HeldTree {
         list_root: bool,
         scan: &mut Scan<'_, F>,
     ) -> Option<Self> {
-        if !tree.mappings_still_current(|| scan.checkpoint()) {
+        Self::open_scoped_checked(tree, list_root, &mut || scan.checkpoint())
+    }
+    fn open_scoped_checked<C: FnMut() -> bool>(
+        tree: TreeScope,
+        list_root: bool,
+        checkpoint: &mut C,
+    ) -> Option<Self> {
+        if !tree.mappings_still_current(&mut *checkpoint) {
             return None;
         }
         // Preserve ordinary F05 path qualification; explicitly expanded C2
         // uses exact component spelling for its complete source chain.
-        let open = |path: &std::path::Path, list: bool, scan: &mut Scan<'_, F>| {
+        let open = |path: &std::path::Path, list: bool, checkpoint: &mut C| {
             if tree.exact_paths {
-                relative::chain_exact(path, list, || scan.checkpoint())
+                relative::chain_exact(path, list, checkpoint)
             } else {
-                relative::chain(path, list, || scan.checkpoint())
+                relative::chain(path, list, checkpoint)
             }
         };
-        let base = open(&tree.base, false, scan)?;
+        let base = open(&tree.base, false, checkpoint)?;
         let base_id = relative::id(base.last()?);
         let profile = if let Some(path) = &tree.profile {
-            let chain = open(path, false, scan)?;
+            let chain = open(path, false, checkpoint)?;
             if !ancestor(&base, relative::id(chain.last()?)) {
                 return None;
             }
@@ -323,17 +330,17 @@ impl HeldTree {
         } else {
             None
         };
-        let windows = open(&tree.windows, false, scan)?;
+        let windows = open(&tree.windows, false, checkpoint)?;
         let windows_id = relative::id(windows.last()?);
         if tree.origin == FileOrigin::SelectedProgramDataRoot
             && relative::id(base.first()?) != relative::id(windows.first()?)
         {
             return None;
         }
-        if !tree.mappings_still_current(|| scan.checkpoint()) {
+        if !tree.mappings_still_current(&mut *checkpoint) {
             return None;
         }
-        let root = open(&tree.root, list_root, scan)?;
+        let root = open(&tree.root, list_root, checkpoint)?;
         if !ancestor(&root, base_id)
             || root.iter().any(|entry| relative::id(entry) == windows_id)
             || (tree.exact_paths && relative::recheck(root.last()?, true)?.attributes & 4 != 0)
@@ -347,6 +354,52 @@ impl HeldTree {
             profile,
             windows,
         })
+    }
+    /// F07 only: caller has separately verified the exact current primary's
+    /// literal locator and a prior accepted root/file witness. Reuse the
+    /// existing classified source without adding scope or LIST rights, force
+    /// exact component spelling for this specific preflight chain.
+    pub(super) fn open_uninstall_preflight(
+        request: &EvidenceScanScope,
+        expected_origin: FileOrigin,
+        mut checkpoint: impl FnMut() -> bool,
+    ) -> Option<Self> {
+        if !checkpoint() {
+            return None;
+        }
+        let mut tree = scope::tree(request, &mut checkpoint)?;
+        if tree.origin != expected_origin {
+            return None;
+        }
+        tree.exact_paths = true;
+        Self::open_scoped_checked(tree, false, &mut checkpoint)
+    }
+    /// Physical portion only. F07 independently repeats the same selected
+    /// registration/locator bytes and key stamps; do not re-read aliases or
+    /// duplicate locator values here. No LIST or new physical path opens.
+    pub(super) fn uninstall_preflight_current(
+        &self,
+        request: &EvidenceScanScope,
+        mut checkpoint: impl FnMut() -> bool,
+    ) -> bool {
+        fn current(chain: &[HeldPath], checkpoint: &mut impl FnMut() -> bool) -> bool {
+            chain
+                .iter()
+                .all(|entry| checkpoint() && relative::recheck(entry, true).is_some())
+        }
+        checkpoint()
+            && self.tree.mappings_still_current(&mut checkpoint)
+            && current(&self.root, &mut checkpoint)
+            && current(&self.base, &mut checkpoint)
+            && current(&self.windows, &mut checkpoint)
+            && self
+                .profile
+                .as_ref()
+                .is_none_or(|chain| current(chain, &mut checkpoint))
+            && self
+                .tree
+                .selected_base_still_current(request, &mut checkpoint)
+            && checkpoint()
     }
     pub(super) fn profile_identity(&self) -> Option<FileIdentity> {
         self.profile.as_ref()?.last().map(relative::id)

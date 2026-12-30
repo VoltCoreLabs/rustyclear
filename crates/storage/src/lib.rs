@@ -51,8 +51,9 @@ pub use review::{
     DRY_RUN_REVIEW_WINDOW_MS, DryRunRequest, EvidencePrepareRequest, EvidenceScanAnchor,
     EvidenceScanHeader, EvidenceScanPage, PlanVersion, ReviewSeal, RuleActivationRequest,
     RuleAuthorRequest, RuleCatalog, RuleChange, RuleChangeKind, RuleDetail, RuleDraft,
-    RuleSaveMode, RuleSummary, StoredDryRun, evidence_app_paths_key, evidence_path_contains,
-    evidence_same_declared_path,
+    RuleSaveMode, RuleSummary, StoredDryRun, UninstallPreflightAnchor, UninstallPreflightReport,
+    UninstallPreflightTarget, UninstallProviderRequest, UninstallProviderRequestScope,
+    evidence_app_paths_key, evidence_path_contains, evidence_same_declared_path,
 };
 
 pub struct Store {

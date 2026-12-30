@@ -18,6 +18,7 @@ mod plan;
 mod portable;
 mod quarantine;
 mod rules;
+mod uninstall;
 mod window_geometry;
 mod windows_text;
 
@@ -39,6 +40,7 @@ pub use plan::*;
 pub use portable::*;
 pub use quarantine::*;
 pub use rules::*;
+pub use uninstall::*;
 pub use window_geometry::WindowGeometry;
 pub use windows_text::*;
 

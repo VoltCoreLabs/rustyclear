@@ -17,6 +17,7 @@ pub mod local_rules;
 pub mod navigation;
 pub mod packages;
 pub mod plan_review;
+pub use plan_review::uninstall_preflight;
 pub mod portable_catalog;
 pub mod programs;
 pub mod quarantine;

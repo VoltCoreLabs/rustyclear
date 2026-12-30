@@ -1,5 +1,6 @@
 mod packages_flow;
 mod portable_flow;
+mod provider_flow;
 mod quarantine_flow;
 use std::time::{Duration, Instant};
 
@@ -163,6 +164,10 @@ pub(super) enum Command {
     CycleSort,
     StartReview,
     RecheckReview,
+    OpenProvider(u64, rustyclear_storage::UninstallPreflightTarget),
+    StartProvider(u64, u64, rustyclear_storage::UninstallPreflightTarget),
+    BackProvider(u64, u64),
+    CancelProvider(u64, u64),
     CloseReview,
     ToggleColumn(ProgramColumn),
     ToggleDensity,
@@ -295,6 +300,10 @@ pub(super) struct Desktop {
     pub review_open_focus: FocusHandle,
     pub review_back_focus: FocusHandle,
     pub review_recheck_focus: FocusHandle,
+    pub provider_open_focus: FocusHandle,
+    pub provider_back_focus: FocusHandle,
+    pub provider_start_focus: FocusHandle,
+    pub provider_cancel_focus: FocusHandle,
     pub columns_focus: FocusHandle,
     pub column_focus: [FocusHandle; 6],
     pub density_focus: FocusHandle,
@@ -572,6 +581,10 @@ impl Desktop {
             review_open_focus: cx.focus_handle().tab_index(17).tab_stop(true),
             review_back_focus: cx.focus_handle().tab_index(5).tab_stop(true),
             review_recheck_focus: cx.focus_handle().tab_index(6).tab_stop(true),
+            provider_open_focus: cx.focus_handle().tab_index(8).tab_stop(true),
+            provider_back_focus: cx.focus_handle().tab_index(5).tab_stop(true),
+            provider_start_focus: cx.focus_handle().tab_index(6).tab_stop(true),
+            provider_cancel_focus: cx.focus_handle().tab_index(6).tab_stop(true),
             columns_focus: cx.focus_handle().tab_index(18).tab_stop(true),
             column_focus: std::array::from_fn(|i| {
                 cx.focus_handle().tab_index(19 + i as isize).tab_stop(true)
@@ -946,6 +959,26 @@ impl Desktop {
         {
             return;
         }
+        if self
+            .review
+            .active
+            .as_ref()
+            .is_some_and(|session| session.provider.visible())
+            && !matches!(
+                command,
+                Command::Open(_)
+                    | Command::SetTheme(_)
+                    | Command::SetSidebarPreference(_)
+                    | Command::ToggleSidebarCompact
+                    | Command::ToggleSidebarGroup(_)
+                    | Command::RetryShellSave
+                    | Command::BackProvider(_, _)
+                    | Command::CancelProvider(_, _)
+                    | Command::StartProvider(_, _, _)
+            )
+        {
+            return;
+        }
         // A selected evidence screen is independent of underlying program
         // table/review actions. Hidden/stale controls cannot launch a scan,
         // open a path, re-plan or adjust object selection for mutation.
@@ -1082,6 +1115,18 @@ impl Desktop {
             }
             Command::StartReview => self.start_review(false, window, cx),
             Command::RecheckReview => self.start_review(true, window, cx),
+            Command::OpenProvider(sequence, target) => {
+                self.open_provider(sequence, target, window, cx)
+            }
+            Command::StartProvider(sequence, generation, target) => {
+                self.start_provider(sequence, generation, target, window, cx)
+            }
+            Command::BackProvider(sequence, generation) => {
+                self.back_provider(sequence, generation, window, cx)
+            }
+            Command::CancelProvider(sequence, generation) => {
+                self.cancel_provider(sequence, generation, window, cx)
+            }
             Command::CloseReview => self.close_review(window, cx),
             Command::ToggleColumn(c) => self.toggle_column(c, window, cx),
             Command::ToggleDensity => self.toggle_density(window, cx),
@@ -1183,6 +1228,7 @@ impl Desktop {
             Command::ResetEvidence(generation) => self.reset_evidence(generation, window, cx),
             Command::BackEvidence(generation) => {
                 if self.evidence.generation() == generation && self.evidence.active.is_some() {
+                    self.capture_provider_graph();
                     self.rules.leave();
                     self.evidence.leave();
                     if self.evidence_binding().is_some() {
@@ -2307,7 +2353,14 @@ impl Desktop {
     }
 
     fn open_evidence(&mut self, sequence: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.evidence.active.is_some() || !window.is_window_active() {
+        if self.evidence.active.is_some()
+            || self
+                .review
+                .active
+                .as_ref()
+                .is_some_and(|s| s.provider.busy())
+            || !window.is_window_active()
+        {
             return;
         }
         let Some(binding) = self
@@ -2326,6 +2379,9 @@ impl Desktop {
         ) else {
             return;
         };
+        if let Some(review) = self.review.active.as_mut() {
+            review.provider.invalidate();
+        }
         self.evidence.enter(binding, scope);
         window.focus(&self.evidence_back_focus);
         cx.notify();
@@ -2822,6 +2878,7 @@ impl Desktop {
             EvidenceStorageCompletion::Commit(completion) => {
                 self.evidence.accept_commit(*completion);
             }
+            EvidenceStorageCompletion::Provider(completion) => self.accept_provider(*completion),
             EvidenceStorageCompletion::Rule(completion) => {
                 self.rules.accept(*completion);
                 if self.rules.active.as_ref().is_some_and(|session| {
@@ -3295,7 +3352,14 @@ impl Desktop {
     }
 
     fn start_review(&mut self, recheck: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.loaded_scope.active || self.evidence.active.is_some() {
+        if self.loaded_scope.active
+            || self.evidence.active.is_some()
+            || self
+                .review
+                .active
+                .as_ref()
+                .is_some_and(|s| s.provider.busy())
+        {
             return;
         }
         self.inventory.layout.cancel(&mut self.inventory.columns);

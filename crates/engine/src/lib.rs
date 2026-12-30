@@ -4,3 +4,4 @@ pub mod inventory;
 pub mod packages;
 pub mod review;
 pub mod security;
+pub mod uninstall;

@@ -28,6 +28,8 @@ mod relative;
 mod scope;
 #[cfg(windows)]
 mod shortcuts;
+#[cfg(windows)]
+pub(crate) mod uninstall;
 
 /// The supplied catalog scope is only a request. Native checks re-establish
 /// actual own/machine registration and exact declared root before any tree walk.

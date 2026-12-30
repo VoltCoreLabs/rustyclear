@@ -2853,6 +2853,152 @@ fn v7_review_seals_keep_legacy_unsealed_and_compare_exact_current_material() {
     assert_eq!(old.header.msi_scope, None);
     assert!(old.header.msi.is_none());
     assert_eq!(old.rows[1].shortcut_proof, Some(proof));
+    // F07 A: actual saved exact current graph binding only. The older shortcut
+    // graph has no eligible ordinary EXE proof and its prior chronology is
+    // ambiguous; a new synthetic graph contains the retained root and file.
+    let provider_graph_anchor = db
+        .prepare_evidence_scan_at(&standard_prepare, time(1313))
+        .expect("exact same sealed root scope");
+    let mut provider_rows = vec![
+        root_row(),
+        file_row(
+            executable.path.clone(),
+            executable.identity,
+            64,
+            EvidenceFileOrigin::StandardInstallRoot,
+            None,
+        ),
+    ];
+    let system =
+        rustyclear_domain::UserSid::new("S-1-5-18".into()).expect("synthetic privileged owner");
+    for row in &mut provider_rows {
+        let ObjectLocation::File { owner_sid, .. } = &mut row.candidate.object.location else {
+            panic!("fixture file");
+        };
+        *owner_sid = Some(system.clone());
+        row.candidate.object.snapshot.observed_at = time(1313);
+        for fact in &mut row.candidate.evidence {
+            fact.observed_at = time(1313);
+        }
+    }
+    let matched = provider_rows[1].candidate.object.id;
+    let mut root_coverage = root_ok;
+    root_coverage.observed = 2;
+    root_coverage.emitted = 2;
+    let mut provider_graph = file_result(
+        &provider_graph_anchor,
+        EvidenceFileScope::InstallTreeOnly,
+        provider_rows,
+        vec![root_coverage],
+    );
+    provider_graph.started_at = time(1313);
+    provider_graph.finished_at = time(1314);
+    let provider_graph_id = db
+        .commit_evidence_scan_at(&provider_graph_anchor, &provider_graph, time(1315))
+        .expect("current actual synthetic ordinary root and EXE");
+    let provider_request = crate::UninstallProviderRequest {
+        review: standard_prepare.review.clone(),
+        version: current,
+        scope: crate::UninstallProviderRequestScope::ArpStandard {
+            graph_id: provider_graph_id,
+            competing_roots: vec![],
+        },
+    };
+    let fixture_owner =
+        rustyclear_domain::UserSid::new("S-1-5-21-99".into()).expect("synthetic process owner");
+    let no_cancel = std::sync::atomic::AtomicBool::new(false);
+    let provider_anchor = db
+        .prepare_uninstall_preflight_at(&provider_request, &fixture_owner, time(1316), &no_cancel)
+        .expect("current exact read-only provider binding");
+    assert_eq!(
+        provider_anchor
+            .binding()
+            .arp
+            .as_ref()
+            .expect("ARP")
+            .files
+            .len(),
+        1
+    );
+    let mut old_provider = provider_request.clone();
+    old_provider.scope = crate::UninstallProviderRequestScope::ArpStandard {
+        graph_id: direct_id,
+        competing_roots: vec![],
+    };
+    assert!(matches!(
+        db.prepare_uninstall_preflight_at(&old_provider, &fixture_owner, time(1316), &no_cancel),
+        Err(StorageError::UninstallPreflightStale)
+    ));
+    use rustyclear_domain::{
+        UninstallArpObservation, UninstallCommandStatus, UninstallFlagState,
+        UninstallProviderNative, UninstallProviderObservation, UninstallProviderStatus,
+        UninstallValueMetadata,
+    };
+    let mut native_provider = UninstallProviderNative {
+        owner: Some(fixture_owner.clone()),
+        started_at: Some(time(1316)),
+        finished_at: Some(time(1317)),
+        status: UninstallProviderStatus::Observed,
+        observation: Some(UninstallProviderObservation::Arp(UninstallArpObservation {
+            system_component: UninstallFlagState::Missing,
+            no_remove: UninstallFlagState::False,
+            windows_installer: UninstallFlagState::False,
+            standard: UninstallValueMetadata::Present {
+                registry_type: 1,
+                byte_count: 100,
+            },
+            quiet: UninstallValueMetadata::Missing,
+            command: UninstallCommandStatus::MatchedMetadata,
+            matched_object: Some(matched),
+            arguments_present: Some(true),
+            command_reads: 2,
+            command_bytes_read: 200,
+        })),
+        matched_identity: Some(executable.identity),
+    };
+    let provider_report = db
+        .finish_uninstall_preflight_at(
+            &provider_anchor,
+            &native_provider,
+            &fixture_owner,
+            time(1318),
+            &no_cancel,
+        )
+        .expect("synthetic exact typed report");
+    assert_eq!(provider_report.target, provider_request.target());
+    assert_eq!(provider_report.observation, native_provider.observation);
+    native_provider.matched_identity = Some(FileIdentity {
+        volume_serial: 1,
+        file_id: [255; 16],
+    });
+    assert!(
+        db.finish_uninstall_preflight_at(
+            &provider_anchor,
+            &native_provider,
+            &fixture_owner,
+            time(1318),
+            &no_cancel
+        )
+        .is_err()
+    );
+    native_provider.matched_identity = Some(executable.identity);
+    let mut empty = provider_anchor.binding().clone();
+    empty.arp.as_mut().expect("ARP").files.clear();
+    assert!(
+        native_provider.validate_for_binding(&empty).is_err(),
+        "empty prior witness set cannot certify a match"
+    );
+    assert!(matches!(
+        db.finish_uninstall_preflight_at(
+            &provider_anchor,
+            &native_provider,
+            &fixture_owner,
+            time(1318),
+            &std::sync::atomic::AtomicBool::new(true)
+        ),
+        Err(StorageError::UninstallPreflightCancelled)
+    ));
+
     let stale_anchor = db
         .prepare_evidence_scan_at(&prepare, time(1304))
         .expect("prepare before refresh");
@@ -3035,6 +3181,84 @@ fn v11_msi_components_bind_current_primary_and_distinct_registered_clients() {
     let anchor = db
         .prepare_evidence_scan_at(&request, time(1101))
         .expect("actual current MSI primary");
+    // F07 A: all three repeated exact ERROR_UNKNOWN_PRODUCT samples are an
+    // observed negative provider result, never a successful uninstall.
+    let provider_request = crate::UninstallProviderRequest {
+        review: request.review.clone(),
+        version,
+        scope: crate::UninstallProviderRequestScope::MsiProductState,
+    };
+    let owner = UserSid::new("S-1-5-21-99".into()).expect("synthetic current owner");
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let provider_anchor = db
+        .prepare_uninstall_preflight_at(&provider_request, &owner, time(1101), &cancel)
+        .expect("typed exact current MSI primary");
+    let mut provider_native = UninstallProviderNative {
+        owner: Some(owner.clone()),
+        started_at: Some(time(1101)),
+        finished_at: Some(time(1102)),
+        status: UninstallProviderStatus::Observed,
+        observation: Some(UninstallProviderObservation::Msi(UninstallMsiObservation {
+            states: [UninstallMsiState::UnknownProduct; 3],
+            api_attempts: 6,
+        })),
+        matched_identity: None,
+    };
+    let provider_report = db
+        .finish_uninstall_preflight_at(
+            &provider_anchor,
+            &provider_native,
+            &owner,
+            time(1103),
+            &cancel,
+        )
+        .expect("exact negative provider report");
+    assert_eq!(provider_report.target, provider_request.target());
+    let Some(UninstallProviderObservation::Msi(actual)) = provider_report.observation else {
+        panic!("typed MSI")
+    };
+    assert_eq!(
+        actual.resolution(EvidenceMsiContext::Machine),
+        UninstallMsiResolution::SelectedNotInstalled
+    );
+    let mut contexts = actual;
+    contexts.states[1] = UninstallMsiState::Installed;
+    assert_eq!(
+        contexts.resolution(EvidenceMsiContext::Machine),
+        UninstallMsiResolution::Ambiguous
+    );
+    contexts.states[1] = UninstallMsiState::AccessDenied;
+    assert_eq!(
+        contexts.resolution(EvidenceMsiContext::Machine),
+        UninstallMsiResolution::Incomplete
+    );
+    provider_native.observation =
+        Some(UninstallProviderObservation::Msi(UninstallMsiObservation {
+            states: [UninstallMsiState::Unavailable; 3],
+            api_attempts: 6,
+        }));
+    assert!(
+        db.finish_uninstall_preflight_at(
+            &provider_anchor,
+            &provider_native,
+            &owner,
+            time(1103),
+            &cancel
+        )
+        .is_err()
+    );
+    let other_owner = UserSid::new("S-1-5-21-100".into()).expect("different synthetic owner");
+    assert!(matches!(
+        db.finish_uninstall_preflight_at(
+            &provider_anchor,
+            &provider_native,
+            &other_owner,
+            time(1103),
+            &cancel
+        ),
+        Err(StorageError::UninstallPreflightOwnerUnavailable)
+    ));
+
     let binding = anchor.scope().msi_binding.as_ref().expect("MSI binding");
     assert_eq!(binding.known_clients.len(), 1);
     assert_eq!(binding.known_clients[0].application_id, peer.id);
