@@ -3,8 +3,8 @@
 //! write completion survives route/selection changes; only RAM display data.
 use crate::snapshots::SnapshotAppKey;
 use rustyclear_domain::{
-    MAX_SNAPSHOT_EXPORT_BYTES, SnapshotExportWriteResult, SnapshotExportWriteStatus, WindowsText,
-    snapshot_label_safe, snapshot_literal_file_path_valid,
+    MAX_SNAPSHOT_EXPORT_BYTES, SnapshotExportFormat, SnapshotExportWriteResult,
+    SnapshotExportWriteStatus, WindowsText, snapshot_export_destination_label,
 };
 use rustyclear_storage::{
     PreparedSnapshotExport, SnapshotChoice, SnapshotCompareReport, SnapshotCompareRequest,
@@ -23,7 +23,7 @@ pub(crate) struct ExportBinding {
     pub b: SnapshotChoice,
 }
 impl ExportBinding {
-    fn request(self) -> SnapshotExportRequest {
+    fn request(self, format: SnapshotExportFormat) -> SnapshotExportRequest {
         SnapshotExportRequest {
             comparison: SnapshotCompareRequest {
                 application_id: self.app.id,
@@ -31,6 +31,7 @@ impl ExportBinding {
                 b: self.b,
             },
             generation: self.comparison_generation,
+            format,
         }
     }
 }
@@ -91,6 +92,7 @@ enum Stage {
 pub(crate) struct ExportStamp {
     generation: u64,
     stage: Stage,
+    pub format: SnapshotExportFormat,
 }
 struct SaveRequest {
     packet: PreparedSnapshotExport,
@@ -121,25 +123,9 @@ fn unknown_outcome() -> SnapshotExportWriteResult {
         bytes_written: 0,
     }
 }
-fn safe_destination(path: &str) -> bool {
-    let bytes = path.as_bytes();
-    let units: Vec<u16> = path.encode_utf16().collect();
-    if !(4..=259).contains(&units.len())
-        || !snapshot_label_safe(path)
-        || !bytes.first().is_some_and(u8::is_ascii_alphabetic)
-        || bytes.get(1..3) != Some(b":\\".as_slice())
-        || !WindowsText::new(units).is_ok_and(|text| snapshot_literal_file_path_valid(&text))
-    {
-        return false;
-    }
-    let Some(leaf) = path.rsplit('\\').next() else {
-        return false;
-    };
-    leaf.len() > 5
-        && leaf
-            .as_bytes()
-            .get(leaf.len() - 5..)
-            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".json"))
+fn safe_destination(path: &str, format: SnapshotExportFormat) -> bool {
+    WindowsText::new(path.encode_utf16().collect())
+        .is_ok_and(|text| snapshot_export_destination_label(&text, format).as_deref() == Some(path))
 }
 
 impl ExportCompletion {
@@ -180,12 +166,13 @@ impl ExportJob {
                             .map_err(ExportFailure::from_storage)?;
                         let packet = store
                             .prepare_snapshot_export(
-                                &self.binding.request(),
+                                &self.binding.request(self.stamp.format),
                                 &expected,
                                 &self.cancel,
                             )
                             .map_err(ExportFailure::from_storage)?;
                         if packet.document() != &expected
+                            || packet.format() != self.stamp.format
                             || packet.byte_count() == 0
                             || packet.byte_count() as usize > MAX_SNAPSHOT_EXPORT_BYTES
                         {
@@ -212,7 +199,9 @@ impl ExportJob {
                         if !packet.is_current() {
                             return Err(ExportFailure::Expired);
                         }
-                        if !safe_destination(&expected_destination)
+                        if packet.format() != self.stamp.format
+                            || target.format() != self.stamp.format
+                            || !safe_destination(&expected_destination, self.stamp.format)
                             || target.display_path() != expected_destination
                         {
                             return Err(ExportFailure::InvalidDestination);
@@ -221,7 +210,7 @@ impl ExportJob {
                         let result = store
                             .save_snapshot_export(
                                 packet,
-                                &self.binding.request(),
+                                &self.binding.request(self.stamp.format),
                                 target,
                                 &expected_destination,
                                 &self.cancel,
@@ -248,6 +237,7 @@ impl ExportJob {
 pub(crate) enum ExportPhase {
     #[default]
     Idle,
+    Format,
     Preparing,
     Preview,
     Choosing,
@@ -264,6 +254,7 @@ struct Pending {
 }
 pub(crate) struct ExportReceipt {
     pub generation: u64,
+    pub format: SnapshotExportFormat,
     pub outcome: Result<SnapshotExportWriteResult, ExportFailure>,
     pub expected_bytes: u32,
     pub path: Option<String>,
@@ -273,6 +264,7 @@ pub(crate) struct ExportReceipt {
 pub(crate) struct ExportView {
     generation: u64,
     pub binding: Option<ExportBinding>,
+    pub format: Option<SnapshotExportFormat>,
     pub phase: ExportPhase,
     packet: Option<Box<PreparedSnapshotExport>>,
     prepared_epoch: Option<u64>,
@@ -309,6 +301,9 @@ impl ExportView {
     pub fn destination(&self) -> Option<&str> {
         self.display_path.as_deref()
     }
+    pub fn pending_format(&self) -> Option<SnapshotExportFormat> {
+        self.pending.as_ref().map(|pending| pending.stamp.format)
+    }
     pub fn pending_label(&self) -> Option<&'static str> {
         let pending = self.pending.as_ref()?;
         Some(
@@ -316,15 +311,31 @@ impl ExportView {
                 (Stage::Write, true) => {
                     "Отмена запрошена. Если файл уже создан, итог может быть частичным; ждём фактический результат."
                 }
-                (Stage::Write, false) => {
-                    "Сохраняем новый локальный файл; существующие файлы не перезаписываются."
-                }
+                (Stage::Write, false) => match pending.stamp.format {
+                    SnapshotExportFormat::Json => {
+                        "Сохраняем новый локальный JSON; существующие файлы не перезаписываются."
+                    }
+                    SnapshotExportFormat::Csv => {
+                        "Сохраняем новый локальный CSV; существующие файлы не перезаписываются."
+                    }
+                    SnapshotExportFormat::Html => {
+                        "Сохраняем новый локальный HTML; существующие файлы не перезаписываются."
+                    }
+                },
                 (Stage::Prepare, true) | (Stage::Picker, true) => {
                     "Отмена запрошена; поздний результат подготовки не будет применён."
                 }
-                (Stage::Prepare, false) => {
-                    "Повторно проверяем обе сохранённые записи и готовим редактированный JSON."
-                }
+                (Stage::Prepare, false) => match pending.stamp.format {
+                    SnapshotExportFormat::Json => {
+                        "Перепроверяем обе записи и готовим обезличенный JSON."
+                    }
+                    SnapshotExportFormat::Csv => {
+                        "Перепроверяем обе записи и готовим обезличенный CSV."
+                    }
+                    SnapshotExportFormat::Html => {
+                        "Перепроверяем обе записи и готовим обезличенный HTML."
+                    }
+                },
                 (Stage::Picker, false) => "Выбор локального файла; запись не начата.",
             },
         )
@@ -345,6 +356,7 @@ impl ExportView {
         &mut self,
         binding: ExportBinding,
         stage: Stage,
+        format: SnapshotExportFormat,
         expected_bytes: u32,
         path: Option<String>,
     ) -> (ExportStamp, Arc<AtomicBool>) {
@@ -352,6 +364,7 @@ impl ExportView {
         let stamp = ExportStamp {
             generation: self.generation,
             stage,
+            format,
         };
         let cancel = Arc::new(AtomicBool::new(false));
         self.pending = Some(Pending {
@@ -363,12 +376,43 @@ impl ExportView {
         });
         (stamp, cancel)
     }
-    pub fn open(
+    pub fn open(&mut self, binding: ExportBinding) -> bool {
+        if self.visible() || self.busy() || self.receipt.is_some() {
+            return false;
+        }
+        self.bump();
+        self.binding = Some(binding);
+        self.format = None;
+        self.phase = ExportPhase::Format;
+        self.notice = None;
+        true
+    }
+    pub fn select_format(&mut self, generation: u64, format: SnapshotExportFormat) -> bool {
+        if generation != self.generation
+            || self.phase != ExportPhase::Format
+            || self.binding.is_none()
+            || self.busy()
+        {
+            return false;
+        }
+        if self.format != Some(format) {
+            self.clear_prepared();
+            self.format = Some(format);
+            self.notice = None;
+            self.bump();
+        }
+        true
+    }
+    pub fn prepare(
         &mut self,
-        binding: ExportBinding,
+        generation: u64,
+        format: SnapshotExportFormat,
         report: Arc<SnapshotCompareReport>,
     ) -> Option<ExportJob> {
-        if self.visible()
+        let binding = self.binding?;
+        if self.generation != generation
+            || self.phase != ExportPhase::Format
+            || self.format != Some(format)
             || self.busy()
             || self.receipt.is_some()
             || report.a != binding.a
@@ -376,10 +420,9 @@ impl ExportView {
         {
             return None;
         }
-        self.binding = Some(binding);
         self.phase = ExportPhase::Preparing;
         self.notice = None;
-        let (stamp, cancel) = self.issue(binding, Stage::Prepare, 0, None);
+        let (stamp, cancel) = self.issue(binding, Stage::Prepare, format, 0, None);
         Some(ExportJob {
             stamp,
             binding,
@@ -387,11 +430,19 @@ impl ExportView {
             cancel,
         })
     }
-    pub fn begin_picker(&mut self, generation: u64) -> Option<(ExportStamp, Arc<AtomicBool>)> {
+    pub fn begin_picker(
+        &mut self,
+        generation: u64,
+        format: SnapshotExportFormat,
+    ) -> Option<(ExportStamp, Arc<AtomicBool>)> {
         if self.generation != generation
             || self.busy()
             || !matches!(self.phase, ExportPhase::Preview | ExportPhase::Destination)
-            || self.packet.as_ref().is_none_or(|p| !p.is_current())
+            || self.format != Some(format)
+            || self
+                .packet
+                .as_ref()
+                .is_none_or(|p| !p.is_current() || p.format() != format)
         {
             return None;
         }
@@ -400,7 +451,7 @@ impl ExportView {
         self.display_path = None;
         self.notice = None;
         self.phase = ExportPhase::Choosing;
-        Some(self.issue(binding, Stage::Picker, 0, None))
+        Some(self.issue(binding, Stage::Picker, format, 0, None))
     }
     pub fn accept_picker(
         &mut self,
@@ -420,6 +471,11 @@ impl ExportView {
             || stamp.generation != self.generation
             || self.binding != Some(pending.binding)
             || current != self.binding
+            || self.format != Some(stamp.format)
+            || self
+                .packet
+                .as_ref()
+                .is_none_or(|p| p.format() != stamp.format)
             || self.phase != ExportPhase::Choosing
         {
             return;
@@ -428,7 +484,10 @@ impl ExportView {
             return;
         }
         match result {
-            Ok(Some(target)) if safe_destination(target.display_path()) => {
+            Ok(Some(target))
+                if target.format() == stamp.format
+                    && safe_destination(target.display_path(), stamp.format) =>
+            {
                 self.display_path = Some(target.display_path().to_owned());
                 self.target = Some(target);
                 self.phase = ExportPhase::Destination;
@@ -443,11 +502,19 @@ impl ExportView {
             }
         }
     }
-    pub fn begin_write(&mut self, generation: u64) -> Option<ExportJob> {
+    pub fn begin_write(
+        &mut self,
+        generation: u64,
+        format: SnapshotExportFormat,
+    ) -> Option<ExportJob> {
         if self.generation != generation
             || self.busy()
             || self.phase != ExportPhase::Destination
-            || self.packet.as_ref().is_none_or(|p| !p.is_current())
+            || self.format != Some(format)
+            || self
+                .packet
+                .as_ref()
+                .is_none_or(|p| !p.is_current() || p.format() != format)
         {
             return None;
         }
@@ -456,8 +523,8 @@ impl ExportView {
         if self
             .target
             .as_ref()
-            .is_none_or(|target| target.display_path() != path)
-            || !safe_destination(&path)
+            .is_none_or(|target| target.format() != format || target.display_path() != path)
+            || !safe_destination(&path, format)
         {
             return None;
         }
@@ -468,7 +535,13 @@ impl ExportView {
         self.display_path = None;
         self.notice = None;
         self.phase = ExportPhase::Writing;
-        let (stamp, cancel) = self.issue(binding, Stage::Write, expected_bytes, Some(path.clone()));
+        let (stamp, cancel) = self.issue(
+            binding,
+            Stage::Write,
+            format,
+            expected_bytes,
+            Some(path.clone()),
+        );
         Some(ExportJob {
             stamp,
             binding,
@@ -504,6 +577,7 @@ impl ExportView {
         }
         self.bump();
         self.binding = None;
+        self.format = None;
         self.phase = ExportPhase::Idle;
         self.clear_prepared();
         self.notice = None;
@@ -553,6 +627,7 @@ impl ExportView {
                 };
                 let same_source = current == Some(pending.binding);
                 let same_scope = self.binding == Some(pending.binding)
+                    && self.format == Some(pending.stamp.format)
                     && same_source
                     && !pending.cancel.load(Ordering::Acquire)
                     && self.generation == pending.stamp.generation;
@@ -567,12 +642,14 @@ impl ExportView {
                     || matches!(outcome,Ok(result) if result.status==SnapshotExportWriteStatus::OwnerChangedBeforeCreate);
                 self.receipt = Some(ExportReceipt {
                     generation: pending.stamp.generation,
+                    format: pending.stamp.format,
                     outcome,
                     expected_bytes: pending.expected_bytes,
                     path,
                     binding: pending.binding,
                 });
                 self.binding = None;
+                self.format = None;
                 self.phase = ExportPhase::Idle;
                 self.clear_prepared();
                 self.notice = None;
@@ -584,18 +661,26 @@ impl ExportView {
                     && self.generation == pending.stamp.generation
                     && self.binding == Some(pending.binding)
                     && current == self.binding
+                    && self.format == Some(pending.stamp.format)
                     && self.phase == ExportPhase::Preparing =>
             {
                 match result {
-                    Ok(packet) if packet.is_current() => {
+                    Ok(packet)
+                        if packet.is_current() && packet.format() == pending.stamp.format =>
+                    {
                         self.packet = Some(packet);
                         self.prepared_epoch = Some(pending.stamp.generation);
                         self.phase = ExportPhase::Preview;
                         false
                     }
-                    Ok(_) => {
-                        self.phase = ExportPhase::Error(ExportFailure::Expired);
-                        false
+                    Ok(packet) => {
+                        let error = if packet.format() != pending.stamp.format {
+                            ExportFailure::Changed
+                        } else {
+                            ExportFailure::Expired
+                        };
+                        self.phase = ExportPhase::Error(error);
+                        error.invalidates_source()
                     }
                     Err(error) => {
                         self.phase = ExportPhase::Error(error);
@@ -606,12 +691,14 @@ impl ExportView {
             (Stage::Write, _) => {
                 self.receipt = Some(ExportReceipt {
                     generation: pending.stamp.generation,
+                    format: pending.stamp.format,
                     outcome: Ok(unknown_outcome()),
                     expected_bytes: pending.expected_bytes,
                     path: None,
                     binding: pending.binding,
                 });
                 self.binding = None;
+                self.format = None;
                 self.phase = ExportPhase::Idle;
                 self.clear_prepared();
                 self.bump();
@@ -679,15 +766,37 @@ mod tests {
     }
     #[test]
     fn late_creation_result_survives_route_loss_without_destination() {
+        use SnapshotExportFormat::{Csv, Html, Json};
         let source = binding();
         let mut view = ExportView::default();
-        view.binding = Some(source);
+        assert!(view.open(source));
+        assert!(view.format.is_none());
+        let initial_generation = view.generation();
+        assert!(view.select_format(initial_generation, Csv));
+        assert!(!view.select_format(initial_generation, Html));
+        assert!(view.select_format(view.generation(), Html));
+        assert_eq!(view.format, Some(Html));
+        assert!(view.begin_picker(view.generation(), Json).is_none());
+        assert!(view.begin_write(view.generation(), Csv).is_none());
+        view.leave();
+        assert!(view.format.is_none());
+
+        assert!(view.open(source));
+        assert!(view.select_format(view.generation(), Csv));
         view.phase = ExportPhase::Writing;
-        let path = r"C:\Users\Fixture\Documents\sample.json";
-        assert!(safe_destination(path));
-        assert!(!safe_destination(r"C:\Users\Fixture\Documents\NUL.json"));
-        assert!(!safe_destination(r"C:\.json"));
-        let (stamp, _) = view.issue(source, Stage::Write, 20, Some(path.into()));
+        let path = r"C:\Users\Fixture\Documents\sample.csv";
+        assert!(safe_destination(path, Csv));
+        assert!(!safe_destination(path, Json));
+        assert!(safe_destination(
+            r"C:\Users\Fixture\Documents\sample.HTML",
+            Html
+        ));
+        assert!(!safe_destination(
+            r"C:\Users\Fixture\Documents\NUL.json",
+            Json
+        ));
+        assert!(!safe_destination(r"C:\.json", Json));
+        let (stamp, _) = view.issue(source, Stage::Write, Csv, 20, Some(path.into()));
         view.leave();
         assert!(!view.accept(
             ExportCompletion {
@@ -705,25 +814,43 @@ mod tests {
         };
         assert_eq!(written.status, SnapshotExportWriteStatus::CreatedUnverified);
         assert_eq!(written.bytes_written, 3);
+        assert_eq!(receipt.format, Csv);
         assert!(receipt.path.is_none());
         assert!(!view.acknowledge(stamp.generation.wrapping_add(1)));
         assert!(view.acknowledge(stamp.generation));
-        view.binding = Some(source);
+        assert!(view.open(source));
+        assert!(view.select_format(view.generation(), Html));
         view.phase = ExportPhase::Writing;
-        let (stamp, _) = view.issue(source, Stage::Write, 20, Some(path.into()));
+        let (stamp, _) = view.issue(
+            source,
+            Stage::Write,
+            Html,
+            20,
+            Some(r"C:\Users\Fixture\Documents\sample.html".into()),
+        );
         view.accept(ExportCompletion::failed(stamp, true), Some(source));
-        let Ok(written) = view.receipt.as_ref().unwrap().outcome else {
+        let receipt = view.receipt.as_ref().unwrap();
+        let Ok(written) = receipt.outcome else {
             panic!("expected an unknown write outcome");
         };
         assert_eq!(written.status, SnapshotExportWriteStatus::OutcomeUnknown);
-        assert!(view.receipt.as_ref().unwrap().path.is_none());
+        assert_eq!(receipt.format, Html);
+        assert!(receipt.path.is_none());
         assert!(view.acknowledge(stamp.generation));
-        view.binding = Some(source);
+        assert!(view.open(source));
+        assert!(view.select_format(view.generation(), Json));
         view.phase = ExportPhase::Writing;
-        let (stamp, _) = view.issue(source, Stage::Write, 20, Some(path.into()));
+        let (stamp, _) = view.issue(
+            source,
+            Stage::Write,
+            Json,
+            20,
+            Some(r"C:\Users\Fixture\Documents\sample.json".into()),
+        );
         view.accept(ExportCompletion::failed(stamp, false), Some(source));
         let receipt = view.receipt.as_ref().unwrap();
         assert!(matches!(receipt.outcome, Err(ExportFailure::NotSubmitted)));
+        assert_eq!(receipt.format, Json);
         assert!(receipt.path.is_none());
     }
 }

@@ -6,8 +6,10 @@ use super::{
     IoStatusBlock, NtCreateFile, OBJ_CASE_INSENSITIVE, ObjectAttributes, READ_CONTROL, SYNCHRONIZE,
     Stamp, UnicodeString, entry, proper_component, recheck,
 };
-use crate::{security::acl, snapshot_export::safe_target_path};
-use rustyclear_domain::{UserSid, WindowsText};
+use crate::security::acl;
+use rustyclear_domain::{
+    SnapshotExportFormat, UserSid, WindowsText, snapshot_export_destination_label,
+};
 use std::{
     ffi::OsString,
     fs::File,
@@ -83,11 +85,12 @@ pub(in crate::evidence) fn create_report(
     parent: &HeldPath,
     expected_parent: Stamp,
     target: &WindowsText,
+    format: SnapshotExportFormat,
     owner: &UserSid,
     mut checkpoint: impl FnMut() -> bool,
 ) -> Result<HeldPath, CreateFailure> {
     use CreateFailure as E;
-    if !checkpoint() || safe_target_path(target).is_none() {
+    if !checkpoint() || snapshot_export_destination_label(target, format).is_none() {
         return Err(E::NotAttempted);
     }
     let path = PathBuf::from(OsString::from_wide(target.as_wide()));

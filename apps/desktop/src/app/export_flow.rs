@@ -5,7 +5,7 @@ use crate::{
     storage_worker::EvidenceStorageJob,
 };
 use gpui::{Context, Window};
-use rustyclear_domain::EvidenceScanId;
+use rustyclear_domain::{EvidenceScanId, SnapshotExportFormat};
 use std::{sync::atomic::Ordering, time::Duration};
 impl Desktop {
     pub(crate) fn snapshot_export_binding(&self) -> Option<ExportBinding> {
@@ -37,7 +37,7 @@ impl Desktop {
         let current = self.snapshot_export_binding();
         self.snapshot_export.retain_current(current);
     }
-    pub(super) fn export_prepare(
+    pub(super) fn export_open(
         &mut self,
         generation: u64,
         a: EvidenceScanId,
@@ -57,10 +57,59 @@ impl Desktop {
         }) else {
             return;
         };
+        if self.snapshot_export.open(binding) {
+            window.focus(&self.export_back_focus);
+            cx.notify();
+        }
+    }
+    pub(super) fn export_select_format(
+        &mut self,
+        generation: u64,
+        format: SnapshotExportFormat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !window.is_window_active()
+            || !self.native_scan_available()
+            || self.closing_since.is_some()
+        {
+            return;
+        }
+        self.validate_snapshot_export();
+        if self.snapshot_export.select_format(generation, format) {
+            let index = match format {
+                SnapshotExportFormat::Json => 0,
+                SnapshotExportFormat::Csv => 1,
+                SnapshotExportFormat::Html => 2,
+            };
+            window.focus(&self.export_format_focus[index]);
+            cx.notify();
+        }
+    }
+    pub(super) fn export_prepare(
+        &mut self,
+        generation: u64,
+        format: SnapshotExportFormat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !window.is_window_active()
+            || !self.native_scan_available()
+            || self.closing_since.is_some()
+        {
+            return;
+        }
+        self.validate_snapshot_export();
+        let Some(binding) = self.snapshot_export_binding() else {
+            return;
+        };
+        if self.snapshot_export.binding != Some(binding) {
+            return;
+        }
         let Some(report) = self.snapshots.report.as_ref().cloned() else {
             return;
         };
-        let Some(job) = self.snapshot_export.open(binding, report) else {
+        let Some(job) = self.snapshot_export.prepare(generation, format, report) else {
             return;
         };
         window.focus(&self.snapshot_focus);
@@ -69,6 +118,7 @@ impl Desktop {
     pub(super) fn export_choose(
         &mut self,
         generation: u64,
+        format: SnapshotExportFormat,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -86,7 +136,7 @@ impl Desktop {
         let Some(hwnd) = crate::shell::own_hwnd(window) else {
             return;
         };
-        let Some((stamp, cancel)) = self.snapshot_export.begin_picker(generation) else {
+        let Some((stamp, cancel)) = self.snapshot_export.begin_picker(generation, format) else {
             return;
         };
         // Match Portable's verified owned STA modal lifecycle: no outstanding
@@ -95,7 +145,7 @@ impl Desktop {
             if cancel.load(Ordering::Acquire) {
                 return Ok(None);
             }
-            rustyclear_windows::snapshot_export::choose_snapshot_export_target(hwnd)
+            rustyclear_windows::snapshot_export::choose_snapshot_export_target(hwnd, stamp.format)
         });
         cx.spawn_in(window, async move |view, cx| {
             let result = task.await;
@@ -118,6 +168,7 @@ impl Desktop {
     pub(super) fn export_save(
         &mut self,
         generation: u64,
+        format: SnapshotExportFormat,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -132,7 +183,7 @@ impl Desktop {
             cx.notify();
             return;
         }
-        let Some(job) = self.snapshot_export.begin_write(generation) else {
+        let Some(job) = self.snapshot_export.begin_write(generation, format) else {
             return;
         };
         window.focus(&self.snapshot_focus);

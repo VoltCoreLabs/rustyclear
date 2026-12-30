@@ -2,7 +2,7 @@
 //! retrieve only the literal path; no shell item bind/write/stream or output
 //! creation by RustyClear. Windows controls its own shell navigation.
 use super::{SnapshotExportPickerError as E, SnapshotExportTarget};
-use rustyclear_domain::WindowsText;
+use rustyclear_domain::{SnapshotExportFormat, WindowsText};
 use std::num::NonZeroIsize;
 use windows::{
     Win32::{
@@ -72,7 +72,7 @@ impl Drop for DisplayName {
         }
     }
 }
-fn selected(item: &IShellItem) -> Result<SnapshotExportTarget, E> {
+fn selected(item: &IShellItem, format: SnapshotExportFormat) -> Result<SnapshotExportTarget, E> {
     let mut name = DisplayName(PWSTR::null());
     // SAFETY: only documented SIGDN_FILESYSPATH and initialized output. The
     // allocation is released on both failure and success; no BindToHandler.
@@ -94,13 +94,17 @@ fn selected(item: &IShellItem) -> Result<SnapshotExportTarget, E> {
         if unit == 0 {
             return SnapshotExportTarget::from_path(
                 WindowsText::new(units).map_err(|_| E::InvalidSelection)?,
+                format,
             );
         }
         units.push(unit);
     }
     Err(E::InvalidSelection)
 }
-pub(super) fn choose(raw: NonZeroIsize) -> Result<Option<SnapshotExportTarget>, E> {
+pub(super) fn choose(
+    raw: NonZeroIsize,
+    format: SnapshotExportFormat,
+) -> Result<Option<SnapshotExportTarget>, E> {
     let hwnd = owned_window(raw)?;
     // SAFETY: actual current GPUI UI thread; incompatible COM fails closed.
     if unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_err() {
@@ -134,21 +138,46 @@ pub(super) fn choose(raw: NonZeroIsize) -> Result<Option<SnapshotExportTarget>, 
         | FOS_FORCEPREVIEWPANEON.0;
     unsafe { dialog.SetOptions(FILEOPENDIALOGOPTIONS((options.0 & !remove) | require)) }
         .map_err(|_| E::DialogUnavailable)?;
+    // One fixed filter for the explicitly selected format, not a second
+    // format chooser. The returned literal suffix is independently checked.
+    let (label, pattern, extension, default_name) = match format {
+        SnapshotExportFormat::Json => (
+            w!("JSON (*.json)"),
+            w!("*.json"),
+            w!("json"),
+            w!("rustyclear-report.json"),
+        ),
+        SnapshotExportFormat::Csv => (
+            w!("CSV (*.csv)"),
+            w!("*.csv"),
+            w!("csv"),
+            w!("rustyclear-report.csv"),
+        ),
+        SnapshotExportFormat::Html => (
+            w!("HTML (*.html)"),
+            w!("*.html"),
+            w!("html"),
+            w!("rustyclear-report.html"),
+        ),
+    };
     let filter = [COMDLG_FILTERSPEC {
-        pszName: w!("JSON (*.json)"),
-        pszSpec: w!("*.json"),
+        pszName: label,
+        pszSpec: pattern,
     }];
     unsafe {
         dialog
             .SetFileTypes(&filter)
             .and_then(|_| dialog.SetFileTypeIndex(1))
-            .and_then(|_| dialog.SetDefaultExtension(w!("json")))
-            .and_then(|_| dialog.SetFileName(w!("rustyclear-report.json")))
+            .and_then(|_| dialog.SetDefaultExtension(extension))
+            .and_then(|_| dialog.SetFileName(default_name))
             .and_then(|_| dialog.SetOkButtonLabel(w!("Выбрать путь")))
     }
     .map_err(|_| E::DialogUnavailable)?;
     let actual = unsafe { dialog.GetOptions() }.map_err(|_| E::DialogUnavailable)?;
-    if actual.0 & require != require || actual.0 & remove != 0 {
+    if actual.0 & require != require
+        || actual.0 & remove != 0
+        || unsafe { dialog.GetFileTypeIndex() }.map_err(|_| E::DialogUnavailable)? != 1
+    {
         return Err(E::DialogUnavailable);
     }
     if owned_window(raw)? != hwnd {
@@ -165,8 +194,11 @@ pub(super) fn choose(raw: NonZeroIsize) -> Result<Option<SnapshotExportTarget>, 
         Err(error) if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => return Ok(None),
         Err(_) => return Err(E::DialogUnavailable),
     }
+    if unsafe { dialog.GetFileTypeIndex() }.map_err(|_| E::InvalidSelection)? != 1 {
+        return Err(E::InvalidSelection);
+    }
     let item = unsafe { dialog.GetResult() }.map_err(|_| E::InvalidSelection)?;
-    let target = selected(&item)?;
+    let target = selected(&item, format)?;
     if owned_window(raw)? != hwnd {
         return Err(E::InvalidWindow);
     }

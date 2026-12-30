@@ -1,4 +1,4 @@
-//! Explicit redacted JSON export preview, chosen destination confirmation and
+//! Explicit redacted report export preview, chosen destination confirmation and
 //! factual write acknowledgement. No picker, filesystem action or retry here.
 use gpui::{Div, ParentElement, SharedString, Styled, div};
 
@@ -13,6 +13,70 @@ use crate::{
 
 const MAX_EXPORT_BYTES: u32 = 4 * 1024 * 1024;
 const MAX_EXPORT_ROWS: usize = 10_000;
+
+/// The exact explicitly selected and encoded output. No implicit default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotExportFormat {
+    Json,
+    Csv,
+    Html,
+}
+impl SnapshotExportFormat {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Json => "JSON",
+            Self::Csv => "CSV",
+            Self::Html => "HTML",
+        }
+    }
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::Csv => "csv",
+            Self::Html => "html",
+        }
+    }
+    fn size_label(self) -> &'static str {
+        match self {
+            Self::Json => "Фактический размер компактного JSON с переводом строки",
+            Self::Csv => "Фактический размер CSV (UTF-8, CRLF)",
+            Self::Html => "Фактический размер самостоятельного HTML (UTF-8)",
+        }
+    }
+    fn encoding_note(self) -> &'static str {
+        match self {
+            Self::Json => {
+                "Компактный JSON (UTF-8, завершающий перевод строки); размеры в байтах — точные десятичные строки либо null."
+            }
+            Self::Csv => {
+                "CSV (UTF-8, CRLF): фиксированные столбцы, типизированные строки разделов и сравнения, все поля в кавычках. Точные значения в байтах записаны как текст u64:<десятичное число>, времена — ms:<миллисекунды UTC с начала эпохи Unix>. Неизвестное значение отмечено явно, отсутствующая сторона строки отличается от неизвестного поля. Значения из фиксированного словаря не начинаются с формул; точность и интерпретация сторонней программы чтения CSV не гарантируются."
+            }
+            Self::Html => {
+                "Самостоятельный статический HTML с читаемыми таблицами сводки, покрытия и сравнения. Значения экранированы, стиль встроен, политика содержимого ограничена. Нет скриптов, форм, ссылок или внешних ресурсов. Программа не открывает отчёт автоматически."
+            }
+        }
+    }
+}
+
+/// Only renders the scope/selected format. The screen owns actual keyboard
+/// choices and a separate Prepare control; None is an intentional no-selection.
+pub fn snapshot_export_format_panel(
+    selected: Option<SnapshotExportFormat>,
+    palette: Palette,
+) -> Div {
+    let chosen = selected.map_or("Не выбран", SnapshotExportFormat::label);
+    let panel = section("Формат полного отчёта", palette)
+        .child(fact("Выбранный формат", chosen, palette))
+        .child(notice("Один полный обезличенный отчёт", "Во всех трёх форматах сохраняются одни и те же записанные метаданные принятого исторического сравнения A/B, включая сводку и покрытие. Текущий фильтр не ограничивает документ. Выбор формата ничего не записывает; подготовка выполняется отдельно, после чего выбирается и отдельно подтверждается точный путь нового файла.", false, palette));
+    let panel = match selected {
+        Some(format) => panel.child(TextStyle::Body.apply(div().whitespace_normal().child(format.encoding_note()))),
+        None => panel.child(notice("Выберите формат явно", "До выбора формат не установлен и документ не может быть подготовлен.", false, palette))
+            .child(fact("JSON", "Компактный структурированный документ.", palette))
+            .child(fact("CSV", "Таблица с фиксированными столбцами и точными текстовыми значениями байтов и времени.", palette))
+            .child(fact("HTML", "Самостоятельный статический отчёт с таблицами, без скриптов и внешних ресурсов.", palette)),
+    };
+    panel.child(TextStyle::Caption.apply(div().whitespace_normal().text_color(palette.color(C::TextSecondary)).child("Не более 10 000 строк сравнения и 4 МиБ фактически сериализованного выбранного формата. При превышении предела документ не подготавливается; строки и поля не обрезаются.")))
+}
 
 /// Closed presentation of the actual redacted document's historical side.
 /// No app/scan ID, original label, filename, registry name or other free text.
@@ -31,6 +95,7 @@ pub struct SnapshotExportSideData {
 }
 #[derive(Clone)]
 pub struct SnapshotExportPreviewData {
+    pub format: SnapshotExportFormat,
     pub schema_version: u32,
     pub row_count: usize,
     pub byte_count: u32,
@@ -62,6 +127,7 @@ pub enum SnapshotExportWriteStatus {
 }
 #[derive(Clone)]
 pub struct SnapshotExportResultData {
+    pub format: SnapshotExportFormat,
     pub status: SnapshotExportWriteStatus,
     pub bytes_written: u32,
     pub byte_count: u32,
@@ -75,16 +141,17 @@ fn preview_valid(data: &SnapshotExportPreviewData) -> bool {
         && (1..=MAX_EXPORT_BYTES).contains(&data.byte_count)
 }
 fn preview_head(data: &SnapshotExportPreviewData, palette: Palette) -> Div {
-    section("Подготовленный JSON",palette)
+    section("Подготовленный документ", palette)
+        .child(fact("Формат", data.format.label(), palette))
         .child(fact("Версия схемы",data.schema_version.to_string(),palette))
         .child(fact("Строк сравнения (весь принятый отчёт)",data.row_count.to_string(),palette))
-        .child(fact("Фактический размер компактного JSON с переводом строки",format!("{} Б",data.byte_count),palette))
-        .child(TextStyle::Caption.apply(div().whitespace_normal().text_color(palette.color(C::TextSecondary)).child("Предел 10 000 строк сравнения и 4 МиБ сериализованного JSON. Предпросмотр действует не более 5 минут; он не создаёт файл и не разрешает запись без отдельного подтверждения места назначения.")))
+        .child(fact(data.format.size_label(),format!("{} Б",data.byte_count),palette))
+        .child(TextStyle::Caption.apply(div().whitespace_normal().text_color(palette.color(C::TextSecondary)).child("Предел 10 000 строк сравнения и 4 МиБ фактически сериализованного выбранного формата. Подготовленный документ действует не более 5 минут; он не создаёт файл и не разрешает запись без отдельного подтверждения места назначения.")))
 }
 fn side_panel(side: SnapshotSide, data: &SnapshotExportSideData, palette: Palette) -> Div {
     let title = match side {
-        SnapshotSide::A => "Историческая сторона A в JSON",
-        SnapshotSide::B => "Историческая сторона B в JSON",
+        SnapshotSide::A => "Историческая сторона A в отчёте",
+        SnapshotSide::B => "Историческая сторона B в отчёте",
     };
     section(title, palette)
         .child(fact(
@@ -121,20 +188,21 @@ pub fn snapshot_export_preview_panel(data: &SnapshotExportPreviewData, palette: 
     if !preview_valid(data) {
         return panel.child(notice("Документ не подтверждён","Не получены согласованные сведения поддерживаемой схемы, размера и числа строк. Запись недоступна.",true,palette));
     }
-    panel.child(notice("Весь принятый отчёт сравнения A/B, не текущий фильтр","В JSON входят все строки готового сохранённого сравнения, включая только наблюдавшиеся в A/B, несопоставимые и совпадающие метаданные. Фильтры и выбор строки на экране не меняют этот документ. Здесь показаны фактическая сводка и состав полей, а не построчный или побайтовый просмотр JSON. Новое чтение источников или содержимого не выполняется.",false,palette))
+    panel.child(notice("Весь принятый отчёт сравнения A/B, не текущий фильтр","В экспорт входят все строки готового сохранённого сравнения, включая только наблюдавшиеся в A/B, несопоставимые и совпадающие метаданные. Фильтры и выбор строки на экране не меняют этот документ. Здесь показаны фактическая сводка и состав полей, а не построчный или побайтовый просмотр выбранного документа. Новое чтение источников или содержимого не выполняется.",false,palette))
         .child(section("Какие поля записываются",palette)
             .child(TextStyle::Body.apply(div().whitespace_normal().child("Версия схемы, фиксированный тип и область отчёта, ограничения его доказательности, исторические времена и область каждой стороны, тип регистрации, режим, записанные счётчики покрытия и исключений, сопоставимость файловых наблюдений и категории сравнения. Документ не доказывает текущее наличие, равенство содержимого, создание, удаление, замену, переименование, принадлежность, освобождаемое место или разрешение действия.")))
-            .child(TextStyle::Body.apply(div().whitespace_normal().child("Для каждой существующей стороны строки: записанный порядковый номер внутри снимка (не системный идентификатор), тип и происхождение объекта, известные логический и выделенный размеры как десятичные строки либо null, записанное число ссылок, тип реестра, категория владельца и статус чтения значения. Отсутствующие сведения не заменяются нулём или текстом содержимого."))))
+            .child(TextStyle::Body.apply(div().whitespace_normal().child("Для каждой существующей стороны строки: записанный порядковый номер внутри снимка (не системный идентификатор), тип и происхождение объекта, известные логический и выделенный размеры в байтах, записанное число ссылок, тип реестра, категория владельца и статус чтения значения. Отсутствующие сведения не заменяются нулём или текстом содержимого.")))
+            .child(TextStyle::Body.apply(div().whitespace_normal().child(data.format.encoding_note()))))
         .child(notice("Какие сведения исключены","Имя приложения, исходные имена и метки объектов, исходные файловые пути, имена ключей/значений реестра, ID приложения, снимков, планов и физических объектов, SID, хеши, команды, аргументы, сырые значения, содержимое и произвольный текст не входят в документ. Записанные времена и обезличенные метаданные остаются в отчёте; это не гарантия абсолютной анонимности.",false,palette))
         .child(snapshot_diff_summary_panel(&data.counts,data.file_comparability,palette))
         .child(side_panel(SnapshotSide::A,&data.side_a,palette))
         .child(side_panel(SnapshotSide::B,&data.side_b,palette))
-        .child(notice("Следующее действие — только выбор места назначения","Файл не создаётся при предпросмотре или выборе. Допустимо только новое локальное имя .json в существующей подтверждённой собственной папке Documents или Downloads без перенаправления. Запись требует отдельного явного подтверждения точного места.",false,palette))
+        .child(notice("Следующее действие — только выбор места назначения",format!("Файл не создаётся при подготовке или выборе. Допустимо только новое локальное имя .{} в существующей подтверждённой собственной папке Documents или Downloads без перенаправления. Запись требует отдельного явного подтверждения точного места.",data.format.extension()),false,palette))
 }
 
 /// This label is for the *user's output choice* only. The native token and
 /// owner perform the actual destination checks; display does not grant writes.
-fn safe_output_path(path: &str) -> bool {
+fn safe_output_path(path: &str, format: SnapshotExportFormat) -> bool {
     let bytes = path.as_bytes();
     if !(4..=259).contains(&path.encode_utf16().count()) || !bytes[0].is_ascii_alphabetic() || bytes[1]!=b':' || bytes[2]!=b'\\'
         || path.to_ascii_lowercase().contains("s-1-")
@@ -150,7 +218,9 @@ fn safe_output_path(path: &str) -> bool {
         }
         leaf = part;
     }
-    leaf.len() > 5 && leaf.to_ascii_lowercase().ends_with(".json")
+    leaf.rsplit_once('.').is_some_and(|(stem, extension)| {
+        !stem.is_empty() && extension.eq_ignore_ascii_case(format.extension())
+    })
 }
 fn safe_dos_component(part: &str) -> bool {
     if part.is_empty()
@@ -182,10 +252,10 @@ pub fn snapshot_export_destination_panel(
     data: &SnapshotExportDestinationData,
     palette: Palette,
 ) -> Div {
-    let path = safe_output_path(data.path.as_ref()).then_some(&data.path);
+    let path = safe_output_path(data.path.as_ref(), data.preview.format).then_some(&data.path);
     let panel = section("Подтверждение места сохранения", palette)
         .child(recorded_fact(
-            "Точный выбранный путь нового JSON",
+            "Точный выбранный путь нового файла",
             path,
             palette,
         ))
@@ -194,7 +264,7 @@ pub fn snapshot_export_destination_panel(
         return panel.child(notice("Место или документ не подтверждены","Точный безопасно отображаемый путь либо действительные сведения предпросмотра отсутствуют; запись не подтверждается.",true,palette));
     }
     panel.child(notice("Будет создан новый файл только по этому точному пути","Допустима только подтверждённая локальная существующая собственная папка Documents или Downloads без перенаправления. Создание не перезаписывает существующий файл. Новые каталоги не создаются; точный выбранный путь хранится только в памяти текущей области.",false,palette))
-        .child(TextStyle::Body.apply(div().whitespace_normal().child("Сохраняется весь подготовленный обезличенный JSON сравнения A/B, не текущий фильтр. Нажатие отдельной кнопки сохранения означает явное подтверждение создания этого нового файла, а не публикацию, отправку или открытие отчёта.")))
+        .child(TextStyle::Body.apply(div().whitespace_normal().child(format!("Сохраняется весь подготовленный обезличенный отчёт сравнения A/B в точном формате {}, не текущий фильтр. Нажатие отдельной кнопки сохранения означает явное подтверждение создания этого нового файла, а не публикацию, отправку или открытие отчёта.",data.preview.format.label()))))
         .child(notice("Если запись не подтвердится","Возможно создание неполного или непроверенного файла. Он не будет автоматически удалён, перезаписан или повторно создан. Программа не открывает и не отправляет этот файл автоматически.",true,palette))
 }
 
@@ -216,7 +286,7 @@ fn result_valid(data: &SnapshotExportResultData) -> bool {
 fn result_notice(status: SnapshotExportWriteStatus) -> (&'static str, &'static str, bool) {
     match status {
         SnapshotExportWriteStatus::Saved => (
-            "Новый JSON сохранён и проверен",
+            "Новый файл сохранён и проверен",
             "Подтверждено создание нового файла, сброс записанных данных и полная побайтовая сверка с подготовленным документом в том же новом файле. Это не гарантия его состояния после закрытия. Файл не открывался для просмотра и не отправлялся автоматически.",
             false,
         ),
@@ -291,9 +361,14 @@ pub fn snapshot_export_result_panel(data: &SnapshotExportResultData, palette: Pa
     } else {
         data.path
             .as_ref()
-            .filter(|path| safe_output_path(path.as_ref()))
+            .filter(|path| safe_output_path(path.as_ref(), data.format))
     };
-    let panel = section("Результат сохранения JSON", palette)
+    let panel = section("Результат сохранения отчёта", palette)
+        .child(fact(
+            "Формат выполненного запроса",
+            data.format.label(),
+            palette,
+        ))
         .child(notice(title, detail, warning, palette))
         .child(recorded_fact(
             "Место назначения текущей области",
@@ -331,7 +406,7 @@ pub fn snapshot_export_result_panel(data: &SnapshotExportResultData, palette: Pa
     } else {
         panel
     };
-    panel.child(TextStyle::Caption.apply(div().whitespace_normal().text_color(palette.color(C::TextSecondary)).child("Никакого автоматического повторения, удаления, перезаписи, открытия или отправки. Проверенный JSON относится к выбранному историческому сравнению, не к текущему состоянию системы и не к действию удаления.")))
+    panel.child(TextStyle::Caption.apply(div().whitespace_normal().text_color(palette.color(C::TextSecondary)).child("Никакого автоматического повторения, удаления, перезаписи, открытия или отправки. Проверенный отчёт относится к выбранному историческому сравнению, не к текущему состоянию системы и не к действию удаления.")))
 }
 
 #[cfg(test)]
@@ -340,6 +415,7 @@ mod tests {
     #[test]
     fn verified_size_and_creation_uncertainty_are_distinct() {
         let mut result = SnapshotExportResultData {
+            format: SnapshotExportFormat::Json,
             status: SnapshotExportWriteStatus::Saved,
             bytes_written: 64,
             byte_count: 64,
@@ -361,10 +437,29 @@ mod tests {
             result_notice(SnapshotExportWriteStatus::CreationUnconfirmed).0,
             "Создание не подтверждено"
         );
-        assert!(safe_output_path(r"C:\Synthetic\Documents\report.json"));
-        assert!(!safe_output_path(r"\\Server\Share\report.json"));
-        assert!(!safe_output_path(r"C:\S-1-0\report.json"));
-        assert!(!safe_output_path(r"C:\Synthetic\.json"));
-        assert!(!safe_output_path(r"C:\Synthetic\COM¹.json"));
+        use SnapshotExportFormat::{Csv, Html, Json};
+        assert!(safe_output_path(
+            r"C:\Synthetic\Documents\report.json",
+            Json
+        ));
+        assert!(!safe_output_path(r"\\Server\Share\report.json", Json));
+        assert!(!safe_output_path(r"C:\S-1-0\report.json", Json));
+        assert!(!safe_output_path(r"C:\Synthetic\.json", Json));
+        assert!(!safe_output_path(r"C:\Synthetic\COM¹.json", Json));
+        assert!(safe_output_path(r"C:\Synthetic\Documents\report.CSV", Csv));
+        assert!(safe_output_path(
+            r"C:\Synthetic\Documents\report.html",
+            Html
+        ));
+        assert!(!safe_output_path(
+            r"C:\Synthetic\Documents\report.json",
+            Csv
+        ));
+        assert!(!safe_output_path(
+            r"C:\Synthetic\Documents\report.htm",
+            Html
+        ));
+        assert!(!safe_output_path(r"C:\Synthetic\LPT².csv", Csv));
+        assert!(!safe_output_path(r"C:\Synthetic\.html", Html));
     }
 }

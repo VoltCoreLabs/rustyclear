@@ -43,9 +43,19 @@ fn side(value: &d::SnapshotExportSide) -> u::SnapshotExportSideData {
         }),
     }
 }
+fn format(value: d::SnapshotExportFormat) -> u::SnapshotExportFormat {
+    use d::SnapshotExportFormat as D;
+    use u::SnapshotExportFormat as U;
+    match value {
+        D::Json => U::Json,
+        D::Csv => U::Csv,
+        D::Html => U::Html,
+    }
+}
 fn preview(packet: &PreparedSnapshotExport) -> u::SnapshotExportPreviewData {
     let document = packet.document();
     u::SnapshotExportPreviewData {
+        format: format(packet.format()),
         schema_version: document.schema_version(),
         row_count: document.row_count() as usize,
         byte_count: packet.byte_count(),
@@ -101,33 +111,87 @@ pub(super) fn screen(desktop: &Desktop, palette: Palette, cx: &Context<Desktop>)
         ui,
     ));
     let current = desktop.snapshot_export_binding() == state.binding && state.binding.is_some();
+    let format_current = state.format;
     let valid = current
         && !state.busy()
-        && state.packet().is_some_and(|p| p.is_current())
+        && state
+            .packet()
+            .is_some_and(|p| p.is_current() && Some(p.format()) == format_current)
         && desktop.native_scan_available();
-    if valid && matches!(state.phase, ExportPhase::Preview | ExportPhase::Destination) {
-        actions = actions.child(action(
-            "export-choose",
-            if state.phase == ExportPhase::Destination {
-                "Выбрать другой файл…"
-            } else {
-                "Выбрать файл…"
-            },
-            ButtonVariant::Secondary,
-            &desktop.export_choose_focus,
-            Command::ExportChoose(generation),
-            ui,
-        ));
+    if current
+        && !state.busy()
+        && desktop.native_scan_available()
+        && state.phase == ExportPhase::Format
+    {
+        for (index, candidate) in [
+            d::SnapshotExportFormat::Json,
+            d::SnapshotExportFormat::Csv,
+            d::SnapshotExportFormat::Html,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            actions = actions.child(action(
+                [
+                    "export-format-json",
+                    "export-format-csv",
+                    "export-format-html",
+                ][index],
+                candidate.label(),
+                if format_current == Some(candidate) {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Secondary
+                },
+                &desktop.export_format_focus[index],
+                Command::ExportSelectFormat(generation, candidate),
+                ui,
+            ));
+        }
+        if let Some(selected) = format_current {
+            actions = actions.child(action(
+                "export-prepare",
+                match selected {
+                    d::SnapshotExportFormat::Json => "Подготовить JSON",
+                    d::SnapshotExportFormat::Csv => "Подготовить CSV",
+                    d::SnapshotExportFormat::Html => "Подготовить HTML",
+                },
+                ButtonVariant::Primary,
+                &desktop.export_prepare_focus,
+                Command::ExportPrepare(generation, selected),
+                ui,
+            ));
+        }
     }
-    if valid && state.phase == ExportPhase::Destination && state.destination().is_some() {
-        actions = actions.child(action(
-            "export-save",
-            "Сохранить новый JSON",
-            ButtonVariant::Primary,
-            &desktop.export_save_focus,
-            Command::ExportSave(generation),
-            ui,
-        ));
+    if valid && let Some(selected) = format_current {
+        if matches!(state.phase, ExportPhase::Preview | ExportPhase::Destination) {
+            actions = actions.child(action(
+                "export-choose",
+                if state.phase == ExportPhase::Destination {
+                    "Выбрать другой файл…"
+                } else {
+                    "Выбрать файл…"
+                },
+                ButtonVariant::Secondary,
+                &desktop.export_choose_focus,
+                Command::ExportChoose(generation, selected),
+                ui,
+            ));
+        }
+        if state.phase == ExportPhase::Destination && state.destination().is_some() {
+            actions = actions.child(action(
+                "export-save",
+                match selected {
+                    d::SnapshotExportFormat::Json => "Сохранить новый JSON",
+                    d::SnapshotExportFormat::Csv => "Сохранить новый CSV",
+                    d::SnapshotExportFormat::Html => "Сохранить новый HTML",
+                },
+                ButtonVariant::Primary,
+                &desktop.export_save_focus,
+                Command::ExportSave(generation, selected),
+                ui,
+            ));
+        }
     }
     if !state.writing()
         && let Some(cancel_generation) = state.cancel_generation()
@@ -142,6 +206,7 @@ pub(super) fn screen(desktop: &Desktop, palette: Palette, cx: &Context<Desktop>)
         ));
     }
     let body = match state.phase {
+        ExportPhase::Format => u::snapshot_export_format_panel(format_current.map(format), palette),
         ExportPhase::Preview | ExportPhase::Choosing => state.packet().map_or_else(
             || div().child("Документ не подготовлен."),
             |packet| u::snapshot_export_preview_panel(&preview(packet), palette),
@@ -183,7 +248,7 @@ pub(super) fn screen(desktop: &Desktop, palette: Palette, cx: &Context<Desktop>)
             }),
         )
         .child(page_title(
-            "Экспорт JSON · без исходных личных меток",
+            "Экспорт отчёта · без исходных личных меток",
             "Отдельная подготовка и подтверждение нового локального файла. Ничего не отправляется.",
             palette,
         ))
@@ -207,6 +272,7 @@ fn receipt_panel(receipt: &ExportReceipt, palette: Palette) -> Div {
     match receipt.outcome {
         Ok(result) => u::snapshot_export_result_panel(
             &u::SnapshotExportResultData {
+                format: format(receipt.format),
                 status: status(result.status),
                 bytes_written: result.bytes_written,
                 byte_count: receipt.expected_bytes,
@@ -221,6 +287,10 @@ fn receipt_panel(receipt: &ExportReceipt, palette: Palette) -> Div {
             .child(
                 TextStyle::BodyEmphasis
                     .apply(div().child("Запись не начата: запрос не допущен к созданию файла.")),
+            )
+            .child(
+                TextStyle::Caption
+                    .apply(div().child(format!("Запрошенный формат: {}", receipt.format.label()))),
             )
             .child(TextStyle::Body.apply(div().whitespace_normal().child(error.label()))),
     }
@@ -263,6 +333,12 @@ pub(crate) fn snapshot_export_status(
     }
     if state.writing() {
         return panel
+            .when_some(state.pending_format(), |this, format| {
+                this.child(
+                    TextStyle::Caption
+                        .apply(div().child(format!("Запрошенный формат: {}", format.label()))),
+                )
+            })
             .child(
                 TextStyle::Caption.apply(
                     div().whitespace_normal().child(
