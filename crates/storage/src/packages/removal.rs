@@ -481,10 +481,11 @@ impl Store {
     ) -> Result<PackageRemovalAttemptRecord, StorageError> {
         // After the call the journal must preserve uncertainty even if the
         // current token is lost; never infer exact absence under another owner.
-        if owner_now().ok().as_ref() != Some(&attempt.owner) && observed.api_attempts != 0 {
-            if observed.post_attempts != 0 {
-                observed.post_state = PackageRemovalPostState::Unavailable;
-            }
+        if owner_now().ok().as_ref() != Some(&attempt.owner)
+            && observed.api_attempts != 0
+            && observed.post_attempts != 0
+        {
+            observed.post_state = PackageRemovalPostState::Unavailable;
         }
         let (now, _) = self.review_clock.now()?;
         self.finish_package_at(attempt, observed, now)
@@ -659,7 +660,8 @@ fn bridge_binding(
     if !mapped {
         return Err(invalid());
     }
-    let raw:Option<(Option<Vec<u8>>,Option<Vec<u8>>)>=sql("package_bridge_record_bound",connection.query_row(
+    type BoundedBridgeRow = (Option<Vec<u8>>, Option<Vec<u8>>);
+    let raw:Option<BoundedBridgeRow>=sql("package_bridge_record_bound",connection.query_row(
         "SELECT CASE WHEN typeof(a.record)='blob' AND length(a.record) BETWEEN 1 AND 4096 THEN a.record END,CASE WHEN typeof(i.identity)='blob' AND length(i.identity) BETWEEN 1 AND 4096 THEN i.identity END FROM applications a JOIN identities i ON i.application_id=a.id WHERE a.id=?1",
         [app.to_string()],|r|Ok((r.get(0)?,r.get(1)?))).optional())?;
     let Some((Some(record), Some(raw_identity))) = raw else {
