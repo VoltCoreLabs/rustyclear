@@ -48,6 +48,8 @@ pub enum StorageError {
     PackageCancelled,
     #[error("Выбранная регистрация не подходит для проверки данных семейства")]
     PackageDataIneligible,
+    #[error("Выбранная регистрация не подходит для проверки удаления пакета")]
+    PackageRemovalIneligible,
     #[error("Проверка деинсталлятора устарела")]
     UninstallPreflightStale,
     #[error("Проверка деинсталлятора отменена")]

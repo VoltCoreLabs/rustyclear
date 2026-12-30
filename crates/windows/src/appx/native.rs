@@ -37,9 +37,9 @@ const PACKAGE_TYPES: PackageTypes = PackageTypes(
         | PackageTypes::Optional.0,
 );
 
-struct Apartment;
+pub(super) struct Apartment;
 impl Apartment {
-    fn initialize() -> windows::core::Result<Self> {
+    pub(super) fn initialize() -> windows::core::Result<Self> {
         // SAFETY: this worker initializes its own MTA. Both S_OK and S_FALSE
         // are successful and need a balanced RoUninitialize. No STA fallback.
         unsafe { RoInitialize(RO_INIT_MULTITHREADED) }?;
@@ -54,7 +54,7 @@ impl Drop for Apartment {
         unsafe { RoUninitialize() };
     }
 }
-fn timestamp() -> Option<TimestampMs> {
+pub(super) fn timestamp() -> Option<TimestampMs> {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()?
@@ -379,7 +379,7 @@ impl Scan<'_> {
 }
 /// Exact non-lossy ASCII identity slices: HSTRING's pinned implementation is
 /// Deref<[u16]>. Do not rely on lossy conversion or NUL-terminated pointer scans.
-fn ascii_identity(wide: &[u16], min: usize, max: usize) -> Option<String> {
+pub(super) fn ascii_identity(wide: &[u16], min: usize, max: usize) -> Option<String> {
     if !(min..=max).contains(&wide.len()) || wide.iter().any(|&unit| !(0x21..=0x7e).contains(&unit))
     {
         return None;
@@ -443,7 +443,7 @@ fn contains_owner_sid(text: &str, owner: &UserSid) -> bool {
     text.to_ascii_lowercase()
         .contains(&owner.as_str().to_ascii_lowercase())
 }
-fn architecture(value: ProcessorArchitecture) -> Arch {
+pub(super) fn architecture(value: ProcessorArchitecture) -> Arch {
     match value {
         ProcessorArchitecture::X86 => Arch::X86,
         ProcessorArchitecture::X64 => Arch::X64,
@@ -454,7 +454,7 @@ fn architecture(value: ProcessorArchitecture) -> Arch {
         _ => Arch::Unknown,
     }
 }
-fn signature(value: NativeSignature) -> Signature {
+pub(super) fn signature(value: NativeSignature) -> Signature {
     match value {
         NativeSignature::None => Signature::None,
         NativeSignature::Developer => Signature::Developer,

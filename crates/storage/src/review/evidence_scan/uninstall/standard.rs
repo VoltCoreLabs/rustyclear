@@ -9,10 +9,9 @@ use crate::{
     },
 };
 use rustyclear_domain::{
-    ObjectId, OperationHeader, OperationId, OperationPhaseTransition, OperationStatus,
-    StandardAttemptOrigin, StandardAttemptRecord, StandardExecutionObservation,
-    StandardImageObservation, StandardPreparationStatus, StandardProviderReview, StepIntent,
-    StepKey, StepOutcome,
+    ObjectId, OperationHeader, OperationId, OperationStatus, StandardAttemptOrigin,
+    StandardAttemptRecord, StandardExecutionObservation, StandardImageObservation,
+    StandardPreparationStatus, StandardProviderReview, StepIntent, StepKey, StepOutcome,
 };
 use rustyclear_windows::standard_uninstall::StandardPrepared;
 use std::num::NonZeroU32;
@@ -607,6 +606,7 @@ fn standard_plan(
 }
 
 pub(crate) fn ensure_no_unresolved_standard(connection: &Connection) -> Result<(), StorageError> {
+    crate::packages::ensure_no_unresolved_package(connection)?;
     let unresolved:bool=sql("standard_unresolved_guard",connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM standard_uninstall_attempts a LEFT JOIN steps s ON s.operation_id=a.operation_id AND s.step_index=a.step_index WHERE a.observation IS NULL OR s.outcome IS NULL OR s.reconciliation<>0)",
         [],|r|r.get(0)))?;
@@ -634,6 +634,7 @@ pub(crate) fn reject_standard_operation(
     connection: &Connection,
     id: OperationId,
 ) -> Result<(), StorageError> {
+    crate::packages::reject_package_operation(connection, id)?;
     let exists: bool = sql(
         "standard_operation_guard",
         connection.query_row(
@@ -652,6 +653,7 @@ pub(crate) fn reject_standard_plan(
     connection: &Connection,
     id: PlanId,
 ) -> Result<(), StorageError> {
+    crate::packages::reject_package_plan(connection, id)?;
     let exists:bool=sql("standard_plan_guard",connection.query_row("SELECT EXISTS(SELECT 1 FROM standard_uninstall_attempts a JOIN operations o ON o.id=a.operation_id WHERE o.plan_id=?1)",[id.to_string()],|r|r.get(0)))?;
     if exists {
         Err(StorageError::Conflict("dedicated standard plan"))
@@ -786,10 +788,11 @@ pub(crate) fn read_standard_attempt(
         }
         _ => return Err(StorageError::CorruptDatabase),
     }
-    verify_attempt_audit(
+    crate::journal::verify_provider_attempt_audit(
         connection,
-        &origin,
-        observation.as_ref(),
+        origin.key,
+        origin.confirmed_at,
+        observation.and_then(|o| o.finished_at),
         header.status(),
         effective,
     )?;
@@ -798,87 +801,4 @@ pub(crate) fn read_standard_attempt(
         observation,
         reconciliation_required: reconciliation,
     }))
-}
-
-// Exact post-v6 phase/intent/outcome chronology, including the missing-outcome
-// interruption. No legacy phase or synthetic terminal state is reconstructed.
-fn verify_attempt_audit(
-    connection: &Connection,
-    origin: &StandardAttemptOrigin,
-    observed: Option<&StandardExecutionObservation>,
-    status: OperationStatus,
-    effective: TimestampMs,
-) -> Result<(), StorageError> {
-    let terminal = status != OperationStatus::Uninstalling;
-    let expected = 5 + usize::from(observed.is_some()) + usize::from(terminal);
-    let mut statement = sql("standard_audit_rows",connection.prepare(
-        "SELECT a.event,a.step_index,a.recorded_at,p.record,a.sequence,(SELECT legacy_audit_through FROM history_version WHERE singleton=1) FROM audit a LEFT JOIN audit_phase_transitions p ON p.audit_sequence=a.sequence WHERE a.operation_id=?1 ORDER BY a.sequence LIMIT 8"))?;
-    let rows = sql(
-        "standard_audit_query",
-        statement.query_map([origin.key.operation_id.to_string()], |r| {
-            Ok((
-                r.get::<_, u8>(0)?,
-                r.get::<_, Option<u32>>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, Option<Vec<u8>>>(3)?,
-                r.get::<_, i64>(4)?,
-                r.get::<_, i64>(5)?,
-            ))
-        }),
-    )?;
-    let mut count = 0usize;
-    for row in rows {
-        let (event, index, at, phase, seq, watermark) = sql("standard_audit_row", row)?;
-        if count >= expected || seq <= watermark || watermark < 0 {
-            return Err(StorageError::CorruptDatabase);
-        }
-        let at = TimestampMs::new(at).map_err(|_| StorageError::CorruptDatabase)?;
-        match count {
-            0 if event == 1 && index.is_none() && phase.is_none() && at == origin.confirmed_at => {}
-            1..=3 if event == 4 && index.is_none() && at == origin.confirmed_at => {
-                let (from, to) = match count {
-                    1 => (OperationStatus::Pending, OperationStatus::Preparing),
-                    2 => (
-                        OperationStatus::Preparing,
-                        OperationStatus::AwaitingConfirmation,
-                    ),
-                    _ => (
-                        OperationStatus::AwaitingConfirmation,
-                        OperationStatus::Uninstalling,
-                    ),
-                };
-                let actual: OperationPhaseTransition =
-                    decode(phase.as_deref().ok_or(StorageError::CorruptDatabase)?)?;
-                let expected = OperationPhaseTransition::new(from, to, at, None)
-                    .map_err(|_| StorageError::CorruptDatabase)?;
-                if actual != expected {
-                    return Err(StorageError::CorruptDatabase);
-                }
-            }
-            4 if event == 2 && index == Some(0) && phase.is_none() && at == origin.confirmed_at => {
-            }
-            5 if event == 3
-                && index == Some(0)
-                && phase.is_none()
-                && at == effective
-                && observed
-                    .is_some_and(|o| o.finished_at.is_some_and(|finished| finished <= at)) => {}
-            6 if terminal && event == 4 && index.is_none() && at == effective => {
-                let actual: OperationPhaseTransition =
-                    decode(phase.as_deref().ok_or(StorageError::CorruptDatabase)?)?;
-                let expected =
-                    OperationPhaseTransition::new(OperationStatus::Uninstalling, status, at, None)
-                        .map_err(|_| StorageError::CorruptDatabase)?;
-                if actual != expected {
-                    return Err(StorageError::CorruptDatabase);
-                }
-            }
-            _ => return Err(StorageError::CorruptDatabase),
-        }
-        count += 1;
-    }
-    if count != expected {
-        return Err(StorageError::CorruptDatabase);
-    }
-    Ok(())
 }

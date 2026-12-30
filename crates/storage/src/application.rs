@@ -44,6 +44,7 @@ impl Store {
             self.connection
                 .transaction_with_behavior(TransactionBehavior::Immediate),
         )?;
+        crate::packages::reject_package_application(&txn, application.id)?;
         let owner: Option<String> = sql(
             "identity_owner",
             txn.query_row(
@@ -127,6 +128,7 @@ impl Store {
                 .transaction_with_behavior(TransactionBehavior::Immediate),
         )?;
         crate::review::reject_standard_plan(&txn, plan.id())?;
+        crate::packages::reject_package_application(&txn, plan.application_id())?;
         if plan.mode() != rustyclear_domain::PlanMode::DryRun {
             crate::review::ensure_no_unresolved_standard(&txn)?;
         }

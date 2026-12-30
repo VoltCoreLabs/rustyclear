@@ -1,6 +1,7 @@
 //! Read-only registered packages for the current ordinary Windows owner.
 mod dependencies;
 mod family_data;
+pub(super) mod removal;
 use super::{history::utc_label, page_title, panel};
 use crate::{
     app::{CloseDetails, Command, Desktop, ListNext, ListOpen, ListPrevious},
@@ -197,6 +198,9 @@ pub(crate) fn packages(desktop: &Desktop, palette: Palette, cx: &Context<Desktop
             );
     }
     if let PackagePage::Detail(id) = state.page {
+        if state.removal.open() {
+            return removal::detail(desktop, palette, cx, screen);
+        }
         if state.family_data.open {
             return family_data::detail(desktop, palette, cx, screen);
         }

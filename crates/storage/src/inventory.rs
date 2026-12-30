@@ -9,6 +9,7 @@ pub use details::{
     RegistrationMetadata, RegistrationState,
 };
 pub(crate) use details::{ShortcutSourceCount, shortcut_source_counts};
+pub(crate) use identity::{MAX_IDENTITIES, MAX_IDENTITY_BYTES};
 
 use rusqlite::{Connection, TransactionBehavior, params};
 use rustyclear_domain::{

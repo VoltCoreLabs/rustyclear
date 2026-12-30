@@ -1,3 +1,4 @@
+mod package_removal;
 mod standard;
 use super::{banner, page_layout, page_title};
 use crate::{
@@ -316,6 +317,30 @@ fn detail_screen(desktop: &Desktop, palette: Palette, cx: &Context<Desktop>) -> 
         && Some(attempt.origin.key.operation_id) == operation
     {
         page = page.child(standard::panel(attempt, palette));
+    }
+    if desktop.history.ready()
+        && let Some(detail) = desktop.history.detail.as_deref()
+        && let Some(attempt) = detail.package_removal_attempt.as_ref()
+    {
+        let origin = &attempt.origin;
+        let entry = &detail.entry;
+        if Some(origin.key.operation_id) == operation
+            && origin.key.operation_id == entry.operation_id
+            && origin.application_id == entry.application_id
+            && origin.plan_id == entry.plan_id
+            && origin.plan_revision == entry.revision
+            && entry.plan_mode == rustyclear_domain::PlanMode::Standard
+            && entry.scope == rustyclear_storage::HistoryScope::User
+            && origin.validate().is_ok()
+            && attempt
+                .observation
+                .as_ref()
+                .is_none_or(|value| value.validate().is_ok())
+        {
+            page = page.child(package_removal::panel(attempt, palette));
+        } else {
+            page = page.child(TextStyle::Caption.apply(div().whitespace_normal().text_color(palette.color(ColorRole::Warning)).child("Дополнительная запись удаления пакета не согласована с текущей записью журнала.")));
+        }
     }
     page.child(TextStyle::Caption.apply(div().text_color(palette.color(ColorRole::TextSecondary)).child("Экспорт отчётов будет отдельной функцией. Копирование доступно только для явно записанного числового кода ошибки. Журнал не запускает и не повторяет операции.")))
 }
