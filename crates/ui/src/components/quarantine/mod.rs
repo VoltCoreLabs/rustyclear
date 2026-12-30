@@ -2,6 +2,7 @@
 //! neither a current verified payload nor an authority to alter the original.
 //! Only the owning screen may request a separately consented copy verification.
 
+mod backup_only;
 mod detail;
 mod lifecycle;
 mod policy;
@@ -10,6 +11,13 @@ mod registry_lifecycle;
 mod table;
 mod verification;
 
+pub use backup_only::{
+    QuarantineCopyAttemptData, QuarantineCopyDisposition, QuarantineCopyIoData,
+    QuarantineCopyObservationData, QuarantineCopyPayloadEffect, QuarantineCopyReason,
+    QuarantineCopyReviewData, QuarantineCopyReviewStatus, QuarantineCopySettingsData,
+    QuarantineCopyVaultEffect, QuarantineCopyVaultStatus, quarantine_copy_attempt_panel,
+    quarantine_copy_review_consent_panel, quarantine_copy_review_panel,
+};
 pub use detail::quarantine_detail_panel;
 pub use lifecycle::{
     QuarantineFileLifecycleData, QuarantineRestoreCopyDisposition, QuarantineRestoreCopyIntentData,
@@ -229,6 +237,8 @@ pub struct QuarantineRowData {
     pub application: SharedString,
     pub kind: QuarantinePayloadKind,
     pub status: QuarantineManifestStatus,
+    /// Actual typed BackupOnly outcome, present only for a recorded observation.
+    pub copy_disposition: Option<QuarantineCopyDisposition>,
     /// The linked durable BackUp step remains unresolved, independently of receipt.
     pub journal_unresolved: bool,
     /// Recorded separate-copy intent is unresolved, independent of BackUp.
@@ -239,6 +249,48 @@ pub struct QuarantineRowData {
     pub retention: QuarantineRetention,
     pub expiry: QuarantineExpiryStatus,
     pub expires_at: Option<SharedString>,
+}
+
+impl QuarantineRowData {
+    /// The raw manifest may still be PendingVerification without a receipt.
+    /// A known terminal copy-only result is not an active pending attempt.
+    fn known_no_new_copy(&self) -> bool {
+        self.status == QuarantineManifestStatus::PendingVerification
+            && self.recorded_bytes.is_none()
+            && matches!(
+                self.copy_disposition,
+                Some(
+                    QuarantineCopyDisposition::NotAttempted
+                        | QuarantineCopyDisposition::CollisionNoWrite
+                        | QuarantineCopyDisposition::NoOutput
+                )
+            )
+    }
+    fn presentation_status(&self) -> &'static str {
+        if self.known_no_new_copy() {
+            "Завершено без новой копии"
+        } else {
+            self.status.label()
+        }
+    }
+    fn presentation_status_role(&self) -> C {
+        if self.known_no_new_copy() {
+            C::TextSecondary
+        } else {
+            self.status.role()
+        }
+    }
+    fn presentation_expiry(&self) -> &'static str {
+        if self.known_no_new_copy()
+            && self.expiry == QuarantineExpiryStatus::BlockedUnresolved
+            && !self.journal_unresolved
+            && !self.restore_unresolved
+        {
+            "Срок заблокирован: нет квитанции"
+        } else {
+            self.expiry.label()
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -288,6 +340,8 @@ pub struct QuarantineDetailData {
     pub events: Vec<QuarantineEventData>,
     pub file_lifecycle: Option<QuarantineFileLifecycleData>,
     pub registry_lifecycle: Option<QuarantineRegistryLifecycleData>,
+    /// Actual selected BackupOnly attempt sidecar exists, even if no result yet.
+    pub copy_attempt_recorded: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -439,4 +493,46 @@ fn fact(label: &'static str, value: impl Into<SharedString>, palette: Palette) -
             ),
         )
         .child(TextStyle::Body.apply(div().whitespace_normal().child(value.into())))
+}
+
+#[cfg(test)]
+mod copy_projection_tests {
+    use super::*;
+
+    #[test]
+    fn known_copy_only_no_output_does_not_hide_unresolved_or_legacy_pending() {
+        let mut row = QuarantineRowData {
+            key: ElementId::Name("synthetic".into()),
+            title: "Synthetic".into(),
+            application: "Synthetic".into(),
+            kind: QuarantinePayloadKind::File,
+            status: QuarantineManifestStatus::PendingVerification,
+            copy_disposition: None,
+            journal_unresolved: false,
+            restore_unresolved: false,
+            expected_bytes: 0,
+            recorded_bytes: None,
+            created_at: "synthetic".into(),
+            retention: QuarantineRetention::Days30,
+            expiry: QuarantineExpiryStatus::BlockedUnresolved,
+            expires_at: None,
+        };
+        assert_eq!(
+            row.presentation_status(),
+            QuarantineManifestStatus::PendingVerification.label()
+        );
+        row.copy_disposition = Some(QuarantineCopyDisposition::NoOutput);
+        assert_eq!(row.presentation_status(), "Завершено без новой копии");
+        assert_eq!(
+            row.presentation_expiry(),
+            "Срок заблокирован: нет квитанции"
+        );
+        row.journal_unresolved = true;
+        assert_eq!(
+            row.presentation_expiry(),
+            QuarantineExpiryStatus::BlockedUnresolved.label()
+        );
+        row.copy_disposition = Some(QuarantineCopyDisposition::CreatedUnverified);
+        assert!(!row.known_no_new_copy());
+    }
 }

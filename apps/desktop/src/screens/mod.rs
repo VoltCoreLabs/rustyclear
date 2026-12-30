@@ -8,6 +8,7 @@ mod packages;
 mod portable;
 mod programs;
 mod quarantine;
+mod quarantine_copy;
 mod review;
 mod services;
 mod settings;

@@ -111,7 +111,7 @@ fn stale(error: StorageError) -> StorageError {
 /// Same typed primary source rule as the existing D1 design: the stable
 /// historical canonical IdentityKey may have changed, but the currently
 /// observed provider must be the actual type and uniquely selected identity.
-fn check_primary(
+pub(super) fn check_primary(
     connection: &Connection,
     request: &UninstallProviderRequest,
     evidence: &CurrentEvidence,
@@ -233,7 +233,7 @@ fn latest_graph(
     Ok(header)
 }
 
-fn selected_row(row: &EvidenceGraphRow, application_id: ApplicationId) -> bool {
+pub(super) fn selected_row(row: &EvidenceGraphRow, application_id: ApplicationId) -> bool {
     row.candidate.protection != Protection::Protected
         && row.owners.len() == 1
         && row.owners[0].application_id == application_id

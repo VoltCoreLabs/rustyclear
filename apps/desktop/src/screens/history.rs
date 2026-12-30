@@ -320,6 +320,26 @@ fn detail_screen(desktop: &Desktop, palette: Palette, cx: &Context<Desktop>) -> 
     }
     if desktop.history.ready()
         && let Some(detail) = desktop.history.detail.as_deref()
+        && let Some(attempt) = detail.copy_attempt.as_ref()
+    {
+        let origin = &attempt.origin;
+        let entry = &detail.entry;
+        if Some(origin.key.operation_id) == operation
+            && origin.key.operation_id == entry.operation_id
+            && origin.target.application_id == entry.application_id
+            && origin.plan_id == entry.plan_id
+            && origin.plan_revision == entry.revision
+            && entry.plan_mode == PlanMode::BackupOnly
+            && entry.scope == HistoryScope::User
+            && super::quarantine_copy::valid_attempt(attempt)
+        {
+            page = page.child(super::quarantine_copy::attempt_panel(attempt, palette));
+        } else {
+            page=page.child(TextStyle::Caption.apply(div().whitespace_normal().text_color(palette.color(ColorRole::Warning)).child("Дополнительная запись копирования не согласована с текущей записью журнала.")));
+        }
+    }
+    if desktop.history.ready()
+        && let Some(detail) = desktop.history.detail.as_deref()
         && let Some(attempt) = detail.package_removal_attempt.as_ref()
     {
         let origin = &attempt.origin;
@@ -374,6 +394,7 @@ fn mode_label(mode: PlanMode) -> &'static str {
         PlanMode::Advanced => "Расширенный",
         PlanMode::Deep => "Глубокий",
         PlanMode::Forced => "Принудительный",
+        PlanMode::BackupOnly => "Только резервное копирование",
     }
 }
 fn scope_label(scope: HistoryScope) -> &'static str {

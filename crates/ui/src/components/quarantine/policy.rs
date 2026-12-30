@@ -13,7 +13,8 @@ pub fn quarantine_policy_panel(data: &QuarantinePolicyData, palette: Palette) ->
             "Изменение этих настроек не меняет срок существующей записи, не удаляет копии, не очищает журнал и не запускает автоматическое вытеснение. Наступление срока — только отметка.",
         )))
         .child(fact("Записей в учёте", data.items.to_string(), palette))
-        .child(fact("Ожидают квитанцию", data.pending.to_string(), palette))
+        .child(fact("Манифесты со статусом ожидания проверки", data.pending.to_string(), palette))
+        .child(TextStyle::Caption.apply(div().whitespace_normal().text_color(palette.color(C::TextSecondary)).child("Этот счётчик отражает исходный статус манифеста и может включать известные завершённые попытки без новой копии; это не число выполняющихся операций.")))
         .child(fact("Квитанция записана", data.verified.to_string(), palette))
         .child(fact("Требуют сверки", data.needs_reconciliation.to_string(), palette))
         .child(fact("Зарезервировано по учёту", byte_label(data.reserved_bytes), palette))

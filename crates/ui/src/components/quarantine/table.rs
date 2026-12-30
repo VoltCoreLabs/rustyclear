@@ -178,9 +178,13 @@ pub fn quarantine_row(
         (true, true) => Some("Журнал и копия требуют сверки"),
         (true, false) => Some("Журнал требует сверки"),
         (false, true) => Some("Отдельная копия требует сверки"),
+        (false, false) if data.known_no_new_copy() => Some("Резерв сохранён · без квитанции"),
         (false, false) => None,
     };
-    let mut status_tooltip = data.status.label().to_owned();
+    let mut status_tooltip = data.presentation_status().to_owned();
+    if data.known_no_new_copy() {
+        status_tooltip.push_str("\nИзвестный итог без создания новой копии; квитанция не записана, резерв сохраняется. Это не активная проверка.");
+    }
     if data.journal_unresolved {
         status_tooltip.push_str("\nЖурнал резервирования требует сверки");
     }
@@ -197,8 +201,8 @@ pub fn quarantine_row(
             div()
                 .min_w_0()
                 .truncate()
-                .text_color(palette.color(data.status.role()))
-                .child(data.status.label()),
+                .text_color(palette.color(data.presentation_status_role()))
+                .child(data.presentation_status()),
         );
     if let Some(caption) = status_caption {
         status_cell = status_cell.child(
@@ -206,7 +210,13 @@ pub fn quarantine_row(
                 div()
                     .min_w_0()
                     .truncate()
-                    .text_color(palette.color(C::Warning))
+                    .text_color(palette.color(
+                        if data.journal_unresolved || data.restore_unresolved {
+                            C::Warning
+                        } else {
+                            C::TextSecondary
+                        },
+                    ))
                     .child(caption),
             ),
         );
@@ -215,7 +225,7 @@ pub fn quarantine_row(
     let expiry_tooltip: SharedString = format!(
         "{} · {}\n{}",
         data.retention.label(),
-        data.expiry.label(),
+        data.presentation_expiry(),
         data.expires_at
             .as_ref()
             .map_or("Дата не указана", |date| date.as_ref())
@@ -314,7 +324,7 @@ pub fn quarantine_row(
                                 .min_w_0()
                                 .truncate()
                                 .text_color(palette.color(data.expiry.role()))
-                                .child(data.expiry.label()),
+                                .child(data.presentation_expiry()),
                         ),
                     )
                     .tooltip(tooltip_builder(expiry_tooltip, palette)),

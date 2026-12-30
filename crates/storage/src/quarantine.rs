@@ -23,6 +23,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+pub(crate) mod copy_attempt;
 mod file_lifecycle;
 mod recovery_worklist;
 mod registry_lifecycle;
@@ -50,6 +51,7 @@ pub struct QuarantineListEntry {
     pub expiry: QuarantineExpiryStatus,
     pub journal_unresolved: bool,
     pub restore_unresolved: bool,
+    pub copy_disposition: Option<rustyclear_domain::QuarantineCopyDisposition>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QuarantineAccounting {
@@ -86,6 +88,7 @@ pub struct QuarantineDetail {
     pub events: Vec<QuarantineEvent>,
     pub file_lifecycle: Option<QuarantineFileLifecycle>,
     pub registry_lifecycle: Option<QuarantineRegistryLifecycle>,
+    pub copy_attempt: Option<rustyclear_domain::QuarantineCopyAttemptRecord>,
 }
 /// Private-construction inspection packet from the exact selected record;
 /// native code must independently compare the actual current owner before
@@ -566,7 +569,9 @@ fn list_entry(
     } else {
         QuarantineExpiryStatus::NotScheduled
     };
+    let copy_disposition = copy_attempt::copy_list_disposition(connection, &record.manifest)?;
     Ok(QuarantineListEntry {
+        copy_disposition,
         record,
         application_name: HistoryApplicationName::RecordedAtStart(name),
         expires_at,
@@ -786,8 +791,17 @@ impl Store {
             file_lifecycle.as_ref(),
             registry_lifecycle.as_ref(),
         )?;
+        let copy_attempt =
+            copy_attempt::read_copy_attempt(&txn, entry.record.manifest.step.operation_id)?;
+        if copy_attempt
+            .as_ref()
+            .is_some_and(|r| r.origin.manifest_id != entry.record.manifest.id)
+        {
+            return Err(StorageError::CorruptDatabase);
+        }
         sql("quarantine_detail_end", txn.commit())?;
         Ok(QuarantineDetail {
+            copy_attempt,
             entry,
             events,
             file_lifecycle,
@@ -809,6 +823,14 @@ impl Store {
         let (record, _, _) = read_record(&txn, id, watermark)?;
         if record.revision != expected_revision {
             return Err(StorageError::Conflict("quarantine item revision"));
+        }
+        let copy_attempt =
+            copy_attempt::read_copy_attempt(&txn, record.manifest.step.operation_id)?;
+        if copy_attempt
+            .as_ref()
+            .is_some_and(|attempt| attempt.origin.manifest_id != record.manifest.id)
+        {
+            return Err(StorageError::CorruptDatabase);
         }
         let ApplicationScope::User(owner) = record.manifest.scope else {
             return Err(StorageError::CorruptDatabase);

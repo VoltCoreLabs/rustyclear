@@ -1,6 +1,12 @@
 //! An evidence scan is an explicit, read-only OS observation with local metadata
 //! persistence, not an operation or a privilege authorization.
 use super::*;
+mod backup_copy;
+pub(crate) use backup_copy::read_copy_graph;
+pub use backup_copy::{
+    QuarantineCopyAnchor, QuarantineCopyConfirmation, QuarantineCopyDraft,
+    QuarantineCopyDurableAttempt, QuarantineCopyRequest, QuarantineCopyReviewReport,
+};
 mod disk_match;
 mod msi;
 mod msi_registry;

@@ -54,14 +54,16 @@ pub use shell_preferences::{ShellPreferences, SidebarPreference, WindowGeometry}
 pub use review::{
     DRY_RUN_REVIEW_WINDOW_MS, DiskAnalysisReport, DiskAnalysisRequest, DryRunRequest,
     EvidencePrepareRequest, EvidenceScanAnchor, EvidenceScanHeader, EvidenceScanPage, PlanVersion,
-    PreparedSnapshotExport, ReviewSeal, RuleActivationRequest, RuleAuthorRequest, RuleCatalog,
-    RuleChange, RuleChangeKind, RuleDetail, RuleDraft, RuleSaveMode, RuleSummary, SnapshotChoice,
-    SnapshotCompareReport, SnapshotCompareRequest, SnapshotCoverage, SnapshotExportRequest,
-    SnapshotHistoryCursor, SnapshotHistoryPage, SnapshotHistoryRequest, StandardActionConfirmation,
-    StandardAttemptDraft, StandardDurableAttempt, StandardUninstallReviewReport, StoredDryRun,
-    UninstallPreflightAnchor, UninstallPreflightReport, UninstallPreflightTarget,
-    UninstallProviderRequest, UninstallProviderRequestScope, evidence_app_paths_key,
-    evidence_path_contains, evidence_same_declared_path, project_snapshot_export,
+    PreparedSnapshotExport, QuarantineCopyAnchor, QuarantineCopyConfirmation, QuarantineCopyDraft,
+    QuarantineCopyDurableAttempt, QuarantineCopyRequest, QuarantineCopyReviewReport, ReviewSeal,
+    RuleActivationRequest, RuleAuthorRequest, RuleCatalog, RuleChange, RuleChangeKind, RuleDetail,
+    RuleDraft, RuleSaveMode, RuleSummary, SnapshotChoice, SnapshotCompareReport,
+    SnapshotCompareRequest, SnapshotCoverage, SnapshotExportRequest, SnapshotHistoryCursor,
+    SnapshotHistoryPage, SnapshotHistoryRequest, StandardActionConfirmation, StandardAttemptDraft,
+    StandardDurableAttempt, StandardUninstallReviewReport, StoredDryRun, UninstallPreflightAnchor,
+    UninstallPreflightReport, UninstallPreflightTarget, UninstallProviderRequest,
+    UninstallProviderRequestScope, evidence_app_paths_key, evidence_path_contains,
+    evidence_same_declared_path, project_snapshot_export,
 };
 
 pub struct Store {

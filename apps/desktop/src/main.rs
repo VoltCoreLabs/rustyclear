@@ -1,4 +1,5 @@
 mod app;
+mod backup_copy;
 #[cfg(all(test, target_os = "windows"))]
 mod component_gallery;
 mod disk_analysis;

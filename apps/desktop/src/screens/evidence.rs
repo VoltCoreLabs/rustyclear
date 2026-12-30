@@ -1,5 +1,6 @@
 //! Read-only selected-app evidence: explicit scope, actual coverage and typed
 //! current candidates. The UI can inspect evidence, not select deletion targets.
+mod backup_copy;
 mod msi;
 use super::{banner, history::utc_label, page_title, panel};
 use crate::{
@@ -39,6 +40,9 @@ pub(super) fn evidence_screen(
     palette: Palette,
     cx: &Context<Desktop>,
 ) -> Div {
+    if desktop.backup_copy.visible() {
+        return backup_copy::screen(desktop, palette, cx);
+    }
     let Some(session) = &desktop.evidence.active else {
         return div();
     };
@@ -680,6 +684,10 @@ fn inspector(
     cx: &Context<Desktop>,
 ) -> Div {
     let data = details_data(desktop, session, row);
+    let backup_selection = desktop
+        .backup_copy_selection()
+        .map(|(selection, _)| selection)
+        .filter(|selection| selection.candidate_id == row.candidate.id);
     div()
         .flex_1()
         .min_h_0()
@@ -704,6 +712,13 @@ fn inspector(
             let button=button("evidence-local-rules","Локальные правила этого объекта",ButtonVariant::Secondary,if eligible{ButtonState::Enabled}else{ButtonState::Disabled},palette);
             if eligible{control(button,&desktop.evidence_rules_focus,Command::OpenRulesEvidence(generation,row.candidate.id),cx)}else{button}
         })
+        .child({
+            let eligible=backup_selection;
+            let enabled=eligible.is_some()&&!desktop.backup_copy.busy();
+            let button=button("evidence-backup-copy","Проверить резервное копирование файла",ButtonVariant::Secondary,if enabled{ButtonState::Enabled}else{ButtonState::Disabled},palette);
+            if let Some(selection)=eligible.filter(|_|enabled){control(button,&desktop.backup_copy_open_focus,Command::OpenBackupCopy(selection),cx)}else{button}
+        })
+        .when(backup_selection.is_none(),|this|this.child(TextStyle::Caption.apply(div().whitespace_normal().text_color(palette.color(ColorRole::TextSecondary)).child("Доступна только предварительная проверка одного точного обычного файла текущего пользователя из прежней быстрой выборки заявленного каталога, с одним жёстким именем и известным размером до 64 МиБ."))))
         .when(!desktop.current_rule_target().is_some_and(|target|target.candidate_id==row.candidate.id),|this|this.child(TextStyle::Caption.apply(div().whitespace_normal().text_color(palette.color(ColorRole::TextSecondary)).child("Правило доступно только для точного текущего наблюдения с полностью отображаемым поддерживаемым селектором."))))
         .child(
             div()

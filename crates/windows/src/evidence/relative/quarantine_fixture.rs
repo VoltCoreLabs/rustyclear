@@ -16,13 +16,13 @@ use crate::{
     storage_guard::native::{HeldPath, direct_volume_mapping, qualified_prefixes},
 };
 use rustyclear_domain::{
-    FileIdentity, QuarantineFileSourceSample, QuarantineMetadataStatus, QuarantinePayloadReceipt,
-    QuarantineRestoreCopyDisposition, UserSid,
+    FileIdentity, QuarantineCopyIo, QuarantineCopyReason, QuarantineFileSourceSample,
+    QuarantineMetadataStatus, QuarantinePayloadReceipt, QuarantineRestoreCopyDisposition, UserSid,
 };
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Seek, SeekFrom, Write},
     os::windows::io::{AsRawHandle, FromRawHandle},
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -363,6 +363,53 @@ fn create_new(
     }
     Ok(item)
 }
+/// Only inside the existing fresh authorized synthetic UUID root. Exercise
+/// the same actual fixed vault and payload CREATE_NEW primitive as BackupOnly,
+/// with independently checked fixture scope; no production path/permit bypass.
+fn shared_create_fixture(
+    names: &Names,
+    parent: &HeldPath,
+    leaf: Leaf,
+    owner: &UserSid,
+    clock: &Clock,
+) -> Result<HeldPath, CreateError> {
+    clock.check();
+    if parent.path.as_path() != names.parent(leaf)
+        || !confidential(parent, owner, clock)
+        || review_owner().as_ref() != Ok(owner)
+    {
+        return Err(CreateError::Unavailable);
+    }
+    let child = match leaf {
+        Leaf::Vault => QuarantineChild::Vault,
+        Leaf::Payload => QuarantineChild::Payload(names.backup_ref),
+        _ => return Err(CreateError::Unavailable),
+    };
+    let before = stamp(parent, true, clock);
+    let item = super::backup::create_fixed(parent, before, child, owner, || {
+        if clock.active() {
+            Ok(())
+        } else {
+            Err(QuarantineCopyReason::Limit)
+        }
+    })
+    .map_err(|error| match error {
+        super::backup::CreateFailure::Collision => CreateError::Collision,
+        _ => CreateError::Unavailable,
+    })?;
+    if item.path != names.path(leaf)
+        || id(&item).volume_serial != id(parent).volume_serial
+        || !confidential(&item, owner, clock)
+        || recheck(parent, true).is_none()
+    {
+        return Err(CreateError::Unavailable);
+    }
+    let created = stamp(&item, leaf.directory(), clock);
+    if !super::backup::ordinary(created) || (!leaf.directory() && created.logical != 0) {
+        return Err(CreateError::Unavailable);
+    }
+    Ok(item)
+}
 struct Fixture {
     names: Names,
     owner: UserSid,
@@ -405,7 +452,7 @@ impl Fixture {
         clock.check();
         let root = create_new(&names, target, Leaf::Root, &owner, &clock, None)
             .unwrap_or_else(|_| panic!("fresh protected fixture root could not be created"));
-        let vault = create_new(&names, &root, Leaf::Vault, &owner, &clock, None)
+        let vault = shared_create_fixture(&names, &root, Leaf::Vault, &owner, &clock)
             .unwrap_or_else(|_| panic!("fresh protected fixture vault could not be created"));
         let fixture = Self {
             names,
@@ -462,6 +509,18 @@ impl Fixture {
         known_conflict: Option<&KnownRestore>,
     ) -> Result<HeldPath, CreateError> {
         self.current();
+        if leaf == Leaf::Payload {
+            if known_conflict.is_some() {
+                return Err(CreateError::Unavailable);
+            }
+            return shared_create_fixture(
+                &self.names,
+                self.parent(leaf),
+                leaf,
+                &self.owner,
+                &self.clock,
+            );
+        }
         create_new(
             &self.names,
             self.parent(leaf),
@@ -518,15 +577,21 @@ fn read_fixture(fixture: &Fixture, leaf: Leaf, expected: FileIdentity) -> Retain
             && confidential(&metadata, &fixture.owner, &fixture.clock),
         "fixture file proof"
     );
-    let data = open_relative(
-        parent,
-        &name,
-        path,
-        false,
-        Access::FixtureRead,
-        false,
-        Some(expected.file_id),
-    )
+    let data = if leaf == Leaf::Source {
+        super::backup::source_data(parent, &metadata, before, &fixture.owner, || {
+            fixture.clock.active()
+        })
+    } else {
+        open_relative(
+            parent,
+            &name,
+            path,
+            false,
+            Access::FixtureRead,
+            false,
+            Some(expected.file_id),
+        )
+    }
     .expect("reopen exact test read handle");
     let retained = Retained {
         metadata,
@@ -569,38 +634,23 @@ fn read_payload(fixture: &Fixture, expected: FileIdentity) -> Retained {
 }
 /// One bounded exact sequential sample or copy flow, synthetic files only.
 /// Short/extra stream or short write fails, never retry or compensate.
-fn stream(reader: &mut File, mut writer: Option<&mut File>, bytes: u64, clock: &Clock) -> [u8; 32] {
+fn stream(reader: &mut File, bytes: u64, clock: &Clock) -> [u8; 32] {
     assert!(bytes <= SAMPLE_BYTES as u64);
-    clock.check();
-    reader.seek(SeekFrom::Start(0)).expect("fixture seek");
-    let mut buffer = vec![0u8; CHUNK];
-    let mut sha = Sha256::new();
-    let mut remain = bytes;
-    while remain > 0 {
-        clock.check();
-        let n = remain.min(CHUNK as u64) as usize;
-        assert!(
-            reader.read(&mut buffer[..n]).is_ok_and(|read| read == n),
-            "fixture short read"
-        );
-        clock.check();
-        if let Some(output) = writer.as_deref_mut() {
-            assert!(
-                output.write(&buffer[..n]).is_ok_and(|written| written == n),
-                "fixture short write"
-            );
-            clock.check();
-        }
-        sha.update(&buffer[..n]);
-        remain -= n as u64;
-    }
-    clock.check();
-    assert!(
-        reader.read(&mut buffer[..1]).is_ok_and(|read| read == 0),
-        "fixture exact EOF"
-    );
-    clock.check();
-    sha.finalize().into()
+    super::backup::stream(
+        reader,
+        None,
+        super::backup::Input::Source,
+        bytes,
+        &mut QuarantineCopyIo::default(),
+        || {
+            if clock.active() {
+                Ok(())
+            } else {
+                Err(QuarantineCopyReason::Limit)
+            }
+        },
+    )
+    .expect("fixture shared exact bounded stream")
 }
 fn finish_writer(mut item: HeldPath, fixture: &Fixture, expected_size: u64) -> FileIdentity {
     fixture.clock.check();
@@ -609,6 +659,9 @@ fn finish_writer(mut item: HeldPath, fixture: &Fixture, expected_size: u64) -> F
     item.file.flush().expect("fixture writer flush");
     item.file.sync_all().expect("fixture file flush to storage");
     fixture.clock.check();
+    verified_writer_metadata(item, fixture, expected_size)
+}
+fn verified_writer_metadata(item: HeldPath, fixture: &Fixture, expected_size: u64) -> FileIdentity {
     let actual = stamp(&item, false, &fixture.clock);
     assert!(
         actual.logical == expected_size && confidential(&item, &fixture.owner, &fixture.clock),
@@ -618,12 +671,7 @@ fn finish_writer(mut item: HeldPath, fixture: &Fixture, expected_size: u64) -> F
 }
 fn sample(fixture: &Fixture, file: &mut Retained) -> [u8; 32] {
     file.current(fixture);
-    let sha = stream(
-        &mut file.data.file,
-        None,
-        file.stamp.logical,
-        &fixture.clock,
-    );
+    let sha = stream(&mut file.data.file, file.stamp.logical, &fixture.clock);
     file.current(fixture);
     sha
 }
@@ -640,15 +688,27 @@ fn copy_new(
     // Creation is the only potentially conflicting step. If name exists, no
     // existing destination handle or write occurs.
     let mut writer = fixture.create(to, known_conflict)?;
-    let sha = stream(
+    let sha = super::backup::copy_flush(
         &mut from.data.file,
-        Some(&mut writer.file),
+        &mut writer.file,
         from.stamp.logical,
-        &fixture.clock,
-    );
+        &mut QuarantineCopyIo::default(),
+        || {
+            if fixture.clock.active() {
+                Ok(())
+            } else {
+                Err(QuarantineCopyReason::Limit)
+            }
+        },
+    )
+    .expect("fixture shared copy/flush");
     assert!(&sha == expected, "fixture copy input digest changed");
     from.current(fixture);
-    Ok(finish_writer(writer, fixture, from.stamp.logical))
+    Ok(verified_writer_metadata(
+        writer,
+        fixture,
+        from.stamp.logical,
+    ))
 }
 fn restore(
     fixture: &Fixture,

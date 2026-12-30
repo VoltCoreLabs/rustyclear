@@ -40,6 +40,14 @@ pub enum StorageError {
     PortableCancelled,
     #[error("Запрос карантина отменён")]
     QuarantineCancelled,
+    #[error("Выбранная резервная копия или её область устарели")]
+    QuarantineCopyStale,
+    #[error("Запрос резервного копирования отменён")]
+    QuarantineCopyCancelled,
+    #[error("Не подтверждён текущий владелец резервной копии")]
+    QuarantineCopyOwnerUnavailable,
+    #[error("Выбранный объект не подходит для отдельной резервной копии")]
+    QuarantineCopyIneligible,
     #[error("Область каталога пакетов недоступна")]
     PackageOwnerUnavailable,
     #[error("Наблюдение пакетов или каталог устарели")]

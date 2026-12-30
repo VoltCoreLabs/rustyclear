@@ -33,11 +33,18 @@ pub fn quarantine_detail_panel(
         .child(fact("Источник сведений о приложении", data.application_provenance.clone(), palette))
         .child(fact("Операция по журналу", data.operation.clone(), palette))
         .child(fact("Тип полезной нагрузки", row.kind.label(), palette))
-        .child(fact("Статус по журналу", row.status.label(), palette))
+        .child(fact("Статус по журналу", row.presentation_status(), palette))
         .child(fact("Ревизия записи", data.revision.to_string(), palette))
         .child(fact("Создано", row.created_at.clone(), palette))
         .child(fact("Обновлено в манифесте", data.updated_at.clone(), palette))
         .child(fact("Ожидаемый объём по манифесту", byte_label(row.expected_bytes),palette));
+    if row.known_no_new_copy() {
+        recorded = recorded.child(notice(
+            "Известный итог без создания новой копии",
+            "Квитанция не записана, резерв по учёту сохраняется. Отсутствие квитанции при этом записанном результате не означает активное ожидание проверки. Если журнал требует сверки, это указано отдельно. Наличие иных объектов хранилища и исходного файла не устанавливается.",
+            false,palette,
+        ));
+    }
     if row.journal_unresolved {
         recorded = recorded.child(notice(
             "Журнал требует сверки",
@@ -54,7 +61,13 @@ pub fn quarantine_detail_panel(
             palette,
         ));
     }
-    recorded = if data.registry_lifecycle.is_some() {
+    recorded = if data.copy_attempt_recorded {
+        recorded.child(fact(
+            "Исходное расположение по манифесту",
+            "Не отображается для записи отдельного резервного копирования",
+            palette,
+        ))
+    } else if data.registry_lifecycle.is_some() {
         recorded.child(fact(
             "Исходное расположение по манифесту",
             "Не отображается для изолированной записи реестра",
@@ -76,7 +89,7 @@ pub fn quarantine_detail_panel(
         .child(fact("Восстановление по журналу", data.restore_result.label(),palette))
         .child(fact("Срок записи", row.retention.label(),palette))
         .child(fact("Дата наступления срока", row.expires_at.clone().unwrap_or_else(|| "Не указана".into()),palette))
-        .child(fact("Отметка срока", row.expiry.label(),palette))
+        .child(fact("Отметка срока", row.presentation_expiry(),palette))
         .child(TextStyle::Caption.apply(div().whitespace_normal().text_color(palette.color(C::TextSecondary)).child(
             "Наступление срока не является разрешением на удаление. Нерешённые записи не очищаются автоматически; изменение будущих настроек не меняет срок существующей записи.",
         )));
@@ -87,12 +100,16 @@ pub fn quarantine_detail_panel(
         .gap(Spacing::S12.px())
         .child(recorded)
         .child(receipt_panel(data, palette))
-        .child(match row.kind {
-            QuarantinePayloadKind::File => {
-                file_lifecycle_panel(data.file_lifecycle.as_ref(), row.kind, palette)
-            }
-            QuarantinePayloadKind::RegistryValue => {
-                registry_lifecycle_panel(data.registry_lifecycle.as_ref(), palette)
+        .child(if data.copy_attempt_recorded {
+            div()
+        } else {
+            match row.kind {
+                QuarantinePayloadKind::File => {
+                    file_lifecycle_panel(data.file_lifecycle.as_ref(), row.kind, palette)
+                }
+                QuarantinePayloadKind::RegistryValue => {
+                    registry_lifecycle_panel(data.registry_lifecycle.as_ref(), palette)
+                }
             }
         })
         .child(check_panel(data, check, palette))
@@ -131,6 +148,9 @@ fn original_location(location: &SharedString, palette: Palette) -> Div {
 fn receipt_panel(data: &QuarantineDetailData, palette: Palette) -> Div {
     let panel = section("Записанная квитанция резервной копии", palette);
     let Some(receipt) = &data.receipt else {
+        if data.row.known_no_new_copy() {
+            return panel.child(notice("Новая копия не создана по записанному результату","Квитанция не записана. Резерв по учёту сохраняется; без квитанции нативная проверка копии не запускается. Это не проверка наличия иных объектов.",false,palette));
+        }
         return panel.child(notice(
             "Квитанция не записана",
             "Записанное намерение или резервирование не доказывает существование резервной копии. Нативная проверка копии без квитанции не запускается.",
@@ -253,11 +273,9 @@ fn action_blockers(
         restore.push(ActionBlocker::NoReceipt);
     }
     let unresolved = data.row.journal_unresolved
-        || matches!(
-            data.row.status,
-            QuarantineManifestStatus::PendingVerification
-                | QuarantineManifestStatus::NeedsReconciliation
-        );
+        || data.row.status == QuarantineManifestStatus::NeedsReconciliation
+        || (data.row.status == QuarantineManifestStatus::PendingVerification
+            && !data.row.known_no_new_copy());
     if unresolved {
         restore.push(ActionBlocker::UnresolvedManifest);
     }

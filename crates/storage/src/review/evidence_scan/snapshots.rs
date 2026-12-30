@@ -536,6 +536,26 @@ fn cap_graph(
     }
     budget.check()
 }
+/// The dedicated backup-only reader uses exactly the same owner-bound
+/// historical graph bounds before allocating selected graph records.
+pub(super) fn bounded_copy_choice(
+    connection: &Connection,
+    app: ApplicationId,
+    id: EvidenceScanId,
+    owner: &UserSid,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Result<(SnapshotChoice, Vec<u8>), StorageError> {
+    let budget = Budget {
+        cancel,
+        end: deadline.min(Instant::now() + WORK_LIMIT),
+    };
+    budget.check()?;
+    let bound =
+        read_choice(connection, app, id, owner)?.ok_or(StorageError::SnapshotScopeUnavailable)?;
+    cap_graph(connection, &bound.choice, &budget)?;
+    Ok((bound.choice, bound.identity))
+}
 #[derive(PartialEq, Eq)]
 struct RootWitness {
     path: WindowsText,
