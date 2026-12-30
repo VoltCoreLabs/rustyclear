@@ -700,11 +700,11 @@ mod tests {
             None
         ));
         let receipt = view.receipt.as_ref().unwrap();
-        assert_eq!(
-            receipt.outcome.unwrap().status,
-            SnapshotExportWriteStatus::CreatedUnverified
-        );
-        assert_eq!(receipt.outcome.unwrap().bytes_written, 3);
+        let Ok(written) = receipt.outcome else {
+            panic!("expected a recorded creation result");
+        };
+        assert_eq!(written.status, SnapshotExportWriteStatus::CreatedUnverified);
+        assert_eq!(written.bytes_written, 3);
         assert!(receipt.path.is_none());
         assert!(!view.acknowledge(stamp.generation.wrapping_add(1)));
         assert!(view.acknowledge(stamp.generation));
@@ -712,10 +712,10 @@ mod tests {
         view.phase = ExportPhase::Writing;
         let (stamp, _) = view.issue(source, Stage::Write, 20, Some(path.into()));
         view.accept(ExportCompletion::failed(stamp, true), Some(source));
-        assert_eq!(
-            view.receipt.as_ref().unwrap().outcome.unwrap().status,
-            SnapshotExportWriteStatus::OutcomeUnknown
-        );
+        let Ok(written) = view.receipt.as_ref().unwrap().outcome else {
+            panic!("expected an unknown write outcome");
+        };
+        assert_eq!(written.status, SnapshotExportWriteStatus::OutcomeUnknown);
         assert!(view.receipt.as_ref().unwrap().path.is_none());
         assert!(view.acknowledge(stamp.generation));
         view.binding = Some(source);
