@@ -871,7 +871,7 @@ fn ui_status(status: EvidenceCoverageStatus) -> UiCoverage {
         EvidenceCoverageStatus::NotRun => UiCoverage::NotRun,
     }
 }
-fn coverage_row(row: &EvidenceCoverage) -> EvidenceCoverageRow {
+pub(super) fn coverage_row(row: &EvidenceCoverage) -> EvidenceCoverageRow {
     EvidenceCoverageRow {
         source: source_label(row.source).into(),
         status: ui_status(row.status),
@@ -886,7 +886,7 @@ fn coverage_row(row: &EvidenceCoverage) -> EvidenceCoverageRow {
         link_bytes_read: None,
     }
 }
-fn origin_coverage_row(row: &EvidenceOriginCoverage) -> EvidenceCoverageRow {
+pub(super) fn origin_coverage_row(row: &EvidenceOriginCoverage) -> EvidenceCoverageRow {
     EvidenceCoverageRow {
         source: origin_label(row.origin).into(),
         status: ui_status(row.status),
@@ -917,7 +917,7 @@ fn ui_reason(reason: EvidenceOriginReason) -> UiOriginReason {
         EvidenceOriginReason::NotRequested => UiOriginReason::NotRequested,
     }
 }
-fn file_coverage_row(row: &EvidenceFileOriginCoverage) -> EvidenceCoverageRow {
+pub(super) fn file_coverage_row(row: &EvidenceFileOriginCoverage) -> EvidenceCoverageRow {
     EvidenceCoverageRow {
         source: file_origin_label(row.origin).into(),
         status: ui_status(row.status),
@@ -932,7 +932,7 @@ fn file_coverage_row(row: &EvidenceFileOriginCoverage) -> EvidenceCoverageRow {
         link_bytes_read: Some(row.link_bytes_read),
     }
 }
-fn file_origin_label(origin: EvidenceFileOrigin) -> &'static str {
+pub(super) fn file_origin_label(origin: EvidenceFileOrigin) -> &'static str {
     match origin {
         EvidenceFileOrigin::StandardInstallRoot => "Файлы · стандартный заявленный каталог",
         EvidenceFileOrigin::SelectedLocalLowRoot => "Файлы · точный LocalLow",
@@ -964,7 +964,7 @@ fn source_label(source: EvidenceSourceKind) -> &'static str {
         EvidenceSourceKind::Registration => "Точная регистрация приложения",
     }
 }
-fn origin_label(origin: EvidenceOrigin) -> &'static str {
+pub(super) fn origin_label(origin: EvidenceOrigin) -> &'static str {
     match origin {
         EvidenceOrigin::InstallTree => "Заявленный каталог установки",
         EvidenceOrigin::ExactRegistration => "Точная регистрация приложения",

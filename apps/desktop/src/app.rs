@@ -2,6 +2,7 @@ mod packages_flow;
 mod portable_flow;
 mod provider_flow;
 mod quarantine_flow;
+mod snapshot_flow;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -94,6 +95,7 @@ pub(super) enum Page {
     Packages,
     Portable,
     Quarantine,
+    Snapshots,
     History,
     Settings,
 }
@@ -101,6 +103,22 @@ pub(super) enum Page {
 #[derive(Clone, Copy)]
 pub(super) enum Command {
     Open(Page),
+    OpenSnapshots(crate::snapshots::SnapshotAppKey),
+    SnapshotRefresh(u64),
+    SnapshotMove(u64, bool),
+    SnapshotChoose(
+        u64,
+        rustyclear_domain::EvidenceScanId,
+        crate::snapshots::SnapshotSide,
+    ),
+    SnapshotCompare(
+        u64,
+        rustyclear_domain::EvidenceScanId,
+        rustyclear_domain::EvidenceScanId,
+    ),
+    SnapshotFilter(u64, crate::snapshots::SnapshotFilter),
+    SnapshotBack(u64),
+    SnapshotCancel(u64),
     QuarantineRefresh(u64),
     QuarantineBack(u64),
     QuarantineCancel(u64),
@@ -313,6 +331,18 @@ pub(super) struct Desktop {
     search_palette: Palette,
     inspector_overlay: bool,
     pub programs_focus: FocusHandle,
+    pub snapshots: crate::snapshots::SnapshotState,
+    pub snapshot_focus: FocusHandle,
+    pub snapshot_open_focus: FocusHandle,
+    pub snapshot_refresh_focus: FocusHandle,
+    pub snapshot_prev_focus: FocusHandle,
+    pub snapshot_next_focus: FocusHandle,
+    pub snapshot_list_focus: FocusHandle,
+    pub snapshot_a_focus: FocusHandle,
+    pub snapshot_b_focus: FocusHandle,
+    pub snapshot_compare_focus: FocusHandle,
+    pub snapshot_back_focus: FocusHandle,
+    pub snapshot_filter_focus: [FocusHandle; 5],
     pub quarantine: crate::quarantine::QuarantineState,
     pub quarantine_focus: FocusHandle,
     pub quarantine_refresh_focus: FocusHandle,
@@ -597,6 +627,20 @@ impl Desktop {
             inspector_overlay: window.viewport_size().width
                 < gpui::px(rustyclear_ui::theme::geometry::INSPECTOR_OVERLAY_THRESHOLD),
             programs_focus: cx.focus_handle().tab_index(-5).tab_stop(true),
+            snapshots: crate::snapshots::SnapshotState::default(),
+            snapshot_focus: cx.focus_handle().tab_index(-3).tab_stop(true),
+            snapshot_open_focus: cx.focus_handle().tab_index(18).tab_stop(true),
+            snapshot_refresh_focus: cx.focus_handle().tab_index(5).tab_stop(true),
+            snapshot_prev_focus: cx.focus_handle().tab_index(6).tab_stop(true),
+            snapshot_next_focus: cx.focus_handle().tab_index(7).tab_stop(true),
+            snapshot_list_focus: cx.focus_handle().tab_index(14).tab_stop(true),
+            snapshot_a_focus: cx.focus_handle().tab_index(8).tab_stop(true),
+            snapshot_b_focus: cx.focus_handle().tab_index(9).tab_stop(true),
+            snapshot_compare_focus: cx.focus_handle().tab_index(10).tab_stop(true),
+            snapshot_back_focus: cx.focus_handle().tab_index(5).tab_stop(true),
+            snapshot_filter_focus: std::array::from_fn(|i| {
+                cx.focus_handle().tab_index(6 + i as isize).tab_stop(true)
+            }),
             quarantine: crate::quarantine::QuarantineState::default(),
             quarantine_focus: cx.focus_handle().tab_index(-3).tab_stop(true),
             quarantine_refresh_focus: cx.focus_handle().tab_index(5).tab_stop(true),
@@ -699,6 +743,7 @@ impl Desktop {
                 return true;
             };
             view.update(cx, |this, cx| {
+                this.snapshots.leave();
                 this.quarantine.leave();
                 this.packages.leave();
                 this.portable.leave();
@@ -767,6 +812,10 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let snapshot_target = (page == Page::Snapshots)
+            .then(|| self.snapshot_route_target())
+            .flatten();
+        self.snapshots.leave();
         self.quarantine.leave();
         self.packages.leave();
         self.packages_search.update(cx, |input, cx| input.clear(cx));
@@ -789,7 +838,11 @@ impl Desktop {
         self.history_copy_focus.clear();
         self.storage.cancel_history();
         self.page = page;
-        if page == Page::Quarantine {
+        if page == Page::Snapshots {
+            if let Some(job) = self.snapshots.enter(snapshot_target) {
+                self.queue_snapshot(job, window, cx);
+            }
+        } else if page == Page::Quarantine {
             if let Some(job) = self.quarantine.enter() {
                 self.queue_quarantine(job, window, cx);
             }
@@ -840,6 +893,27 @@ impl Desktop {
                     | Command::PackagesFamilyReview(_, _)
                     | Command::PackagesFamilyToggle(_, _, _)
                     | Command::PackagesFamilyStart(_, _, _)
+            )
+        {
+            return;
+        }
+        if self.page == Page::Snapshots
+            && !matches!(
+                command,
+                Command::Open(_)
+                    | Command::SetTheme(_)
+                    | Command::SetSidebarPreference(_)
+                    | Command::ToggleSidebarCompact
+                    | Command::ToggleSidebarGroup(_)
+                    | Command::RetryShellSave
+                    | Command::Refresh
+                    | Command::SnapshotRefresh(_)
+                    | Command::SnapshotMove(_, _)
+                    | Command::SnapshotChoose(_, _, _)
+                    | Command::SnapshotCompare(_, _, _)
+                    | Command::SnapshotFilter(_, _)
+                    | Command::SnapshotBack(_)
+                    | Command::SnapshotCancel(_)
             )
         {
             return;
@@ -1029,6 +1103,63 @@ impl Desktop {
         }
         match command {
             Command::Open(page) => self.open_page(page, None, window, cx),
+            Command::OpenSnapshots(key) => {
+                if self.page == Page::Programs
+                    && self
+                        .snapshot_route_target()
+                        .is_some_and(|app| app.key == key)
+                {
+                    self.open_page(Page::Snapshots, None, window, cx);
+                    window.focus(&self.snapshot_focus);
+                }
+            }
+            Command::SnapshotRefresh(generation) => {
+                if self.snapshot_current()
+                    && let Some(job) = self.snapshots.refresh(generation)
+                {
+                    window.focus(&self.snapshot_focus);
+                    self.queue_snapshot(job, window, cx);
+                }
+            }
+            Command::SnapshotMove(generation, next) => {
+                if self.snapshot_current()
+                    && let Some(job) = self.snapshots.move_page(generation, next)
+                {
+                    window.focus(&self.snapshot_focus);
+                    self.queue_snapshot(job, window, cx);
+                }
+            }
+            Command::SnapshotChoose(generation, id, side) => {
+                if self.snapshot_current() {
+                    self.snapshots.choose(generation, id, side);
+                }
+            }
+            Command::SnapshotCompare(generation, a, b) => {
+                if self.snapshot_current()
+                    && window.is_window_active()
+                    && let Some(job) = self.snapshots.compare(generation, a, b)
+                {
+                    window.focus(&self.snapshot_focus);
+                    self.queue_snapshot(job, window, cx);
+                }
+            }
+            Command::SnapshotFilter(generation, filter) => {
+                if self.snapshot_current() {
+                    self.snapshots.set_filter(generation, filter);
+                }
+            }
+            Command::SnapshotBack(generation) => {
+                if self.snapshot_current() && self.snapshots.back(generation) {
+                    window.focus(&self.snapshot_list_focus);
+                }
+            }
+            Command::SnapshotCancel(generation) => {
+                if self.snapshot_current() {
+                    self.snapshots.cancel(generation);
+                    window.focus(&self.snapshot_focus);
+                }
+            }
+
             Command::SetTheme(mode) => {
                 if self.theme != mode || !matches!(self.storage.theme, ThemeState::Saved) {
                     self.theme = mode;
@@ -1061,6 +1192,13 @@ impl Desktop {
                         }
                     } else {
                         self.start_inventory(window, cx);
+                    }
+                } else if self.page == Page::Snapshots {
+                    if self.snapshot_current()
+                        && let Some(job) = self.snapshots.refresh(self.snapshots.generation())
+                    {
+                        window.focus(&self.snapshot_focus);
+                        self.queue_snapshot(job, window, cx);
                     }
                 } else if self.page == Page::Quarantine {
                     if let Some(job) = self.quarantine.refresh(self.quarantine.generation()) {
@@ -1814,7 +1952,8 @@ impl Desktop {
                 window.focus(&self.sidebar_group_focus[applications]);
             } else if !self.sidebar_groups[tools]
                 && ((self.page != Page::History && self.history_focus.is_focused(window))
-                    || (self.page != Page::Quarantine && self.quarantine_focus.is_focused(window)))
+                    || (self.page != Page::Quarantine && self.quarantine_focus.is_focused(window))
+                    || (self.page != Page::Snapshots && self.snapshot_focus.is_focused(window)))
             {
                 window.focus(&self.sidebar_group_focus[tools]);
             }
@@ -2879,6 +3018,7 @@ impl Desktop {
                 self.evidence.accept_commit(*completion);
             }
             EvidenceStorageCompletion::Provider(completion) => self.accept_provider(*completion),
+            EvidenceStorageCompletion::Snapshots(completion) => self.accept_snapshot(*completion),
             EvidenceStorageCompletion::Rule(completion) => {
                 self.rules.accept(*completion);
                 if self.rules.active.as_ref().is_some_and(|session| {
@@ -3398,6 +3538,9 @@ impl Desktop {
             );
         }
         self.validate_evidence_target();
+        if self.page == Page::Snapshots {
+            self.snapshot_current();
+        }
     }
 
     fn accept_review_result(&mut self, window: &Window, cx: &mut Context<Self>) {

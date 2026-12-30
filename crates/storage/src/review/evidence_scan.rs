@@ -5,6 +5,12 @@ mod msi;
 mod msi_registry;
 mod msi_service;
 mod rules;
+mod snapshot_match;
+mod snapshots;
+pub use snapshots::{
+    SnapshotChoice, SnapshotCompareReport, SnapshotCompareRequest, SnapshotCoverage,
+    SnapshotHistoryCursor, SnapshotHistoryPage, SnapshotHistoryRequest,
+};
 mod uninstall;
 pub use rules::{
     RuleActivationRequest, RuleAuthorRequest, RuleCatalog, RuleChange, RuleChangeKind, RuleDetail,

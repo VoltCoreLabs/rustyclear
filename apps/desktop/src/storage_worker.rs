@@ -25,6 +25,7 @@ use crate::{
         ReviewCompletion, ReviewRequest,
         provider::{ProviderCompletion, ProviderFailure, ProviderJob, ProviderStamp},
     },
+    snapshots::{SnapshotCompletion, SnapshotJob, SnapshotStamp},
 };
 use rustyclear_domain::ThemePreference;
 use rustyclear_storage::{ProgramTablePreferences, ShellPreferences, StorageSnapshot, Store};
@@ -37,6 +38,7 @@ pub(crate) enum EvidenceStorageJob {
     Commit(Box<EvidenceCommitJob>),
     Rule(Box<RuleJob>),
     Provider(Box<ProviderJob>),
+    Snapshots(Box<SnapshotJob>),
 }
 #[derive(Clone, Copy)]
 enum EvidenceStorageKind {
@@ -44,12 +46,14 @@ enum EvidenceStorageKind {
     Commit(u64),
     Rule(u64),
     Provider(ProviderStamp),
+    Snapshots(SnapshotStamp),
 }
 pub(crate) enum EvidenceStorageCompletion {
     Prepare(Box<EvidencePrepareCompletion>),
     Commit(Box<EvidenceCommitCompletion>),
     Rule(Box<RuleCompletion>),
     Provider(Box<ProviderCompletion>),
+    Snapshots(Box<SnapshotCompletion>),
 }
 impl EvidenceStorageJob {
     fn kind(&self) -> EvidenceStorageKind {
@@ -58,6 +62,7 @@ impl EvidenceStorageJob {
             Self::Commit(job) => EvidenceStorageKind::Commit(job.generation),
             Self::Rule(job) => EvidenceStorageKind::Rule(job.generation),
             Self::Provider(job) => EvidenceStorageKind::Provider(job.stamp),
+            Self::Snapshots(job) => EvidenceStorageKind::Snapshots(job.stamp),
         }
     }
     fn run(self, opened: Result<&mut Store, String>) -> EvidenceStorageCompletion {
@@ -105,6 +110,7 @@ impl EvidenceStorageJob {
             }
             Self::Rule(job) => EvidenceStorageCompletion::Rule(Box::new(job.run(opened))),
             Self::Provider(job) => EvidenceStorageCompletion::Provider(Box::new(job.run(opened))),
+            Self::Snapshots(job) => EvidenceStorageCompletion::Snapshots(Box::new(job.run(opened))),
         }
     }
 }
@@ -122,6 +128,9 @@ impl EvidenceStorageKind {
                     generation,
                     result: Err(EvidenceFailure::new(EvidencePhase::Error, WORKER_ERROR)),
                 }))
+            }
+            Self::Snapshots(stamp) => {
+                EvidenceStorageCompletion::Snapshots(Box::new(SnapshotCompletion::failed(stamp)))
             }
             Self::Provider(stamp) => {
                 EvidenceStorageCompletion::Provider(Box::new(ProviderCompletion {

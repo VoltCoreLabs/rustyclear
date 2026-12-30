@@ -5,7 +5,9 @@ mod seal;
 pub use evidence_scan::{
     EvidencePrepareRequest, EvidenceScanAnchor, EvidenceScanHeader, EvidenceScanPage,
     RuleActivationRequest, RuleAuthorRequest, RuleCatalog, RuleChange, RuleChangeKind, RuleDetail,
-    RuleDraft, RuleSaveMode, RuleSummary, UninstallPreflightAnchor, UninstallPreflightReport,
+    RuleDraft, RuleSaveMode, RuleSummary, SnapshotChoice, SnapshotCompareReport,
+    SnapshotCompareRequest, SnapshotCoverage, SnapshotHistoryCursor, SnapshotHistoryPage,
+    SnapshotHistoryRequest, UninstallPreflightAnchor, UninstallPreflightReport,
     UninstallPreflightTarget, UninstallProviderRequest, UninstallProviderRequestScope,
     evidence_app_paths_key, evidence_path_contains, evidence_same_declared_path,
 };

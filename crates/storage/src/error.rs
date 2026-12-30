@@ -56,6 +56,18 @@ pub enum StorageError {
     UninstallPreflightIneligible,
     #[error("Не подтверждён текущий владелец проверки")]
     UninstallPreflightOwnerUnavailable,
+    #[error("Не подтверждён текущий владелец снимков")]
+    SnapshotOwnerUnavailable,
+    #[error("Сравнение доступно только для сохранённых снимков текущего пользователя")]
+    SnapshotScopeUnavailable,
+    #[error("Локальная история снимков изменилась")]
+    SnapshotChanged,
+    #[error("Снимки несовместимы ({0:?})")]
+    SnapshotIncompatible(rustyclear_domain::SnapshotIncompatibility),
+    #[error("Чтение снимков отменено")]
+    SnapshotCancelled,
+    #[error("Достигнут предел локального сравнения снимков")]
+    SnapshotLimit,
 }
 
 pub(crate) fn io<T>(stage: &'static str, result: std::io::Result<T>) -> Result<T, StorageError> {

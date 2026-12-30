@@ -22,6 +22,7 @@ pub mod portable_catalog;
 pub mod programs;
 pub mod quarantine;
 pub mod search;
+pub mod snapshots;
 
 pub use history_detail::{
     HISTORY_DETAIL_PAGE_LIMIT, HistoryAuditData, HistoryCopyControl, HistoryDetailData,
