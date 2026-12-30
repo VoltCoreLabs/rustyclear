@@ -1,6 +1,15 @@
 //! Historical same-owner catalogue and immutable metadata comparison. No source
 //! provider, filesystem/registry location, mutation or new authority is opened.
 use super::*;
+mod manual;
+pub(super) use manual::{
+    ManualCaptureBinding, ManualPrepare, manual_owner, persist as persist_manual,
+    prepare as prepare_manual,
+};
+pub use manual::{
+    ManualSnapshotPurpose, ManualSnapshotSession, ManualSnapshotSessions, ManualSnapshotState,
+    ManualSnapshotTarget,
+};
 use rustyclear_domain::{
     DiskAnalysis, DiskAnalysisUnavailable, DiskObservation, DiskRowCounts, DomainError, ObjectRef,
     SnapshotCapturedOrigin, SnapshotDiffCounts, SnapshotDiffDisposition, SnapshotDiffEntry,

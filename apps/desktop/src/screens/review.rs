@@ -33,7 +33,8 @@ pub(super) fn review_screen(desktop: &Desktop, palette: Palette, cx: &Context<De
     if session.provider.visible() {
         return provider::screen(desktop, session, palette, cx);
     }
-    let recheck = !desktop.review.loading()
+    let recheck = !desktop.manual_capture.active()
+        && !desktop.review.loading()
         && !session.provider.busy()
         && !desktop.standard.busy()
         && !desktop.review.invalidated()
@@ -48,7 +49,11 @@ pub(super) fn review_screen(desktop: &Desktop, palette: Palette, cx: &Context<De
         .child(control(
             button(
                 "review-back",
-                "Назад",
+                if desktop.manual_capture.active() {
+                    "К снимкам"
+                } else {
+                    "Назад"
+                },
                 ButtonVariant::Secondary,
                 ButtonState::Enabled,
                 palette,
@@ -65,7 +70,11 @@ pub(super) fn review_screen(desktop: &Desktop, palette: Palette, cx: &Context<De
                 this.child(control(
                     button(
                         "review-evidence",
-                        "Связанные объекты",
+                        if desktop.manual_capture.active() {
+                            "Область ручного снимка"
+                        } else {
+                            "Связанные объекты"
+                        },
                         ButtonVariant::Secondary,
                         ButtonState::Enabled,
                         palette,

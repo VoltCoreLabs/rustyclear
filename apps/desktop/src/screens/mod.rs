@@ -31,7 +31,7 @@ pub(super) use programs::programs;
 pub(super) use quarantine::quarantine;
 pub(super) use services::services;
 pub(super) use settings::settings;
-pub(super) use snapshots::{snapshot_export_status, snapshots};
+pub(super) use snapshots::{manual_status, snapshot_export_status, snapshots};
 
 fn page_layout() -> Div {
     div().flex().flex_col().gap(Spacing::S20.px())

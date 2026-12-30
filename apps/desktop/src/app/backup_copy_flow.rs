@@ -18,6 +18,7 @@ use rustyclear_storage::{QuarantineCopyRequest, evidence_same_declared_path};
 impl Desktop {
     pub(crate) fn backup_copy_selection(&self) -> Option<(BackupSelection, String)> {
         if self.page != Page::Programs
+            || self.manual_capture.active()
             || self.rules.active.is_some()
             || self.rules.busy()
             || self.standard.busy()
@@ -27,6 +28,7 @@ impl Desktop {
         }
         let session = self.evidence.active.as_ref()?;
         if session.phase != EvidencePhase::Ready
+            || session.manual_purpose.is_some()
             || session.show_msi
             || session.show_coverage
             || self.evidence_binding().as_ref() != Some(&session.binding)

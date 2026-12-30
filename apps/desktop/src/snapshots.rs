@@ -2,8 +2,9 @@
 use gpui::{ScrollHandle, UniformListScrollHandle};
 use rustyclear_domain::{ApplicationId, EvidenceScanId, SnapshotDiffDisposition};
 use rustyclear_storage::{
-    SnapshotChoice, SnapshotCompareReport, SnapshotCompareRequest, SnapshotHistoryCursor,
-    SnapshotHistoryPage, SnapshotHistoryRequest, StorageError, Store,
+    ManualSnapshotPurpose, ManualSnapshotSession, ManualSnapshotSessions, ManualSnapshotState,
+    ManualSnapshotTarget, SnapshotChoice, SnapshotCompareReport, SnapshotCompareRequest,
+    SnapshotHistoryCursor, SnapshotHistoryPage, SnapshotHistoryRequest, StorageError, Store,
 };
 use std::{
     collections::VecDeque,
@@ -85,15 +86,18 @@ impl Default for Trail {
 enum Request {
     History(Trail),
     Compare(SnapshotCompareRequest),
+    Abandon(ManualSnapshotTarget),
 }
 struct HistoryResponse {
     page: SnapshotHistoryPage,
     trail: Trail,
     restarted: bool,
+    sessions: ManualSnapshotSessions,
 }
 enum Response {
     History(Box<HistoryResponse>),
     Compare(Box<SnapshotCompareReport>),
+    Abandoned(Box<ManualSnapshotSession>),
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Failure {
@@ -156,17 +160,23 @@ pub(crate) struct SnapshotJob {
 pub(crate) struct SnapshotCompletion {
     pub stamp: SnapshotStamp,
     result: Result<Response, Failure>,
+    // True only when the worker definitely admitted a request but its result was lost.
+    lost_after_submit: bool,
+    rejected_before_store: bool,
 }
 impl SnapshotCompletion {
-    pub fn failed(stamp: SnapshotStamp) -> Self {
+    pub fn failed(stamp: SnapshotStamp, submitted: bool) -> Self {
         Self {
             stamp,
             result: Err(Failure::Unavailable),
+            lost_after_submit: submitted,
+            rejected_before_store: !submitted,
         }
     }
 }
 impl SnapshotJob {
     pub fn run(self, opened: Result<&mut Store, String>) -> SnapshotCompletion {
+        let mut rejected_before_store = true;
         let result = opened.map_err(|_| Failure::Unavailable).and_then(|store| {
             if self.cancel.load(Ordering::Acquire) {
                 return Err(Failure::Cancelled);
@@ -210,10 +220,23 @@ impl SnapshotJob {
                     {
                         return Err(Failure::Changed);
                     }
+                    let sessions = store
+                        .manual_snapshot_sessions(self.stamp.app.id, &self.cancel)
+                        .map_err(failure)?;
+                    if sessions.application_id != self.stamp.app.id
+                        || sessions.entries.len() > 128
+                        || sessions
+                            .entries
+                            .iter()
+                            .any(|session| !valid_manual(session, self.stamp.app.id))
+                    {
+                        return Err(Failure::Changed);
+                    }
                     Ok(Response::History(Box::new(HistoryResponse {
                         page,
                         trail,
                         restarted,
+                        sessions,
                     })))
                 }
                 Request::Compare(request) => {
@@ -231,11 +254,28 @@ impl SnapshotJob {
                     }
                     Ok(Response::Compare(Box::new(report)))
                 }
+                Request::Abandon(target) => {
+                    rejected_before_store = false;
+                    let session = store
+                        .abandon_manual_snapshot_session(self.stamp.app.id, target, &self.cancel)
+                        .map_err(failure)?;
+                    if !valid_manual(&session, self.stamp.app.id)
+                        || session.id != target.id
+                        || session.before.id != target.baseline
+                        || session.revision != target.revision.saturating_add(1)
+                        || session.state != ManualSnapshotState::Abandoned
+                    {
+                        return Err(Failure::Changed);
+                    }
+                    Ok(Response::Abandoned(Box::new(session)))
+                }
             }
         });
         SnapshotCompletion {
             stamp: self.stamp,
             result,
+            lost_after_submit: false,
+            rejected_before_store,
         }
     }
 }
@@ -243,6 +283,7 @@ impl SnapshotJob {
 enum Stage {
     History,
     Compare,
+    Abandon(ManualSnapshotTarget),
 }
 struct Pending {
     stamp: SnapshotStamp,
@@ -254,6 +295,11 @@ pub(crate) struct SnapshotState {
     pub target: Option<SnapshotApp>,
     generation: u64,
     pub page: Option<SnapshotHistoryPage>,
+    pub sessions: Option<ManualSnapshotSessions>,
+    pub manual_open: bool,
+    pub manual_index: usize,
+    pub abandon_review: Option<ManualSnapshotTarget>,
+    pub abandon_receipt: Option<(u64, &'static str)>,
     trail: Trail,
     pub candidate: Option<SnapshotChoice>,
     pub a: Option<SnapshotChoice>,
@@ -278,6 +324,11 @@ impl Default for SnapshotState {
             target: None,
             generation: 0,
             page: None,
+            sessions: None,
+            manual_open: false,
+            manual_index: 0,
+            abandon_review: None,
+            abandon_receipt: None,
             trail: Trail::default(),
             candidate: None,
             a: None,
@@ -311,13 +362,18 @@ impl SnapshotState {
     }
     pub fn pending_label(&self) -> Option<&'static str> {
         if self.cancel_requested() {
-            return Some("Отмена запрошена; ждём завершения локального чтения.");
+            return Some(if self.abandoning() {
+                "Отмена запрошена; изменение могло завершиться, ждём фактический ответ."
+            } else {
+                "Отмена запрошена; ждём завершения локального чтения."
+            });
         }
         Some(match self.pending.as_ref()?.stage {
             Stage::History => "Читаем ограниченную страницу сохранённых наблюдений.",
             Stage::Compare => {
                 "Сравниваем только две сохранённые записи; другие локальные запросы могут ждать."
             }
+            Stage::Abandon(_) => "Записываем отказ от ожидания второго снимка. Графы не удаляются.",
         })
     }
     fn current(&self, generation: u64) -> bool {
@@ -352,6 +408,9 @@ impl SnapshotState {
     }
     fn clear_choices(&mut self) {
         self.page = None;
+        self.sessions = None;
+        self.manual_index = 0;
+        self.abandon_review = None;
         self.trail = Trail::default();
         self.candidate = None;
         self.a = None;
@@ -366,6 +425,7 @@ impl SnapshotState {
         }
         self.generation = self.generation.wrapping_add(1);
         self.active = false;
+        self.manual_open = false;
         self.target = None;
         self.clear_choices();
         self.error = None;
@@ -382,6 +442,7 @@ impl SnapshotState {
         }
         self.generation = self.generation.wrapping_add(1);
         self.target = None;
+        self.manual_open = false;
         self.clear_choices();
         self.error = Some("Выбранная запись или её область больше не подтверждены.");
         self.notice = None;
@@ -405,7 +466,7 @@ impl SnapshotState {
         self.trail.number
     }
     pub fn move_page(&mut self, generation: u64, next: bool) -> Option<SnapshotJob> {
-        if !self.current(generation) || self.report.is_some() {
+        if !self.current(generation) || self.report.is_some() || self.manual_open {
             return None;
         }
         let mut trail = self.trail.clone();
@@ -427,7 +488,7 @@ impl SnapshotState {
         self.issue(Request::History(trail), Stage::History)
     }
     pub fn inspect_choice(&mut self, generation: u64, id: EvidenceScanId) -> bool {
-        if !self.current(generation) || self.report.is_some() {
+        if !self.current(generation) || self.report.is_some() || self.manual_open {
             return false;
         }
         let Some(row) = self
@@ -442,7 +503,7 @@ impl SnapshotState {
         true
     }
     pub fn choose(&mut self, generation: u64, id: EvidenceScanId, side: SnapshotSide) -> bool {
-        if !self.current(generation) || self.report.is_some() {
+        if !self.current(generation) || self.report.is_some() || self.manual_open {
             return false;
         }
         let Some(row) = self.candidate.filter(|row| row.id == id) else {
@@ -473,7 +534,11 @@ impl SnapshotState {
         a: EvidenceScanId,
         b: EvidenceScanId,
     ) -> Option<SnapshotJob> {
-        if !self.current(generation) || !self.can_compare() || self.report.is_some() {
+        if !self.current(generation)
+            || !self.can_compare()
+            || self.report.is_some()
+            || self.manual_open
+        {
             return None;
         }
         let left = self.a.filter(|row| row.id == a)?;
@@ -498,12 +563,17 @@ impl SnapshotState {
         let Some(job) = &self.pending else { return };
         job.cancel.store(true, Ordering::Release);
         let history = job.stage == Stage::History;
+        let abandon = matches!(job.stage, Stage::Abandon(_));
         self.generation = self.generation.wrapping_add(1);
         self.clear_report();
-        if history {
+        if history || abandon {
             self.clear_choices();
         }
-        self.notice = Some("Отмена запрошена; поздний результат не будет показан.");
+        self.notice = Some(if abandon {
+            "Отмена запрошена; переданное изменение локальной записи могло завершиться. Ждём фактический ответ."
+        } else {
+            "Отмена запрошена; поздний результат не будет показан."
+        });
         self.error = None;
     }
     pub fn accept(&mut self, completion: SnapshotCompletion) {
@@ -515,6 +585,26 @@ impl SnapshotState {
             return;
         }
         let job = self.pending.take().expect("checked snapshot job");
+        if let Stage::Abandon(target) = job.stage {
+            let exact = matches!(&completion.result, Ok(Response::Abandoned(session))
+                if valid_manual(session,job.stamp.app.id) && session.id==target.id
+                && session.before.id==target.baseline && session.state==ManualSnapshotState::Abandoned
+                && session.revision==target.revision.saturating_add(1));
+            self.abandon_receipt = Some((
+                job.stamp.generation,
+                if exact {
+                    "Отказ от ожидания второго снимка записан; сохранённые графы не удалены."
+                } else if completion.rejected_before_store {
+                    "Запрос не передан на запись отказа; сессия этим запросом не изменена."
+                } else if completion.lost_after_submit {
+                    "Результат сохранения отказа неизвестен. Перечитайте сессии, не повторяйте автоматически."
+                } else if matches!(&completion.result, Err(Failure::Cancelled)) {
+                    "Локальное изменение отменено до записи; перечитайте сессии."
+                } else {
+                    "Изменение не подтверждено и могло завершиться. Перечитайте сессии перед новым запросом."
+                },
+            ));
+        }
         if !self.active
             || self.generation != job.stamp.generation
             || self.target.as_ref().map(|app| app.key) != Some(job.stamp.app)
@@ -528,6 +618,7 @@ impl SnapshotState {
                     page,
                     trail,
                     restarted,
+                    sessions,
                 } = *response;
                 if restarted {
                     self.clear_choices();
@@ -536,6 +627,11 @@ impl SnapshotState {
                     )
                 }
                 self.page = Some(page);
+                self.manual_index = self
+                    .manual_index
+                    .min(sessions.entries.len().saturating_sub(1));
+                self.sessions = Some(sessions);
+                self.abandon_review = None;
                 self.trail = trail;
                 self.candidate = None;
                 self.choice_scroll = UniformListScrollHandle::default();
@@ -550,11 +646,36 @@ impl SnapshotState {
                 self.report = Some(Arc::from(report));
                 self.rebuild();
             }
+            Ok(Response::Abandoned(session)) if matches!(job.stage, Stage::Abandon(_)) => {
+                let Some(entry) = self.sessions.as_mut().and_then(|sessions| {
+                    sessions
+                        .entries
+                        .iter_mut()
+                        .find(|entry| entry.id == session.id)
+                }) else {
+                    self.clear_choices();
+                    self.error = Some(Failure::Changed.label());
+                    return;
+                };
+                if !matches!(job.stage, Stage::Abandon(target) if entry.target()==target)
+                    || entry.before != session.before
+                    || entry.application_id != session.application_id
+                {
+                    self.clear_choices();
+                    self.error = Some(Failure::Changed.label());
+                    return;
+                }
+                *entry = *session;
+                self.abandon_review = None;
+            }
             Err(error) => {
                 self.clear_report();
                 if matches!(error, Failure::Owner | Failure::Scope) {
                     self.invalidate();
-                } else if job.stage == Stage::History || error == Failure::Changed {
+                } else if job.stage == Stage::History
+                    || matches!(job.stage, Stage::Abandon(_))
+                    || error == Failure::Changed
+                {
                     self.clear_choices();
                 }
                 self.error = Some(error.label());
@@ -597,7 +718,7 @@ impl SnapshotState {
         true
     }
     pub fn step(&mut self, down: bool) -> Option<usize> {
-        if !self.current(self.generation) || self.inspected.is_some() {
+        if !self.current(self.generation) || self.inspected.is_some() || self.manual_open {
             return None;
         }
         if self.report.is_some() {
@@ -636,6 +757,229 @@ impl SnapshotState {
         self.generation = self.generation.wrapping_add(1);
         true
     }
+    pub fn manual_session(&self) -> Option<&ManualSnapshotSession> {
+        self.sessions.as_ref()?.entries.get(self.manual_index)
+    }
+    pub fn open_manual(&mut self, generation: u64) -> bool {
+        if !self.current(generation)
+            || self.report.is_some()
+            || self.sessions.is_none()
+            || self.manual_open
+        {
+            return false;
+        }
+        self.manual_open = true;
+        self.manual_index = 0;
+        self.abandon_review = None;
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+    pub fn close_manual(&mut self, generation: u64) -> bool {
+        if !self.current(generation) || !self.manual_open {
+            return false;
+        }
+        if self.abandon_review.take().is_none() {
+            self.manual_open = false;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+    pub fn step_manual(&mut self, generation: u64, next: bool) -> bool {
+        if !self.current(generation) || !self.manual_open || self.abandon_review.is_some() {
+            return false;
+        }
+        let Some(sessions) = &self.sessions else {
+            return false;
+        };
+        let index = if next {
+            (self.manual_index + 1).min(sessions.entries.len().saturating_sub(1))
+        } else {
+            self.manual_index.saturating_sub(1)
+        };
+        if index == self.manual_index {
+            return false;
+        }
+        self.manual_index = index;
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+    pub fn can_capture(&self, generation: u64, purpose: ManualSnapshotPurpose) -> bool {
+        if !self.current(generation)
+            || self.report.is_some()
+            || self.abandon_review.is_some()
+            || self.sessions.is_none()
+            || self.abandon_receipt.is_some()
+        {
+            return false;
+        }
+        match purpose {
+            ManualSnapshotPurpose::Standalone => !self.manual_open,
+            ManualSnapshotPurpose::Begin => {
+                self.manual_open
+                    && self.sessions.as_ref().is_some_and(|sessions| {
+                        sessions.entries.len() < 128
+                            && !sessions
+                                .entries
+                                .iter()
+                                .any(|session| session.state == ManualSnapshotState::Active)
+                    })
+            }
+            ManualSnapshotPurpose::Finish(target) => {
+                self.manual_open
+                    && self.manual_session().is_some_and(|session| {
+                        session.state == ManualSnapshotState::Active && session.target() == target
+                    })
+            }
+        }
+    }
+    pub fn prepare_abandon(&mut self, generation: u64, target: ManualSnapshotTarget) -> bool {
+        if !self.current(generation)
+            || !self.manual_open
+            || self.abandon_review.is_some()
+            || self.abandon_receipt.is_some()
+            || self.manual_session().is_none_or(|session| {
+                session.state != ManualSnapshotState::Active || session.target() != target
+            })
+        {
+            return false;
+        }
+        self.abandon_review = Some(target);
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+    pub fn abandon(
+        &mut self,
+        generation: u64,
+        target: ManualSnapshotTarget,
+    ) -> Option<SnapshotJob> {
+        if !self.current(generation)
+            || !self.manual_open
+            || self.abandon_review != Some(target)
+            || self.abandon_receipt.is_some()
+            || self.manual_session().is_none_or(|session| {
+                session.state != ManualSnapshotState::Active || session.target() != target
+            })
+        {
+            return None;
+        }
+        self.abandon_review = None;
+        self.issue(Request::Abandon(target), Stage::Abandon(target))
+    }
+    pub fn acknowledge_abandon(&mut self, generation: u64) -> bool {
+        if self
+            .abandon_receipt
+            .is_none_or(|(actual, _)| actual != generation)
+        {
+            return false;
+        }
+        self.abandon_receipt = None;
+        true
+    }
+    pub fn abandoning(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|p| matches!(p.stage, Stage::Abandon(_)))
+    }
+    pub fn select_manual_pair(&mut self, generation: u64, target: ManualSnapshotTarget) -> bool {
+        if !self.current(generation) || !self.manual_open || self.abandon_review.is_some() {
+            return false;
+        }
+        let Some(session) = self
+            .manual_session()
+            .filter(|s| s.state == ManualSnapshotState::Finished && s.target() == target)
+        else {
+            return false;
+        };
+        let before = session.before;
+        let Some(after) = session.after else {
+            return false;
+        };
+        self.a = Some(before);
+        self.b = Some(after);
+        self.candidate = None;
+        self.clear_report();
+        self.manual_open = false;
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+    /// Only actual accepted rows can surface the acknowledged new graph.
+    /// No automatic A/B selection or compare.
+    pub fn select_manual_readback(
+        &mut self,
+        id: EvidenceScanId,
+        purpose: ManualSnapshotPurpose,
+    ) -> bool {
+        if self.busy() || !self.active || self.target.is_none() || self.report.is_some() {
+            return false;
+        }
+        match purpose {
+            ManualSnapshotPurpose::Standalone => {
+                let Some(choice) = self
+                    .page
+                    .as_ref()
+                    .and_then(|page| page.entries.iter().find(|entry| entry.id == id))
+                    .copied()
+                else {
+                    return false;
+                };
+                self.candidate = Some(choice);
+                true
+            }
+            _ => {
+                let Some(index) = self.sessions.as_ref().and_then(|sessions| {
+                    sessions.entries.iter().position(|session| match purpose {
+                        ManualSnapshotPurpose::Begin => session.before.id == id,
+                        ManualSnapshotPurpose::Finish(target) => {
+                            session.id == target.id
+                                && session.before.id == target.baseline
+                                && session.state == ManualSnapshotState::Finished
+                                && session.after.is_some_and(|after| after.id == id)
+                        }
+                        ManualSnapshotPurpose::Standalone => false,
+                    })
+                }) else {
+                    return false;
+                };
+                self.manual_open = true;
+                self.manual_index = index;
+                true
+            }
+        }
+    }
+}
+fn valid_manual(session: &ManualSnapshotSession, app: ApplicationId) -> bool {
+    use rustyclear_domain::{EvidenceFileScope, EvidenceScanMode};
+    let choice = |row: &SnapshotChoice| {
+        row.application_id == app
+            && row.mode == Some(EvidenceScanMode::Quick)
+            && row.file_scope == Some(EvidenceFileScope::InstallTreeOnly)
+            && row.started_at <= row.finished_at
+            && row.row_count <= 5_000
+    };
+    session.application_id == app
+        && choice(&session.before)
+        && session.before.finished_at <= session.started_at
+        && session
+            .terminal_at
+            .is_none_or(|end| end >= session.started_at)
+        && match (
+            session.state,
+            session.revision,
+            session.terminal_at,
+            session.after,
+        ) {
+            (ManualSnapshotState::Active, 1, None, None) => true,
+            (ManualSnapshotState::Abandoned, 2, Some(_), None) => true,
+            (ManualSnapshotState::Finished, 2, Some(terminal), Some(after)) => {
+                choice(&after)
+                    && after.id != session.before.id
+                    && after.primary == session.before.primary
+                    && after.started_at >= session.started_at
+                    && after.started_at > session.before.finished_at
+                    && after.finished_at <= terminal
+            }
+            _ => false,
+        }
 }
 fn position(current: Option<usize>, len: usize, down: bool) -> usize {
     match current {
@@ -682,8 +1026,12 @@ mod tests {
             mode: Some(EvidenceScanMode::Quick),
             file_scope: Some(EvidenceFileScope::InstallTreeOnly),
         };
+        let later = TimestampMs::new(2).unwrap();
         let b = SnapshotChoice {
             id: EvidenceScanId::new(),
+            observed_at: later,
+            started_at: later,
+            finished_at: later,
             ..a
         };
         let mut state = SnapshotState::default();
@@ -704,7 +1052,37 @@ mod tests {
                 },
                 trail: Trail::default(),
                 restarted: false,
+                sessions: ManualSnapshotSessions {
+                    application_id: app.id,
+                    entries: vec![
+                        ManualSnapshotSession {
+                            id: rustyclear_domain::ManualSnapshotSessionId::new(),
+                            application_id: app.id,
+                            revision: 2,
+                            state: ManualSnapshotState::Finished,
+                            started_at: now,
+                            terminal_at: Some(later),
+                            before: a,
+                            after: Some(b),
+                        },
+                        ManualSnapshotSession {
+                            id: rustyclear_domain::ManualSnapshotSessionId::new(),
+                            application_id: app.id,
+                            revision: 1,
+                            state: ManualSnapshotState::Active,
+                            started_at: now,
+                            terminal_at: None,
+                            before: SnapshotChoice {
+                                id: EvidenceScanId::new(),
+                                ..a
+                            },
+                            after: None,
+                        },
+                    ],
+                },
             }))),
+            lost_after_submit: false,
+            rejected_before_store: false,
         });
         assert!(!state.can_compare());
         let initial = state.generation();
@@ -716,10 +1094,52 @@ mod tests {
         assert!(state.compare(initial, a.id, b.id).is_none());
         let job = state.compare(state.generation(), a.id, b.id).unwrap();
         state.cancel(state.generation());
-        state.accept(SnapshotCompletion::failed(job.stamp));
+        state.accept(SnapshotCompletion::failed(job.stamp, false));
         assert!(!state.busy());
         assert!(state.report.is_none());
         assert!(state.error.is_none());
+        assert!(state.open_manual(state.generation()));
+        assert!(!state.can_capture(state.generation(), ManualSnapshotPurpose::Begin));
+        let session = state.manual_session().unwrap();
+        assert!(!valid_manual(
+            &ManualSnapshotSession {
+                after: Some(SnapshotChoice {
+                    started_at: now,
+                    ..b
+                }),
+                ..*session
+            },
+            app.id
+        ));
+        assert!(!valid_manual(
+            &ManualSnapshotSession {
+                before: SnapshotChoice {
+                    row_count: 5_001,
+                    ..a
+                },
+                ..*session
+            },
+            app.id
+        ));
+        let target = session.target();
+        assert!(state.select_manual_pair(state.generation(), target));
+        assert!(state.report.is_none() && state.a == Some(a) && state.b == Some(b));
+        assert!(state.open_manual(state.generation()));
+        assert!(state.step_manual(state.generation(), true));
+        let target = state.manual_session().unwrap().target();
+        assert!(!state.prepare_abandon(
+            state.generation(),
+            ManualSnapshotTarget {
+                revision: 2,
+                ..target
+            }
+        ));
+        assert!(state.prepare_abandon(state.generation(), target));
+        let job = state.abandon(state.generation(), target).unwrap();
+        state.leave();
+        state.accept(SnapshotCompletion::failed(job.stamp, true));
+        assert!(!state.busy() && state.abandon_receipt.is_some());
+        assert!(state.acknowledge_abandon(job.stamp.generation));
         state.invalidate();
         assert!(state.a.is_none() && state.b.is_none());
     }

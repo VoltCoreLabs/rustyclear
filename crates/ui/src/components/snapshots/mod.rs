@@ -4,6 +4,7 @@
 mod chooser;
 mod diff;
 pub mod export;
+pub mod manual;
 pub(super) mod table;
 
 pub use chooser::{

@@ -11,7 +11,9 @@ use rustyclear_domain::{
     EvidenceScanId, EvidenceScanMode, EvidenceScanResult, EvidenceShortcutHint, FileIdentity,
     IdentityKey, MAX_EVIDENCE_OBJECTS, ObjectLocation, WindowsText,
 };
-use rustyclear_storage::{EvidencePrepareRequest, EvidenceScanAnchor, PlanVersion};
+use rustyclear_storage::{
+    EvidencePrepareRequest, EvidenceScanAnchor, ManualSnapshotPurpose, PlanVersion,
+};
 use std::{
     collections::HashMap,
     ops::ControlFlow,
@@ -172,6 +174,7 @@ impl EvidenceFailure {
 pub(crate) struct EvidencePrepareJob {
     pub generation: u64,
     pub request: EvidencePrepareRequest,
+    pub manual_purpose: Option<ManualSnapshotPurpose>,
     pub cancelled: Arc<AtomicBool>,
 }
 pub(crate) struct EvidencePrepareCompletion {
@@ -194,8 +197,15 @@ pub(crate) struct EvidenceCommitJob {
     pub result: EvidenceScanResult,
     pub cancelled: Arc<AtomicBool>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EvidenceCommitDelivery {
+    RejectedBeforeCommit,
+    StoreReturned,
+    OutcomeUnknown,
+}
 pub(crate) struct EvidenceCommitCompletion {
     pub generation: u64,
+    pub delivery: EvidenceCommitDelivery,
     pub result: Result<(EvidenceScanId, EvidenceScanResult, RuleEvaluationState), EvidenceFailure>,
 }
 
@@ -332,6 +342,7 @@ impl EvidenceFileTotals {
 
 pub(crate) struct EvidenceSession {
     pub binding: EvidenceBinding,
+    pub manual_purpose: Option<ManualSnapshotPurpose>,
     pub scope: EvidenceScopeHint,
     pub phase: EvidencePhase,
     pub coverage: Vec<EvidenceCoverage>,
@@ -359,9 +370,14 @@ pub(crate) struct EvidenceSession {
     pub horizontal: ScrollHandle,
 }
 impl EvidenceSession {
-    fn new(binding: EvidenceBinding, scope: EvidenceScopeHint) -> Self {
+    fn new(
+        binding: EvidenceBinding,
+        scope: EvidenceScopeHint,
+        manual_purpose: Option<ManualSnapshotPurpose>,
+    ) -> Self {
         Self {
             binding,
+            manual_purpose,
             scope,
             phase: EvidencePhase::Consent,
             coverage: Vec::new(),
@@ -555,9 +571,14 @@ impl EvidenceState {
     pub fn actively_scanning(&self, generation: u64) -> bool {
         self.pending_matches(generation, PendingStage::Scan) && self.current_pending(generation)
     }
-    pub fn enter(&mut self, binding: EvidenceBinding, scope: EvidenceScopeHint) {
+    pub fn enter(
+        &mut self,
+        binding: EvidenceBinding,
+        scope: EvidenceScopeHint,
+        manual_purpose: Option<ManualSnapshotPurpose>,
+    ) {
         self.leave();
-        self.active = Some(EvidenceSession::new(binding, scope));
+        self.active = Some(EvidenceSession::new(binding, scope, manual_purpose));
     }
     pub fn leave(&mut self) {
         if let Some(pending) = &self.pending {
@@ -613,7 +634,7 @@ impl EvidenceState {
         let Some(session) = self.active.as_mut() else {
             return false;
         };
-        if session.phase != EvidencePhase::Consent {
+        if session.phase != EvidencePhase::Consent || session.manual_purpose.is_some() {
             return false;
         }
         if session.scope != scope {
@@ -631,7 +652,7 @@ impl EvidenceState {
         let Some(session) = &mut self.active else {
             return false;
         };
-        if session.phase == EvidencePhase::Invalidated {
+        if session.phase == EvidencePhase::Invalidated || session.manual_purpose.is_some() {
             return false;
         }
         self.generation = self.generation.wrapping_add(1);
@@ -651,6 +672,12 @@ impl EvidenceState {
         }
         let session = self.active.as_mut()?;
         if session.phase != EvidencePhase::Consent
+            || session.manual_purpose.is_some()
+                && (request.mode != EvidenceScanMode::Quick
+                    || request.file_scope != EvidenceFileScope::InstallTreeOnly
+                    || request.msi_scope != EvidenceMsiScope::NotRequested
+                    || request.msi_registry_scope != EvidenceMsiRegistryScope::NotRequested
+                    || request.msi_service_scope != EvidenceMsiServiceScope::NotRequested)
             || !mode_stamp_matches(
                 (
                     self.generation,
@@ -684,6 +711,7 @@ impl EvidenceState {
         Some(EvidencePrepareJob {
             generation: self.generation,
             request,
+            manual_purpose: session.manual_purpose,
             cancelled,
         })
     }
@@ -714,8 +742,12 @@ impl EvidenceState {
         let session = self.active.as_mut()?;
         let anchor = match completion.result {
             Ok(anchor)
-                if anchor.scope().application.id == session.binding.target.application_id
+                if anchor.manual_snapshot_purpose() == session.manual_purpose
+                    && anchor.scope().application.id == session.binding.target.application_id
                     && anchor.scope().application.scope == session.binding.target.scope
+                    && (session.manual_purpose.is_none()
+                        || anchor.scope().application.identity
+                            == session.binding.target.identity)
                     && anchor.scope().mode == session.scope.mode
                     && anchor.scope().file_scope == session.scope.file_scope
                     && anchor.scope().msi_scope == session.scope.msi_scope
@@ -829,6 +861,7 @@ impl EvidenceState {
         let result = match completion.result {
             Ok(result)
                 if result.id == completion.anchor.id()
+                    && completion.anchor.manual_snapshot_purpose() == session.manual_purpose
                     && result.mode == session.scope.mode
                     && result.file_scope == session.scope.file_scope
                     && result.msi_scope == session.scope.msi_scope

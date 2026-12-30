@@ -1,6 +1,7 @@
 mod backup_copy_flow;
 mod disk_flow;
 mod export_flow;
+mod manual_snapshot_flow;
 mod packages_flow;
 mod portable_flow;
 mod provider_flow;
@@ -152,6 +153,15 @@ pub(super) enum Command {
     ),
     SnapshotFilter(u64, crate::snapshots::SnapshotFilter),
     SnapshotBack(u64),
+    ManualSessionsOpen(u64),
+    ManualSessionsBack(u64),
+    ManualSessionsStep(u64, bool),
+    ManualCaptureOpen(u64, rustyclear_storage::ManualSnapshotPurpose),
+    ManualAbandonReview(u64, rustyclear_storage::ManualSnapshotTarget),
+    ManualAbandon(u64, rustyclear_storage::ManualSnapshotTarget),
+    ManualChoosePair(u64, rustyclear_storage::ManualSnapshotTarget),
+    ManualCaptureAck(u64),
+    ManualAbandonAck(u64),
     SnapshotCancel(u64),
     QuarantineRefresh(u64),
     QuarantineBack(u64),
@@ -406,6 +416,16 @@ pub(super) struct Desktop {
     pub disk_mode_focus: [FocusHandle; 2],
     pub disk_sort_focus: [FocusHandle; 2],
     pub snapshots: crate::snapshots::SnapshotState,
+    pub manual_capture: crate::manual_snapshot::ManualCapture,
+    pub manual_snapshot_return: Option<crate::manual_snapshot::Readback>,
+    pub manual_open_focus: FocusHandle,
+    pub manual_standalone_focus: FocusHandle,
+    pub manual_begin_focus: FocusHandle,
+    pub manual_finish_focus: FocusHandle,
+    pub manual_abandon_focus: FocusHandle,
+    pub manual_pair_focus: FocusHandle,
+    pub manual_ack_focus: FocusHandle,
+    pub manual_abandon_ack_focus: FocusHandle,
     pub snapshot_focus: FocusHandle,
     pub snapshot_open_focus: FocusHandle,
     pub snapshot_refresh_focus: FocusHandle,
@@ -766,6 +786,16 @@ impl Desktop {
                 cx.focus_handle().tab_index(8 + i as isize).tab_stop(true)
             }),
             snapshots: crate::snapshots::SnapshotState::default(),
+            manual_capture: crate::manual_snapshot::ManualCapture::default(),
+            manual_snapshot_return: None,
+            manual_open_focus: cx.focus_handle().tab_index(8).tab_stop(true),
+            manual_standalone_focus: cx.focus_handle().tab_index(9).tab_stop(true),
+            manual_begin_focus: cx.focus_handle().tab_index(8).tab_stop(true),
+            manual_finish_focus: cx.focus_handle().tab_index(9).tab_stop(true),
+            manual_abandon_focus: cx.focus_handle().tab_index(10).tab_stop(true),
+            manual_pair_focus: cx.focus_handle().tab_index(9).tab_stop(true),
+            manual_ack_focus: cx.focus_handle().tab_index(30).tab_stop(true),
+            manual_abandon_ack_focus: cx.focus_handle().tab_index(31).tab_stop(true),
             snapshot_focus: cx.focus_handle().tab_index(-3).tab_stop(true),
             snapshot_open_focus: cx.focus_handle().tab_index(18).tab_stop(true),
             snapshot_refresh_focus: cx.focus_handle().tab_index(5).tab_stop(true),
@@ -910,6 +940,21 @@ impl Desktop {
                     cx.notify();
                     return false;
                 }
+                if this.manual_capture.writing() || this.snapshots.abandoning() {
+                    this.manual_capture.leave();
+                    this.evidence.leave();
+                    this.snapshots.leave();
+                    this.closing_since = None;
+                    cx.notify();
+                    return false;
+                }
+                if this.manual_capture.receipt.is_some() || this.snapshots.abandon_receipt.is_some()
+                {
+                    this.closing_since = None;
+                    cx.notify();
+                    return false;
+                }
+                this.manual_capture.leave();
                 this.snapshot_export.leave();
                 this.services.leave();
                 this.backup_copy.close();
@@ -990,6 +1035,10 @@ impl Desktop {
         let snapshot_target = (page == Page::Snapshots)
             .then(|| self.snapshot_route_target())
             .flatten();
+        self.manual_capture.leave();
+        if page != Page::Snapshots {
+            self.manual_snapshot_return = None;
+        }
         self.snapshot_export.leave();
         self.disk.leave();
         self.services.leave();
@@ -1058,6 +1107,20 @@ impl Desktop {
     ) {
         // Export drain and acknowledgement are independent of active route.
         match command {
+            Command::ManualCaptureAck(generation) => {
+                if self.manual_capture.acknowledge(generation) {
+                    window.focus(&self.sidebar_toggle_focus);
+                    cx.notify();
+                }
+                return;
+            }
+            Command::ManualAbandonAck(generation) => {
+                if self.snapshots.acknowledge_abandon(generation) {
+                    window.focus(&self.sidebar_toggle_focus);
+                    cx.notify();
+                }
+                return;
+            }
             Command::ExportCancel(generation) => {
                 self.export_cancel(generation, window, cx);
                 return;
@@ -1158,6 +1221,27 @@ impl Desktop {
         {
             return;
         }
+        if self.manual_capture.active()
+            && !matches!(
+                command,
+                Command::Open(_)
+                    | Command::SetTheme(_)
+                    | Command::SetSidebarPreference(_)
+                    | Command::ToggleSidebarCompact
+                    | Command::ToggleSidebarGroup(_)
+                    | Command::RetryShellSave
+                    | Command::OpenEvidence(_)
+                    | Command::CloseReview
+                    | Command::StartEvidence(_)
+                    | Command::CancelEvidence(_)
+                    | Command::BackEvidence(_)
+                    | Command::CloseEvidenceInspector(_)
+                    | Command::ToggleEvidenceCoverage(_)
+                    | Command::FilterEvidence(_, _)
+            )
+        {
+            return;
+        }
         if self.page == Page::Snapshots
             && !matches!(
                 command,
@@ -1175,6 +1259,13 @@ impl Desktop {
                     | Command::SnapshotFilter(_, _)
                     | Command::SnapshotBack(_)
                     | Command::SnapshotCancel(_)
+                    | Command::ManualSessionsOpen(_)
+                    | Command::ManualSessionsBack(_)
+                    | Command::ManualSessionsStep(_, _)
+                    | Command::ManualCaptureOpen(_, _)
+                    | Command::ManualAbandonReview(_, _)
+                    | Command::ManualAbandon(_, _)
+                    | Command::ManualChoosePair(_, _)
                     | Command::ExportOpen(_, _, _)
                     | Command::ExportSelectFormat(_, _)
                     | Command::ExportPrepare(_, _)
@@ -1424,7 +1515,10 @@ impl Desktop {
                 self.export_save(generation, format, window, cx)
             }
             Command::ExportBack(generation) => self.export_back(generation, window, cx),
-            Command::ExportCancel(_) | Command::ExportAcknowledge(_) => {}
+            Command::ExportCancel(_)
+            | Command::ExportAcknowledge(_)
+            | Command::ManualCaptureAck(_)
+            | Command::ManualAbandonAck(_) => {}
             Command::OpenDisk(key) => {
                 if self.page == Page::Programs
                     && self.disk_route_target().is_some_and(|app| app.key == key)
@@ -1539,8 +1633,47 @@ impl Desktop {
                     self.snapshots.set_filter(generation, filter);
                 }
             }
+            Command::ManualSessionsOpen(generation) => {
+                if self.snapshot_current() && self.snapshots.open_manual(generation) {
+                    window.focus(&self.snapshot_back_focus);
+                }
+            }
+            Command::ManualSessionsBack(generation) => {
+                if self.snapshot_current() && self.snapshots.close_manual(generation) {
+                    window.focus(&self.snapshot_back_focus);
+                }
+            }
+            Command::ManualSessionsStep(generation, next) => {
+                if self.snapshot_current() {
+                    self.snapshots.step_manual(generation, next);
+                }
+            }
+            Command::ManualCaptureOpen(generation, purpose) => {
+                self.manual_capture_open(generation, purpose, window, cx)
+            }
+            Command::ManualAbandonReview(generation, target) => {
+                if self.snapshot_current()
+                    && window.is_window_active()
+                    && self.snapshots.prepare_abandon(generation, target)
+                {
+                    window.focus(&self.snapshot_back_focus);
+                }
+            }
+            Command::ManualAbandon(generation, target) => {
+                self.manual_abandon(generation, target, window, cx)
+            }
+            Command::ManualChoosePair(generation, target) => {
+                if self.snapshot_current() && self.snapshots.select_manual_pair(generation, target)
+                {
+                    window.focus(&self.snapshot_compare_focus);
+                }
+            }
             Command::SnapshotBack(generation) => {
-                if self.snapshot_current() && self.snapshots.back(generation) {
+                if self.snapshot_current() && self.snapshots.manual_open {
+                    if self.snapshots.close_manual(generation) {
+                        window.focus(&self.snapshot_back_focus);
+                    }
+                } else if self.snapshot_current() && self.snapshots.back(generation) {
                     window.focus(&self.snapshot_list_focus);
                 }
             }
@@ -1679,7 +1812,13 @@ impl Desktop {
             Command::CancelProvider(sequence, generation) => {
                 self.cancel_provider(sequence, generation, window, cx)
             }
-            Command::CloseReview => self.close_review(window, cx),
+            Command::CloseReview => {
+                if self.manual_capture.active() {
+                    self.manual_return(window, cx);
+                } else {
+                    self.close_review(window, cx);
+                }
+            }
             Command::ToggleColumn(c) => self.toggle_column(c, window, cx),
             Command::ToggleDensity => self.toggle_density(window, cx),
             Command::ToggleColumns => {
@@ -1780,6 +1919,10 @@ impl Desktop {
             Command::ResetEvidence(generation) => self.reset_evidence(generation, window, cx),
             Command::BackEvidence(generation) => {
                 if self.evidence.generation() == generation && self.evidence.active.is_some() {
+                    if self.manual_capture.active() {
+                        self.manual_return(window, cx);
+                        return;
+                    }
                     self.capture_provider_graph();
                     self.rules.leave();
                     self.evidence.leave();
@@ -2964,11 +3107,23 @@ impl Desktop {
         if let Some(review) = self.review.active.as_mut() {
             review.provider.invalidate();
         }
-        self.evidence.enter(binding, scope);
+        let purpose = if let Some(intent) = self.manual_capture.intent.as_ref() {
+            if intent.target != binding.target {
+                self.validate_manual_capture();
+                return;
+            }
+            Some(intent.purpose)
+        } else {
+            None
+        };
+        self.evidence.enter(binding, scope, purpose);
         window.focus(&self.evidence_back_focus);
         cx.notify();
     }
     pub(crate) fn current_rule_target(&self) -> Option<RuleTarget> {
+        if self.manual_capture.active() {
+            return None;
+        }
         let session = self.evidence.active.as_ref()?;
         if session.phase != EvidencePhase::Ready
             || session.show_msi
@@ -3111,6 +3266,7 @@ impl Desktop {
         }
     }
     fn validate_evidence_target(&mut self) {
+        self.validate_manual_capture();
         if let Some(session) = &self.evidence.active
             && self.evidence_binding().as_ref() != Some(&session.binding)
         {
@@ -3408,17 +3564,26 @@ impl Desktop {
             return;
         };
         if self.evidence.active.as_ref().is_none_or(|session| {
-            !mode_stamp_matches(
-                (
-                    self.evidence.generation(),
-                    session.scope.mode,
-                    session.scope.file_scope,
-                    session.scope.msi_scope,
-                    session.scope.msi_registry_scope,
-                    session.scope.msi_service_scope,
-                ),
-                stamp,
-            ) || session.phase != EvidencePhase::Consent
+            session.manual_purpose
+                != self
+                    .manual_capture
+                    .intent
+                    .as_ref()
+                    .map(|intent| intent.purpose)
+                || session.manual_purpose.is_some()
+                    && !self.manual_capture.accepts_target(&binding.target)
+                || !mode_stamp_matches(
+                    (
+                        self.evidence.generation(),
+                        session.scope.mode,
+                        session.scope.file_scope,
+                        session.scope.msi_scope,
+                        session.scope.msi_registry_scope,
+                        session.scope.msi_service_scope,
+                    ),
+                    stamp,
+                )
+                || session.phase != EvidencePhase::Consent
         }) {
             return;
         }
@@ -3461,6 +3626,7 @@ impl Desktop {
                 }
             }
             EvidenceStorageCompletion::Commit(completion) => {
+                self.manual_capture.accept_commit(&completion);
                 self.evidence.accept_commit(*completion);
             }
             EvidenceStorageCompletion::Provider(completion) => self.accept_provider(*completion),
@@ -3569,10 +3735,17 @@ impl Desktop {
             let _ = view.update_in(cx, |this, window, cx| {
                 this.validate_evidence_target();
                 if let Some(job) = this.evidence.accept_scan(result) {
-                    this.storage
-                        .queue_evidence(EvidenceStorageJob::Commit(Box::new(job)));
-                    this.accept_evidence_storage(window, cx);
-                    this.poll_storage(window, cx);
+                    if this.manual_capture.admit_commit(&job) {
+                        this.storage.queue_evidence(EvidenceStorageJob::Commit(Box::new(job)));
+                        this.accept_evidence_storage(window,cx);
+                        this.poll_storage(window,cx);
+                    } else {
+                        this.evidence.accept_commit(crate::evidence_scan::EvidenceCommitCompletion {
+                            generation: job.generation,
+                            delivery: crate::evidence_scan::EvidenceCommitDelivery::RejectedBeforeCommit,
+                            result: Err(crate::evidence_scan::EvidenceFailure::new(EvidencePhase::Invalidated,"Точная ручная сессия или её связь перестала подтверждаться; снимок не передан на сохранение.")),
+                        });
+                    }
                 }
                 this.propagate_evidence_invalidation();
                 cx.notify();
@@ -3692,6 +3865,10 @@ impl Desktop {
                     if this.closing_since.is_some()
                         && !this.snapshot_export.writing()
                         && this.snapshot_export.receipt.is_none()
+                        && !this.manual_capture.writing()
+                        && this.manual_capture.receipt.is_none()
+                        && !this.snapshots.abandoning()
+                        && this.snapshots.abandon_receipt.is_none()
                         && !this.shell_unconfirmed()
                         && !this.storage.saving()
                         && !this.storage.layout_saving()
@@ -4434,6 +4611,7 @@ impl Render for Desktop {
                 .update(cx, |search, cx| search.set_palette(palette, cx));
         }
         self.validate_snapshot_export();
+        self.validate_manual_capture();
         self.validate_backup_copy_target();
         views::render(self, window, cx)
     }

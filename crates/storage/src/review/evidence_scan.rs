@@ -15,9 +15,11 @@ mod rules;
 mod snapshot_match;
 mod snapshots;
 pub use snapshots::{
-    DiskAnalysisReport, DiskAnalysisRequest, PreparedSnapshotExport, SnapshotChoice,
-    SnapshotCompareReport, SnapshotCompareRequest, SnapshotCoverage, SnapshotExportRequest,
-    SnapshotHistoryCursor, SnapshotHistoryPage, SnapshotHistoryRequest, project_snapshot_export,
+    DiskAnalysisReport, DiskAnalysisRequest, ManualSnapshotPurpose, ManualSnapshotSession,
+    ManualSnapshotSessions, ManualSnapshotState, ManualSnapshotTarget, PreparedSnapshotExport,
+    SnapshotChoice, SnapshotCompareReport, SnapshotCompareRequest, SnapshotCoverage,
+    SnapshotExportRequest, SnapshotHistoryCursor, SnapshotHistoryPage, SnapshotHistoryRequest,
+    project_snapshot_export,
 };
 mod uninstall;
 pub use rules::{
@@ -85,8 +87,15 @@ pub struct EvidenceScanAnchor {
     prepared_at: TimestampMs,
     expires_at: TimestampMs,
     deadline: Instant,
+    manual: Option<snapshots::ManualCaptureBinding>,
 }
 impl EvidenceScanAnchor {
+    /// Actual Store-issued purpose; ordinary F05 anchors carry None.
+    pub fn manual_snapshot_purpose(&self) -> Option<ManualSnapshotPurpose> {
+        self.manual
+            .as_ref()
+            .map(snapshots::ManualCaptureBinding::purpose)
+    }
     pub const fn id(&self) -> EvidenceScanId {
         self.id
     }
@@ -722,17 +731,74 @@ impl Store {
         request: &EvidencePrepareRequest,
     ) -> Result<EvidenceScanAnchor, StorageError> {
         let (now, effective) = self.review_clock.now().map_err(binding_error)?;
-        self.prepare_evidence_scan_times(request, now, effective)
+        self.prepare_evidence_scan_times(request, now, effective, None)
             .map_err(binding_error)
+    }
+    /// The ordinary snapshot route uses the same F05 consented scan, with a
+    /// separate own-user binding before any selected graph metadata is read.
+    pub fn prepare_manual_snapshot_capture(
+        &mut self,
+        request: &EvidencePrepareRequest,
+        purpose: ManualSnapshotPurpose,
+        cancel: &AtomicBool,
+    ) -> Result<EvidenceScanAnchor, StorageError> {
+        if cancel.load(AtomicOrdering::Acquire) {
+            return Err(StorageError::SnapshotCancelled);
+        }
+        let owner = snapshots::manual_owner()?;
+        let (now, effective) = self.review_clock.now().map_err(binding_error)?;
+        let anchor = self
+            .prepare_evidence_scan_times(
+                request,
+                now,
+                effective,
+                Some(snapshots::ManualPrepare {
+                    purpose,
+                    owner: &owner,
+                    cancel,
+                }),
+            )
+            .map_err(binding_error)?;
+        if cancel.load(AtomicOrdering::Acquire) {
+            return Err(StorageError::SnapshotCancelled);
+        }
+        if Instant::now() >= anchor.deadline {
+            return Err(StorageError::SnapshotChanged);
+        }
+        anchor
+            .manual
+            .as_ref()
+            .ok_or(StorageError::CorruptDatabase)?
+            .verify_owner()?;
+        if cancel.load(AtomicOrdering::Acquire) {
+            return Err(StorageError::SnapshotCancelled);
+        }
+        if Instant::now() >= anchor.deadline {
+            return Err(StorageError::SnapshotChanged);
+        }
+        Ok(anchor)
     }
     fn prepare_evidence_scan_times(
         &self,
         request: &EvidencePrepareRequest,
         now: TimestampMs,
         effective: TimestampMs,
+        manual: Option<snapshots::ManualPrepare<'_>>,
     ) -> Result<EvidenceScanAnchor, StorageError> {
         let prepared_mono = Instant::now();
         let txn = sql("evidence_prepare", self.connection.unchecked_transaction())?;
+        let manual_deadline = prepared_mono + Duration::from_secs(20);
+        let manual_binding = if let Some(manual) = manual {
+            Some(snapshots::prepare_manual(
+                &txn,
+                request,
+                manual,
+                now,
+                manual_deadline,
+            )?)
+        } else {
+            None
+        };
         let (scope, seal, expires_at) = current_scope(&txn, request, now, effective)?;
         let remaining = expires_at
             .get()
@@ -742,7 +808,9 @@ impl Store {
         let deadline = prepared_mono
             .checked_add(Duration::from_millis(remaining as u64))
             .ok_or(StorageError::EvidenceStale)?;
-        if Instant::now() >= deadline {
+        if Instant::now() >= deadline
+            || (manual_binding.is_some() && Instant::now() >= manual_deadline)
+        {
             return Err(StorageError::EvidenceStale);
         }
         sql("evidence_prepare_end", txn.commit())?;
@@ -756,7 +824,28 @@ impl Store {
             prepared_at: now,
             expires_at,
             deadline,
+            manual: manual_binding,
         })
+    }
+    #[cfg(test)]
+    pub(crate) fn prepare_manual_snapshot_capture_at(
+        &self,
+        request: &EvidencePrepareRequest,
+        purpose: ManualSnapshotPurpose,
+        owner: &rustyclear_domain::UserSid,
+        now: TimestampMs,
+        cancel: &AtomicBool,
+    ) -> Result<EvidenceScanAnchor, StorageError> {
+        self.prepare_evidence_scan_times(
+            request,
+            now,
+            now,
+            Some(snapshots::ManualPrepare {
+                purpose,
+                owner,
+                cancel,
+            }),
+        )
     }
     #[cfg(test)]
     pub(crate) fn prepare_evidence_scan_at(
@@ -764,7 +853,7 @@ impl Store {
         request: &EvidencePrepareRequest,
         now: TimestampMs,
     ) -> Result<EvidenceScanAnchor, StorageError> {
-        self.prepare_evidence_scan_times(request, now, now)
+        self.prepare_evidence_scan_times(request, now, now, None)
     }
     #[cfg(test)]
     pub(crate) fn commit_evidence_scan_at(
@@ -892,6 +981,10 @@ impl Store {
             competing_roots: anchor.declared_roots.clone(),
         };
         check_save(anchor, cancel)?;
+        if refresh_clock && let Some(binding) = &anchor.manual {
+            binding.verify_owner()?;
+            check_save(anchor, cancel)?;
+        }
         let txn = sql(
             "evidence_commit_begin",
             self.connection
@@ -1016,11 +1109,30 @@ impl Store {
         msi_registry::persist(&txn, anchor, result, cancel)?;
         msi_service::persist(&txn, anchor, result, cancel)?;
         rules::persist_evaluation(&txn, anchor, result, cancel)?;
+        if let Some(binding) = &anchor.manual {
+            // The new immutable graph and its manual session link either
+            // commit together or neither does. No separate replayable tag.
+            let recorded_at = if refresh_clock {
+                let (wall, effective) = self.review_clock.now().map_err(binding_error)?;
+                if wall < now || effective >= anchor.expires_at {
+                    return Err(StorageError::EvidenceStale);
+                }
+                wall
+            } else {
+                now
+            };
+            check_save(anchor, cancel)?;
+            snapshots::persist_manual(&txn, anchor, binding, recorded_at, cancel)?;
+            check_save(anchor, cancel)?;
+        }
         if refresh_clock {
             let (last_wall, last_effective) = self.review_clock.now().map_err(binding_error)?;
             if last_wall < now || last_effective >= anchor.expires_at {
                 return Err(StorageError::EvidenceStale);
             }
+        }
+        if refresh_clock && let Some(binding) = &anchor.manual {
+            binding.verify_owner()?;
         }
         // An accepted COMMIT may finish even if cancellation arrives after
         // this final check; never claim it was rolled back after success.

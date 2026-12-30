@@ -14,8 +14,8 @@ use crate::{
     backup_copy::{BackupCompletion, BackupJob, BackupStamp},
     disk_analysis::{DiskCompletion, DiskJob, DiskStamp},
     evidence_scan::{
-        EvidenceCommitCompletion, EvidenceCommitJob, EvidenceFailure, EvidencePhase,
-        EvidencePrepareCompletion, EvidencePrepareJob,
+        EvidenceCommitCompletion, EvidenceCommitDelivery, EvidenceCommitJob, EvidenceFailure,
+        EvidencePhase, EvidencePrepareCompletion, EvidencePrepareJob,
     },
     history_state::{HistoryCompletion, HistoryRequest},
     inventory::{CommitRequest, CommitResult, query::IndexedApplication},
@@ -99,34 +99,48 @@ impl EvidenceStorageJob {
                                     "Подготовка сканирования отменена.",
                                 ));
                             }
-                            db.prepare_evidence_scan(&job.request)
-                                .map_err(|error| EvidenceFailure::storage(error, true))
+                            if let Some(purpose)=job.manual_purpose {
+                                db.prepare_manual_snapshot_capture(&job.request,purpose,&job.cancelled)
+                                    .map_err(|error|match error {
+                                        rustyclear_storage::StorageError::SnapshotCancelled => EvidenceFailure::new(EvidencePhase::Cancelled,"Подготовка снимка отменена."),
+                                        rustyclear_storage::StorageError::SnapshotOwnerUnavailable | rustyclear_storage::StorageError::SnapshotScopeUnavailable | rustyclear_storage::StorageError::SnapshotChanged => EvidenceFailure::new(EvidencePhase::Invalidated,"Точный владелец, регистрация или выбранная сессия больше не подтверждены."),
+                                        _=>EvidenceFailure::new(EvidencePhase::Denied,"Локальная подготовка выбранного снимка не допущена; перечитайте сессии."),
+                                    })
+                            } else {
+                                db.prepare_evidence_scan(&job.request)
+                                    .map_err(|error| EvidenceFailure::storage(error, true))
+                            }
                         }),
                 }))
             }
             Self::Commit(job) => {
-                EvidenceStorageCompletion::Commit(Box::new(EvidenceCommitCompletion {
-                    generation: job.generation,
-                    result: opened
-                        .map_err(|detail| EvidenceFailure::new(EvidencePhase::Error, detail))
-                        .and_then(|db| {
-                            if job.cancelled.load(Ordering::Acquire) {
-                                return Err(EvidenceFailure::new(
-                                    EvidencePhase::Cancelled,
-                                    "Запрос снят до передачи на сохранение.",
-                                ));
-                            }
-                            let id = db
-                                .commit_evidence_scan(&job.anchor, &job.result, &job.cancelled)
-                                .map_err(|error| EvidenceFailure::storage(error, false))?;
-                            let evaluation = RuleEvaluationState::from_query(
-                                id,
-                                crate::local_rules::RuleEvaluationProvenance::Captured,
-                                db.rule_evaluation(id).map_err(|error| error.to_string()),
-                            );
-                            Ok((id, job.result, evaluation))
-                        }),
-                }))
+                let generation = job.generation;
+                let mut delivery = EvidenceCommitDelivery::RejectedBeforeCommit;
+                let result = opened
+                    .map_err(|detail| EvidenceFailure::new(EvidencePhase::Error, detail))
+                    .and_then(|db| {
+                        if job.cancelled.load(Ordering::Acquire) {
+                            return Err(EvidenceFailure::new(EvidencePhase::Cancelled,"Запрос снят до передачи на сохранение."));
+                        }
+                        delivery=EvidenceCommitDelivery::StoreReturned;
+                        let id=db.commit_evidence_scan(&job.anchor,&job.result,&job.cancelled)
+                            .map_err(|error| {
+                                use rustyclear_storage::StorageError as E;
+                                if matches!(&error,E::EvidenceCancelled|E::SnapshotCancelled) {
+                                    delivery=EvidenceCommitDelivery::RejectedBeforeCommit;
+                                }
+                                if job.anchor.manual_snapshot_purpose().is_some() {
+                                    match error {
+                                        E::EvidenceCancelled|E::SnapshotCancelled=>EvidenceFailure::new(EvidencePhase::Cancelled,"Сохранение отменено до записи."),
+                                        E::EvidenceStale|E::SnapshotChanged|E::SnapshotScopeUnavailable|E::SnapshotOwnerUnavailable=>EvidenceFailure::new(EvidencePhase::Invalidated,"Точная область или связь сессии больше не подтверждены. Перечитайте фактические данные."),
+                                        _=>EvidenceFailure::new(EvidencePhase::Error,"Сохранение ручного снимка не подтверждено; итог мог сохраниться. Перечитайте историю и сессии."),
+                                    }
+                                } else { EvidenceFailure::storage(error,false) }
+                            })?;
+                        let evaluation=RuleEvaluationState::from_query(id,crate::local_rules::RuleEvaluationProvenance::Captured,db.rule_evaluation(id).map_err(|error|error.to_string()));
+                        Ok((id,job.result,evaluation))
+                    });
+                EvidenceStorageCompletion::Commit(Box::new(EvidenceCommitCompletion {generation,delivery,result}))
             }
             Self::Rule(job) => EvidenceStorageCompletion::Rule(Box::new(job.run(opened))),
             Self::Provider(job) => EvidenceStorageCompletion::Provider(Box::new(job.run(opened))),
@@ -152,6 +166,11 @@ impl EvidenceStorageKind {
             Self::Commit(generation) => {
                 EvidenceStorageCompletion::Commit(Box::new(EvidenceCommitCompletion {
                     generation,
+                    delivery: if submitted {
+                        EvidenceCommitDelivery::OutcomeUnknown
+                    } else {
+                        EvidenceCommitDelivery::RejectedBeforeCommit
+                    },
                     result: Err(EvidenceFailure::new(EvidencePhase::Error, WORKER_ERROR)),
                 }))
             }
@@ -161,9 +180,9 @@ impl EvidenceStorageKind {
             Self::Disk(stamp) => {
                 EvidenceStorageCompletion::Disk(Box::new(DiskCompletion::failed(stamp)))
             }
-            Self::Snapshots(stamp) => {
-                EvidenceStorageCompletion::Snapshots(Box::new(SnapshotCompletion::failed(stamp)))
-            }
+            Self::Snapshots(stamp) => EvidenceStorageCompletion::Snapshots(Box::new(
+                SnapshotCompletion::failed(stamp, submitted),
+            )),
             Self::Provider(stamp) => {
                 EvidenceStorageCompletion::Provider(Box::new(ProviderCompletion {
                     stamp,

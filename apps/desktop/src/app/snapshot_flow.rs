@@ -65,6 +65,7 @@ impl Desktop {
     pub(super) fn accept_snapshot(&mut self, completion: SnapshotCompletion) {
         self.snapshot_current();
         self.snapshots.accept(completion);
+        self.manual_readback();
     }
     pub(crate) fn snapshot_inspect_choice(
         &mut self,

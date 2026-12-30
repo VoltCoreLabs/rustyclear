@@ -59,6 +59,7 @@ id!(OperationId);
 id!(ObjectId);
 id!(CandidateId);
 id!(EvidenceScanId);
+id!(ManualSnapshotSessionId);
 id!(RuleId);
 id!(PortableEntryId);
 id!(QuarantineId);
