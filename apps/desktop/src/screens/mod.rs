@@ -1,3 +1,4 @@
+mod disk_analysis;
 mod evidence;
 mod history;
 mod loaded_scope;
@@ -18,6 +19,7 @@ use rustyclear_ui::{
     theme::{ColorRole, Palette, Radius, Spacing, TextStyle, geometry},
 };
 
+pub(super) use disk_analysis::disk_analysis;
 pub(super) use history::history;
 pub(super) use loaded_scope::loaded_scope;
 pub(super) use local_rules::rules_screen;

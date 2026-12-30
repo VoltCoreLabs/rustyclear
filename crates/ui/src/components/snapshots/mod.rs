@@ -3,7 +3,7 @@
 
 mod chooser;
 mod diff;
-mod table;
+pub(super) mod table;
 
 pub use chooser::{
     SnapshotChoiceRowState, SnapshotHeaderData, SnapshotSide, snapshot_choice_row,

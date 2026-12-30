@@ -6485,9 +6485,9 @@ fn standard_provider_intents_are_single_attempt_durable_and_uncertain_after_laun
 #[test]
 fn historical_own_snapshots_compare_actual_recorded_rows_and_keyset() {
     use crate::{
-        DryRunRequest, EvidencePrepareRequest, InventoryCoverage, InventoryCoverageStatus,
-        InventoryObservationToken, InventorySource, PlanVersion, SnapshotCompareRequest,
-        SnapshotHistoryRequest, codec::encode,
+        DiskAnalysisRequest, DryRunRequest, EvidencePrepareRequest, InventoryCoverage,
+        InventoryCoverageStatus, InventoryObservationToken, InventorySource, PlanVersion,
+        SnapshotChoice, SnapshotCompareRequest, SnapshotHistoryRequest, codec::encode,
     };
     use rusqlite::params;
     use rustyclear_domain::*;
@@ -6836,4 +6836,70 @@ fn historical_own_snapshots_compare_actual_recorded_rows_and_keyset() {
         .compare_snapshots_for_test(&pair, &owner, &cancel)
         .expect("immutable local report after reopen");
     assert_eq!(reopened.counts, report.counts);
+
+    // F09 reuses the actual immutable A graph, even after later observations.
+    let disk_request = DiskAnalysisRequest {
+        application_id: app.id,
+        choice: a,
+    };
+    let disk = db
+        .analyze_saved_disk_for_test(&disk_request, &owner, &cancel)
+        .expect("actual recorded single-graph analysis after reopen");
+    assert_eq!(disk.choice, a);
+    assert_eq!(
+        disk.counts,
+        DiskRowCounts {
+            file_rows: 1,
+            directory_rows: 1,
+            excluded_registry: 2,
+            excluded_shortcut: 0,
+            excluded_unsupported: 0
+        }
+    );
+    assert_eq!(disk.coverage.file_origins[0].emitted, 2);
+    let DiskAnalysis::Observed(observed) = disk.analysis else {
+        panic!("actual qualified root")
+    };
+    assert_eq!(
+        observed.root_label.as_deref(),
+        Some(r"C:\Users\Fixture\AppData\Local\SnapshotFixture")
+    );
+    assert_eq!(observed.files.len(), 1);
+    assert_eq!(observed.files[0].label.as_deref(), Some("fixture.bin"));
+    assert_eq!(observed.files[0].branch_ordinal, None);
+    assert!(observed.branches.is_empty());
+    assert_eq!(
+        observed.totals,
+        DiskTotals::from_file(Some(10), Some(4096), 1)
+    );
+    assert_eq!(observed.totals, observed.root_files);
+    assert_eq!(observed.ambiguous, DiskTotals::default());
+    assert!(matches!(
+        db.analyze_saved_disk_for_test(&disk_request, &foreign, &cancel),
+        Err(StorageError::SnapshotScopeUnavailable)
+    ));
+    assert!(matches!(
+        db.analyze_saved_disk_for_test(&disk_request, &owner, &AtomicBool::new(true)),
+        Err(StorageError::SnapshotCancelled)
+    ));
+    assert!(matches!(
+        db.analyze_saved_disk_for_test(
+            &DiskAnalysisRequest {
+                choice: SnapshotChoice {
+                    row_count: a.row_count + 1,
+                    ..a
+                },
+                ..disk_request
+            },
+            &owner,
+            &cancel
+        ),
+        Err(StorageError::SnapshotChanged)
+    ));
+    assert!(
+        db.snapshot()
+            .expect("no operation created by saved analysis")
+            .history
+            .is_empty()
+    );
 }

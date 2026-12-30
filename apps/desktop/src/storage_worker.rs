@@ -11,6 +11,7 @@ use std::{
 };
 
 use crate::{
+    disk_analysis::{DiskCompletion, DiskJob, DiskStamp},
     evidence_scan::{
         EvidenceCommitCompletion, EvidenceCommitJob, EvidenceFailure, EvidencePhase,
         EvidencePrepareCompletion, EvidencePrepareJob,
@@ -41,6 +42,7 @@ pub(crate) enum EvidenceStorageJob {
     Provider(Box<ProviderJob>),
     Standard(Box<StandardJob>),
     Snapshots(Box<SnapshotJob>),
+    Disk(Box<DiskJob>),
 }
 #[derive(Clone, Copy)]
 enum EvidenceStorageKind {
@@ -50,6 +52,7 @@ enum EvidenceStorageKind {
     Provider(ProviderStamp),
     Standard(StandardStamp),
     Snapshots(SnapshotStamp),
+    Disk(DiskStamp),
 }
 pub(crate) enum EvidenceStorageCompletion {
     Prepare(Box<EvidencePrepareCompletion>),
@@ -58,6 +61,7 @@ pub(crate) enum EvidenceStorageCompletion {
     Provider(Box<ProviderCompletion>),
     Standard(Box<StandardCompletion>),
     Snapshots(Box<SnapshotCompletion>),
+    Disk(Box<DiskCompletion>),
 }
 impl EvidenceStorageJob {
     fn kind(&self) -> EvidenceStorageKind {
@@ -68,6 +72,7 @@ impl EvidenceStorageJob {
             Self::Provider(job) => EvidenceStorageKind::Provider(job.stamp),
             Self::Standard(job) => EvidenceStorageKind::Standard(job.stamp),
             Self::Snapshots(job) => EvidenceStorageKind::Snapshots(job.stamp),
+            Self::Disk(job) => EvidenceStorageKind::Disk(job.stamp),
         }
     }
     fn run(self, opened: Result<&mut Store, String>) -> EvidenceStorageCompletion {
@@ -117,6 +122,7 @@ impl EvidenceStorageJob {
             Self::Provider(job) => EvidenceStorageCompletion::Provider(Box::new(job.run(opened))),
             Self::Standard(job) => EvidenceStorageCompletion::Standard(Box::new(job.run(opened))),
             Self::Snapshots(job) => EvidenceStorageCompletion::Snapshots(Box::new(job.run(opened))),
+            Self::Disk(job) => EvidenceStorageCompletion::Disk(Box::new(job.run(opened))),
         }
     }
 }
@@ -134,6 +140,9 @@ impl EvidenceStorageKind {
                     generation,
                     result: Err(EvidenceFailure::new(EvidencePhase::Error, WORKER_ERROR)),
                 }))
+            }
+            Self::Disk(stamp) => {
+                EvidenceStorageCompletion::Disk(Box::new(DiskCompletion::failed(stamp)))
             }
             Self::Snapshots(stamp) => {
                 EvidenceStorageCompletion::Snapshots(Box::new(SnapshotCompletion::failed(stamp)))

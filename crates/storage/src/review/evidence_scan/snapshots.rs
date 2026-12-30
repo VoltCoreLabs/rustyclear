@@ -2,10 +2,11 @@
 //! provider, filesystem/registry location, mutation or new authority is opened.
 use super::*;
 use rustyclear_domain::{
-    ObjectRef, SnapshotCapturedOrigin, SnapshotDiffCounts, SnapshotDiffDisposition,
-    SnapshotDiffEntry, SnapshotFileComparability, SnapshotIncompatibility, SnapshotLocationLabel,
+    DiskAnalysis, DiskAnalysisUnavailable, DiskObservation, DiskRowCounts, DomainError, ObjectRef,
+    SnapshotCapturedOrigin, SnapshotDiffCounts, SnapshotDiffDisposition, SnapshotDiffEntry,
+    SnapshotFileComparability, SnapshotIncompatibility, SnapshotLocationLabel,
     SnapshotObservedPrimary, SnapshotOwnerMetadata, SnapshotRecordedMeta, SnapshotRecordedRow,
-    SnapshotValueLabel, UserSid, snapshot_literal_file_path_valid,
+    SnapshotValueLabel, UserSid, snapshot_label_safe, snapshot_literal_file_path_valid,
 };
 
 const HISTORY_LIMIT: usize = 100;
@@ -62,6 +63,86 @@ pub struct SnapshotCompareReport {
     pub file_comparability: SnapshotFileComparability,
     pub entries: Vec<SnapshotDiffEntry>,
     pub counts: SnapshotDiffCounts,
+}
+/// Explicit single immutable historical choice, not a path or a live scan.
+#[derive(Clone, Copy)]
+pub struct DiskAnalysisRequest {
+    pub application_id: ApplicationId,
+    pub choice: SnapshotChoice,
+}
+pub struct DiskAnalysisReport {
+    pub choice: SnapshotChoice,
+    pub coverage: SnapshotCoverage,
+    pub counts: DiskRowCounts,
+    pub analysis: DiskAnalysis,
+}
+impl DiskAnalysisReport {
+    pub fn validate(&self) -> Result<(), DomainError> {
+        let mode = self.choice.mode.ok_or(DomainError::InvalidMetadata)?;
+        let file_scope = self.choice.file_scope.ok_or(DomainError::InvalidMetadata)?;
+        self.analysis.validate(self.counts, self.choice.row_count)?;
+        if self.choice.started_at > self.choice.finished_at
+            || self.coverage.sources.len() != 2
+            || self.coverage.sources[0].source == self.coverage.sources[1].source
+            || self.coverage.origins.len() != mode.origins().len()
+            || self
+                .coverage
+                .origins
+                .iter()
+                .zip(mode.origins())
+                .any(|(actual, expected)| {
+                    actual.origin != *expected
+                        || actual.validate().is_err()
+                        || actual.status == rustyclear_domain::EvidenceCoverageStatus::Cancelled
+                })
+        {
+            return Err(DomainError::InvalidMetadata);
+        }
+        let mut emitted = 0u64;
+        for entry in &self.coverage.sources {
+            entry.validate()?;
+            entry.validate_origin_rollup(&self.coverage.origins)?;
+            if entry.status == rustyclear_domain::EvidenceCoverageStatus::Cancelled {
+                return Err(DomainError::InvalidMetadata);
+            }
+            let projected = match entry.source {
+                EvidenceSourceKind::InstallTree => {
+                    u64::from(self.counts.file_rows)
+                        + u64::from(self.counts.directory_rows)
+                        + u64::from(self.counts.excluded_shortcut)
+                }
+                EvidenceSourceKind::Registration => u64::from(self.counts.excluded_registry),
+            };
+            if projected > u64::from(entry.emitted) {
+                return Err(DomainError::InvalidMetadata);
+            }
+            emitted += u64::from(entry.emitted);
+        }
+        if emitted != u64::from(self.choice.row_count) {
+            return Err(DomainError::InvalidMetadata);
+        }
+        let broad = self
+            .coverage
+            .origins
+            .iter()
+            .find(|entry| entry.origin == EvidenceOrigin::InstallTree)
+            .ok_or(DomainError::InvalidMetadata)?;
+        rustyclear_domain::validate_file_origin_rollup(
+            file_scope,
+            &self.coverage.file_origins,
+            broad,
+        )?;
+        if let DiskAnalysis::Observed(observed) = &self.analysis
+            && !self
+                .coverage
+                .file_origins
+                .iter()
+                .any(|entry| entry.origin == observed.origin && entry.emitted > 0)
+        {
+            return Err(DomainError::InvalidMetadata);
+        }
+        Ok(())
+    }
 }
 /// Compact private matching material; raw physical IDs and SIDs never reach UI.
 pub(super) struct SnapshotRowWitness {
@@ -864,6 +945,204 @@ fn compare(
         counts,
     })
 }
+/// The concrete branch and file references must independently resolve to the
+/// same captured literal root, qualified origin/volume and owner metadata.
+fn disk_relative<'a>(row: &'a SnapshotRowWitness, root: &RootWitness) -> Option<&'a [u16]> {
+    let ObjectLocation::File {
+        path,
+        identity: Some(id),
+        ..
+    } = &row.location
+    else {
+        return None;
+    };
+    if row.origin != SnapshotCapturedOrigin::File(root.origin)
+        || row.metadata.owner != SnapshotOwnerMetadata::KnownCurrentUser
+        || id.volume_serial != root.identity.volume_serial
+        || *id == root.identity
+        || !snapshot_literal_file_path_valid(path)
+    {
+        return None;
+    }
+    let relative = path
+        .as_wide()
+        .strip_prefix(root.path.as_wide())?
+        .strip_prefix(&[92])?;
+    (!relative.is_empty()).then_some(relative)
+}
+fn disk_label_exact(label: &Option<String>, raw: &[u16]) -> bool {
+    let expected = if raw.len() <= 4096 {
+        String::from_utf16(raw)
+            .ok()
+            .filter(|value| snapshot_label_safe(value))
+    } else {
+        None
+    };
+    *label == expected
+}
+fn disk_ref(
+    rows: &[SnapshotRowWitness],
+    ordinal: u32,
+    object: rustyclear_domain::ObjectId,
+) -> Result<&SnapshotRowWitness, StorageError> {
+    let index = rows
+        .binary_search_by_key(&ordinal, |row| row.ordinal)
+        .map_err(|_| StorageError::CorruptDatabase)?;
+    let row = &rows[index];
+    if row.object_id != object {
+        return Err(StorageError::CorruptDatabase);
+    }
+    Ok(row)
+}
+fn verify_disk_refs(
+    observed: &DiskObservation,
+    captured: &Captured,
+    root: &RootWitness,
+    budget: &Budget<'_>,
+) -> Result<(), StorageError> {
+    if observed.origin != root.origin
+        || !disk_label_exact(&observed.root_label, root.path.as_wide())
+    {
+        return Err(StorageError::CorruptDatabase);
+    }
+    // Independently require uniqueness for every concrete displayed byte
+    // contribution/branch and the root itself, even if the private matcher
+    // were to misclassify a repeated pathname or physical identity.
+    let mut paths = std::collections::HashMap::<&[u16], u32>::new();
+    let mut identities = std::collections::HashMap::<rustyclear_domain::FileIdentity, u32>::new();
+    for row in &captured.rows {
+        budget.check()?;
+        if let ObjectLocation::File {
+            path,
+            identity: Some(id),
+            ..
+        } = &row.location
+        {
+            *paths.entry(path.as_wide()).or_default() += 1;
+            *identities.entry(*id).or_default() += 1;
+        }
+    }
+    if paths.get(root.path.as_wide()) != Some(&1) || identities.get(&root.identity) != Some(&1) {
+        return Err(StorageError::CorruptDatabase);
+    }
+    let unique = |row: &SnapshotRowWitness| {
+        matches!(&row.location, ObjectLocation::File { path, identity: Some(id), .. }
+            if paths.get(path.as_wide()) == Some(&1) && identities.get(id) == Some(&1))
+    };
+    let mut branches = std::collections::HashMap::new();
+    for branch in &observed.branches {
+        budget.check()?;
+        let row = disk_ref(
+            &captured.rows,
+            branch.directory_ordinal,
+            branch.directory_object,
+        )?;
+        let relative = disk_relative(row, root).ok_or(StorageError::CorruptDatabase)?;
+        if !unique(row)
+            || row.metadata.kind != EvidenceObjectKind::Directory
+            || relative.contains(&92)
+            || !disk_label_exact(&branch.label, relative)
+            || branches
+                .insert(branch.directory_ordinal, relative)
+                .is_some()
+        {
+            return Err(StorageError::CorruptDatabase);
+        }
+    }
+    for file in &observed.files {
+        budget.check()?;
+        let row = disk_ref(&captured.rows, file.ordinal, file.object)?;
+        let relative = disk_relative(row, root).ok_or(StorageError::CorruptDatabase)?;
+        if !unique(row)
+            || row.metadata.kind != EvidenceObjectKind::File
+            || row.metadata.logical_bytes != file.logical_bytes
+            || row.metadata.allocated_bytes != file.allocated_bytes
+            || row.metadata.link_count != Some(file.link_count)
+            || !disk_label_exact(&file.label, relative)
+        {
+            return Err(StorageError::CorruptDatabase);
+        }
+        match (
+            relative.iter().position(|&unit| unit == 92),
+            file.branch_ordinal,
+        ) {
+            (None, None) => {}
+            (Some(end), Some(branch))
+                if branches
+                    .get(&branch)
+                    .is_some_and(|component| *component == &relative[..end]) => {}
+            _ => return Err(StorageError::CorruptDatabase),
+        }
+    }
+    budget.check()
+}
+fn analyze_disk(
+    connection: &Connection,
+    request: &DiskAnalysisRequest,
+    owner: &UserSid,
+    budget: &Budget<'_>,
+) -> Result<DiskAnalysisReport, StorageError> {
+    budget.check()?;
+    selected_own_app(connection, request.application_id, owner)?;
+    if request.choice.application_id != request.application_id {
+        return Err(StorageError::SnapshotChanged);
+    }
+    let bound = read_choice(connection, request.application_id, request.choice.id, owner)?
+        .ok_or(StorageError::SnapshotScopeUnavailable)?;
+    if bound.choice != request.choice {
+        return Err(StorageError::SnapshotChanged);
+    }
+    if bound.choice.mode.is_none() || bound.choice.file_scope.is_none() {
+        return Err(StorageError::SnapshotIncompatible(
+            SnapshotIncompatibility::LegacyProvenance,
+        ));
+    }
+    let captured = capture(connection, &bound.choice, owner, budget)?;
+    let mut counts = DiskRowCounts {
+        excluded_shortcut: captured.excluded_shortcut,
+        excluded_unsupported: captured.excluded_unsupported,
+        ..DiskRowCounts::default()
+    };
+    for row in &captured.rows {
+        budget.check()?;
+        match row.metadata.kind {
+            EvidenceObjectKind::File => counts.file_rows += 1,
+            EvidenceObjectKind::Directory => counts.directory_rows += 1,
+            EvidenceObjectKind::RegistryKey | EvidenceObjectKind::RegistryValue => {
+                counts.excluded_registry += 1
+            }
+        }
+    }
+    let analysis = match &captured.root {
+        Some(root) => {
+            let observed = super::disk_match::analyze_rows(
+                &captured.rows,
+                &root.path,
+                root.identity,
+                root.origin,
+                budget.end,
+                budget.cancel,
+            )?;
+            verify_disk_refs(&observed, &captured, root, budget)?;
+            DiskAnalysis::Observed(Box::new(observed))
+        }
+        None if !captured.ordinary_present => {
+            DiskAnalysis::Unavailable(DiskAnalysisUnavailable::NoOrdinaryRows)
+        }
+        None => DiskAnalysis::Unavailable(DiskAnalysisUnavailable::RootUnavailable),
+    };
+    let report = DiskAnalysisReport {
+        choice: bound.choice,
+        coverage: captured.coverage,
+        counts,
+        analysis,
+    };
+    report
+        .validate()
+        .map_err(|_| StorageError::CorruptDatabase)?;
+    budget.check()?;
+    Ok(report)
+}
 impl Store {
     pub fn snapshot_history(
         &self,
@@ -900,6 +1179,40 @@ impl Store {
         if current_owner()? != owner {
             return Err(StorageError::SnapshotOwnerUnavailable);
         }
+        budget.check()?;
+        Ok(report)
+    }
+    pub fn analyze_saved_disk(
+        &self,
+        request: &DiskAnalysisRequest,
+        cancel: &AtomicBool,
+    ) -> Result<DiskAnalysisReport, StorageError> {
+        let budget = Budget::new(cancel)?;
+        let owner = current_owner()?;
+        let txn = sql("saved_disk_begin", self.connection.unchecked_transaction())?;
+        let report = analyze_disk(&txn, request, &owner, &budget)?;
+        sql("saved_disk_end", txn.commit())?;
+        budget.check()?;
+        if current_owner()? != owner {
+            return Err(StorageError::SnapshotOwnerUnavailable);
+        }
+        budget.check()?;
+        Ok(report)
+    }
+    #[cfg(test)]
+    pub(crate) fn analyze_saved_disk_for_test(
+        &self,
+        request: &DiskAnalysisRequest,
+        owner: &UserSid,
+        cancel: &AtomicBool,
+    ) -> Result<DiskAnalysisReport, StorageError> {
+        let budget = Budget::new(cancel)?;
+        let txn = sql(
+            "saved_disk_fixture_begin",
+            self.connection.unchecked_transaction(),
+        )?;
+        let report = analyze_disk(&txn, request, owner, &budget)?;
+        sql("saved_disk_fixture_end", txn.commit())?;
         budget.check()?;
         Ok(report)
     }

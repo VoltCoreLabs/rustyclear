@@ -1,6 +1,7 @@
 mod app;
 #[cfg(all(test, target_os = "windows"))]
 mod component_gallery;
+mod disk_analysis;
 mod evidence_scan;
 #[cfg(test)]
 mod fixture;
@@ -85,6 +86,10 @@ fn run_desktop(
                 KeyBinding::new("down", ListNext, Some("RustyClearPackagesList")),
                 KeyBinding::new("up", ListPrevious, Some("RustyClearPackagesList")),
                 KeyBinding::new("enter", ListOpen, Some("RustyClearPackagesList")),
+                KeyBinding::new("escape", CloseDetails, Some("RustyClearDisk")),
+                KeyBinding::new("down", ListNext, Some("RustyClearDiskList")),
+                KeyBinding::new("up", ListPrevious, Some("RustyClearDiskList")),
+                KeyBinding::new("enter", ListOpen, Some("RustyClearDiskList")),
                 KeyBinding::new("escape", CloseDetails, Some("RustyClearServices")),
                 KeyBinding::new("down", ListNext, Some("RustyClearServicesList")),
                 KeyBinding::new("up", ListPrevious, Some("RustyClearServicesList")),

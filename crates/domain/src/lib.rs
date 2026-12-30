@@ -3,6 +3,7 @@
 mod application;
 mod audit;
 mod candidate;
+mod disk_analysis;
 mod error;
 mod evidence;
 mod evidence_msi;
@@ -28,6 +29,7 @@ mod windows_text;
 pub use application::*;
 pub use audit::*;
 pub use candidate::*;
+pub use disk_analysis::*;
 pub use error::*;
 pub use evidence::*;
 pub use evidence_msi::*;

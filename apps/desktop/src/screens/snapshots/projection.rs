@@ -12,7 +12,7 @@ macro_rules! mapped {($value:expr,$name:ident,$($variant:ident),+ $(,)?)=>{match
 fn utc(value: d::TimestampMs) -> SharedString {
     format!("{} UTC", utc_label(value.get())).into()
 }
-pub(super) fn header(row: &SnapshotChoice) -> u::SnapshotHeaderData {
+pub(in crate::screens) fn header(row: &SnapshotChoice) -> u::SnapshotHeaderData {
     u::SnapshotHeaderData {
         key: ElementId::Uuid(row.id.as_uuid()),
         title: row.id.to_string().into(),
@@ -42,7 +42,7 @@ pub(super) fn header(row: &SnapshotChoice) -> u::SnapshotHeaderData {
         row_count: row.row_count as usize,
     }
 }
-pub(super) fn coverage(data: &SnapshotCoverage) -> Vec<EvidenceCoverageRow> {
+pub(in crate::screens) fn coverage(data: &SnapshotCoverage) -> Vec<EvidenceCoverageRow> {
     let mut rows = Vec::new();
     for row in &data.sources {
         let mut item = coverage_row(row);

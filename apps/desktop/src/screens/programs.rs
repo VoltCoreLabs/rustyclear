@@ -270,6 +270,7 @@ pub(crate) fn programs(
  move|e,window,cx|{if let Some(view)=resize_view.upgrade(){view.update(cx,|this,cx|this.resize_inspector(e,window,cx));}},
             ).flex_1().min_h_0())
             .when_some(desktop.snapshot_selected().filter(|app|app.key.id==row.application.id),|this,app|this.child(control(button("app-snapshots","Сохранённые снимки",ButtonVariant::Secondary,ButtonState::Enabled,palette),&desktop.snapshot_open_focus,Command::OpenSnapshots(app.key),cx)))
+            .when_some(desktop.snapshot_selected().filter(|app|app.key.id==row.application.id),|this,app|this.child(control(button("app-disk","Диск · сохранённые наблюдения",ButtonVariant::Secondary,ButtonState::Enabled,palette),&desktop.disk_open_focus,Command::OpenDisk(app.key),cx)))
             .child(if review_ready {
                 div().flex_shrink_0().child(control(
                     button("preview-app", "Предварительная проверка", ButtonVariant::Secondary, ButtonState::Enabled, palette),
