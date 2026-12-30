@@ -1,4 +1,4 @@
-//! Closed, redacted, write-only JSON v1 for one actual historical A/B report.
+//! Closed, redacted, write-only format v1 for one actual historical A/B report.
 //! No application/physical/object identifiers, paths, names, raw values,
 //! digests, free text, executable input, or import/deserialization route.
 use crate::{
@@ -18,6 +18,54 @@ use std::{
 
 pub const MAX_SNAPSHOT_EXPORT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_SNAPSHOT_EXPORT_ROWS: usize = MAX_EVIDENCE_OBJECTS * 2;
+
+mod formats;
+
+/// Explicit output encoding, never inferred from an arbitrary filename.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotExportFormat {
+    Json,
+    Csv,
+    Html,
+}
+impl SnapshotExportFormat {
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::Csv => "csv",
+            Self::Html => "html",
+        }
+    }
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Json => "JSON",
+            Self::Csv => "CSV",
+            Self::Html => "HTML",
+        }
+    }
+}
+/// Pure exact display and suffix guard; physical scope is independently
+/// requalified by the native writer. No alias, path transformation or probe.
+pub fn snapshot_export_destination_label(
+    path: &crate::WindowsText,
+    format: SnapshotExportFormat,
+) -> Option<String> {
+    let raw = path.as_wide();
+    if !(4..=259).contains(&raw.len())
+        || !matches!(raw[0], 65..=90 | 97..=122)
+        || raw[1..3] != [58, 92]
+        || !crate::snapshot_literal_file_path_valid(path)
+    {
+        return None;
+    }
+    let display = String::from_utf16(raw).ok()?;
+    if !crate::snapshot_label_safe(&display) {
+        return None;
+    }
+    let leaf = display.rsplit('\\').next()?;
+    let (stem, suffix) = leaf.rsplit_once('.')?;
+    (!stem.is_empty() && suffix.eq_ignore_ascii_case(format.extension())).then_some(display)
+}
 
 // Deliberate, report-local wire enums. The existing F11 DTOs (including labels
 // and identifiers) never acquire a generic serialization implementation.
@@ -538,11 +586,11 @@ pub enum SnapshotExportEncodingError {
     Limit,
     Unavailable,
 }
-struct BoundedJson {
+struct BoundedOutput {
     bytes: Vec<u8>,
     error: Option<SnapshotExportEncodingError>,
 }
-impl Write for BoundedJson {
+impl Write for BoundedOutput {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         let Some(next) = self
             .bytes
@@ -573,26 +621,44 @@ impl Write for BoundedJson {
         Ok(())
     }
 }
-/// Deterministic compact UTF-8 JSON with a final newline, ≤4MiB before any
-/// append/allocation growth. No partial payload leaves this function.
+/// Existing JSON v1 remains byte-exact. No partial payload leaves either
+/// encoder. One shared allocation/append limit applies to every format.
 pub fn encode_snapshot_export(
     document: &SnapshotExportDocument,
+) -> Result<Vec<u8>, SnapshotExportEncodingError> {
+    encode_snapshot_export_as(document, SnapshotExportFormat::Json)
+}
+pub fn encode_snapshot_export_as(
+    document: &SnapshotExportDocument,
+    format: SnapshotExportFormat,
 ) -> Result<Vec<u8>, SnapshotExportEncodingError> {
     document
         .validate()
         .map_err(|_| SnapshotExportEncodingError::InvalidDocument)?;
-    let mut sink = BoundedJson {
+    let mut sink = BoundedOutput {
         bytes: Vec::new(),
         error: None,
     };
-    serde_json::to_writer(&mut sink, document).map_err(|_| {
-        sink.error
-            .unwrap_or(SnapshotExportEncodingError::Unavailable)
-    })?;
-    sink.write_all(b"\n").map_err(|_| {
-        sink.error
-            .unwrap_or(SnapshotExportEncodingError::Unavailable)
-    })?;
+    match format {
+        SnapshotExportFormat::Json => {
+            serde_json::to_writer(&mut sink, document).map_err(|_| {
+                sink.error
+                    .unwrap_or(SnapshotExportEncodingError::Unavailable)
+            })?;
+            sink.write_all(b"\n").map_err(|_| {
+                sink.error
+                    .unwrap_or(SnapshotExportEncodingError::Unavailable)
+            })?;
+        }
+        SnapshotExportFormat::Csv => formats::csv(document, &mut sink).map_err(|_| {
+            sink.error
+                .unwrap_or(SnapshotExportEncodingError::Unavailable)
+        })?,
+        SnapshotExportFormat::Html => formats::html(document, &mut sink).map_err(|_| {
+            sink.error
+                .unwrap_or(SnapshotExportEncodingError::Unavailable)
+        })?,
+    }
     Ok(sink.bytes)
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -671,7 +737,7 @@ mod tests {
         let value = serde_json::to_value(row).expect("closed size metadata");
         assert_eq!(value["logical_bytes"], "18446744073709551615");
         assert!(value["allocated_bytes"].is_null());
-        let mut sink = BoundedJson {
+        let mut sink = BoundedOutput {
             bytes: Vec::new(),
             error: None,
         };

@@ -1,10 +1,12 @@
 //! Explicit redacted report export. The modal picker chooses a path only;
-//! the separate worker consumes the opaque target and typed report document.
+//! the separate worker consumes the opaque format-bound target and typed
+//! report document.
 use rustyclear_domain::{
-    SnapshotExportDocument, SnapshotExportWriteResult, SnapshotExportWriteStatus, UserSid,
+    SnapshotExportDocument, SnapshotExportFormat, SnapshotExportWriteResult,
+    SnapshotExportWriteStatus, UserSid,
 };
 #[cfg(any(windows, test))]
-use rustyclear_domain::{WindowsText, snapshot_label_safe, snapshot_literal_file_path_valid};
+use rustyclear_domain::{WindowsText, snapshot_export_destination_label};
 use std::{fmt, num::NonZeroIsize, sync::atomic::AtomicBool, time::Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,51 +23,42 @@ impl fmt::Display for SnapshotExportPickerError {
             Self::InvalidWindow => "Окно выбора недоступно",
             Self::ApartmentUnavailable => "Поток диалога недоступен",
             Self::DialogUnavailable => "Не удалось открыть диалог выбора",
-            Self::InvalidSelection => "Выберите поддерживаемый локальный путь JSON",
+            Self::InvalidSelection => "Выберите поддерживаемый локальный путь выбранного формата",
             Self::Unsupported => "Диалог не поддерживается",
         })
     }
 }
 impl std::error::Error for SnapshotExportPickerError {}
 
-/// Owns only the actual selected literal path, not COM objects or handles.
+/// Owns only the actual selected literal path and chosen format, not COM
+/// objects or handles.
 /// No public constructor or clone; choosing this target does not create it.
 pub struct SnapshotExportTarget {
     #[cfg(windows)]
     path: WindowsText,
     display_path: String,
+    format: SnapshotExportFormat,
 }
 impl SnapshotExportTarget {
     pub fn display_path(&self) -> &str {
         &self.display_path
     }
+    pub fn format(&self) -> SnapshotExportFormat {
+        self.format
+    }
     #[cfg(windows)]
-    fn from_path(path: WindowsText) -> Result<Self, SnapshotExportPickerError> {
-        let display_path =
-            safe_target_path(&path).ok_or(SnapshotExportPickerError::InvalidSelection)?;
-        Ok(Self { path, display_path })
+    fn from_path(
+        path: WindowsText,
+        format: SnapshotExportFormat,
+    ) -> Result<Self, SnapshotExportPickerError> {
+        let display_path = snapshot_export_destination_label(&path, format)
+            .ok_or(SnapshotExportPickerError::InvalidSelection)?;
+        Ok(Self {
+            path,
+            display_path,
+            format,
+        })
     }
-}
-
-/// Additional pure lexical validation; physical owner, root and parent
-/// qualification is independently performed by the explicit save worker.
-#[cfg(any(windows, test))]
-pub(crate) fn safe_target_path(path: &WindowsText) -> Option<String> {
-    let raw = path.as_wide();
-    if !(4..=259).contains(&raw.len())
-        || !matches!(raw[0], 65..=90 | 97..=122)
-        || raw[1..3] != [58, 92]
-        || !snapshot_literal_file_path_valid(path)
-    {
-        return None;
-    }
-    let display = String::from_utf16(raw).ok()?;
-    if !snapshot_label_safe(&display) {
-        return None;
-    }
-    let leaf = display.rsplit('\\').next()?;
-    let suffix = leaf.as_bytes().get(leaf.len().checked_sub(5)?..)?;
-    (leaf.len() > 5 && suffix.eq_ignore_ascii_case(b".json")).then_some(display)
 }
 
 #[cfg(windows)]
@@ -73,12 +66,14 @@ mod picker;
 #[cfg(windows)]
 pub fn choose_snapshot_export_target(
     hwnd: NonZeroIsize,
+    format: SnapshotExportFormat,
 ) -> Result<Option<SnapshotExportTarget>, SnapshotExportPickerError> {
-    picker::choose(hwnd)
+    picker::choose(hwnd, format)
 }
 #[cfg(not(windows))]
 pub fn choose_snapshot_export_target(
     _: NonZeroIsize,
+    _: SnapshotExportFormat,
 ) -> Result<Option<SnapshotExportTarget>, SnapshotExportPickerError> {
     Err(SnapshotExportPickerError::Unsupported)
 }
@@ -87,12 +82,16 @@ pub fn choose_snapshot_export_target(
 #[cfg(windows)]
 pub fn write_snapshot_export(
     document: &SnapshotExportDocument,
+    format: SnapshotExportFormat,
     target: SnapshotExportTarget,
     expected_owner: &UserSid,
     deadline: Instant,
     cancel: &AtomicBool,
 ) -> SnapshotExportWriteResult {
-    if safe_target_path(&target.path).as_deref() != Some(target.display_path()) {
+    if target.format() != format
+        || snapshot_export_destination_label(&target.path, format).as_deref()
+            != Some(target.display_path())
+    {
         return SnapshotExportWriteResult {
             status: SnapshotExportWriteStatus::UnsafeOrUnavailable,
             bytes_written: 0,
@@ -100,6 +99,7 @@ pub fn write_snapshot_export(
     }
     crate::evidence::snapshot_export::write(
         document,
+        format,
         &target.path,
         expected_owner,
         deadline,
@@ -109,6 +109,7 @@ pub fn write_snapshot_export(
 #[cfg(not(windows))]
 pub fn write_snapshot_export(
     _: &SnapshotExportDocument,
+    _: SnapshotExportFormat,
     _: SnapshotExportTarget,
     _: &UserSid,
     _: Instant,
@@ -124,17 +125,21 @@ pub fn write_snapshot_export(
 mod tests {
     use super::*;
     #[test]
-    fn selected_json_target_shape_is_literal_and_displayable() {
-        let valid = WindowsText::new(
-            r"C:\Users\Fixture\Documents\rustyclear-report.json"
-                .encode_utf16()
-                .collect(),
-        )
-        .unwrap();
-        assert_eq!(
-            safe_target_path(&valid).as_deref(),
-            Some(r"C:\Users\Fixture\Documents\rustyclear-report.json")
-        );
+    fn selected_target_shape_is_literal_displayable_and_format_bound() {
+        use SnapshotExportFormat::{Csv, Html, Json};
+        for (format, spelling) in [
+            (Json, r"C:\Users\Fixture\Documents\rustyclear-report.json"),
+            (Csv, r"C:\Users\Fixture\Documents\rustyclear-report.csv"),
+            (Html, r"C:\Users\Fixture\Documents\rustyclear-report.html"),
+        ] {
+            let valid = WindowsText::new(spelling.encode_utf16().collect()).unwrap();
+            for selected in [Json, Csv, Html] {
+                assert_eq!(
+                    snapshot_export_destination_label(&valid, selected).as_deref(),
+                    (selected == format).then_some(spelling)
+                );
+            }
+        }
         for rejected in [
             r"\\?\C:\Users\Fixture\Documents\r.json",
             r"\\server\share\r.json",
@@ -147,7 +152,7 @@ mod tests {
             r"C:\Users\S-1-5-21-1\r.json",
         ] {
             let path = WindowsText::new(rejected.encode_utf16().collect()).unwrap();
-            assert!(safe_target_path(&path).is_none());
+            assert!(snapshot_export_destination_label(&path, Json).is_none());
         }
     }
 }

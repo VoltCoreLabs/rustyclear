@@ -7117,6 +7117,7 @@ fn historical_own_snapshots_compare_actual_recorded_rows_and_keyset() {
     let export_request = SnapshotExportRequest {
         comparison: pair,
         generation: 7,
+        format: SnapshotExportFormat::Json,
     };
     let expected = project_snapshot_export(&report).expect("closed redacted projection");
     let packet = db
@@ -7171,6 +7172,47 @@ fn historical_own_snapshots_compare_actual_recorded_rows_and_keyset() {
         ),
         Err(StorageError::SnapshotChanged)
     ));
+    // Every explicitly chosen format is bound to the exact same rederived
+    // redacted document, but a stale format cannot consume an acknowledged
+    // packet. No picker or native write is run.
+    for format in [SnapshotExportFormat::Csv, SnapshotExportFormat::Html] {
+        let request = SnapshotExportRequest {
+            format,
+            ..export_request
+        };
+        assert!(matches!(
+            db.verify_snapshot_export_for_test(&packet, &request, &owner, &cancel),
+            Err(StorageError::SnapshotChanged)
+        ));
+        let prepared = db
+            .prepare_snapshot_export_for_test(&request, &expected, &owner, &cancel)
+            .expect("same saved actual pair/new output format");
+        assert_eq!(prepared.format(), format);
+        assert!(prepared.document() == &expected);
+        let encoded =
+            encode_snapshot_export_as(prepared.document(), format).expect("bounded typed encoding");
+        assert_eq!(prepared.byte_count() as usize, encoded.len());
+        let output = std::str::from_utf8(&encoded).expect("actual UTF-8 output");
+        for private in [
+            "SnapshotFixture",
+            "SnapshotValue",
+            "S-1-5-21-99",
+            "fixture.bin",
+            "application_id",
+            "object_id",
+            "file_id",
+            "sha256",
+            "registry_key_name",
+        ] {
+            assert!(!output.contains(private));
+        }
+        db.verify_snapshot_export_for_test(&prepared, &request, &owner, &cancel)
+            .expect("exact same-format binding");
+        assert!(matches!(
+            db.verify_snapshot_export_for_test(&prepared, &export_request, &owner, &cancel),
+            Err(StorageError::SnapshotChanged)
+        ));
+    }
     assert!(matches!(
         db.verify_snapshot_export_for_test(&packet, &export_request, &foreign, &cancel),
         Err(StorageError::SnapshotOwnerUnavailable)

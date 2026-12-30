@@ -126,13 +126,15 @@ pub(super) enum Command {
     ServiceBack(u64),
     ServiceCancel(u64),
     OpenSnapshots(crate::snapshots::SnapshotAppKey),
-    ExportPrepare(
+    ExportOpen(
         u64,
         rustyclear_domain::EvidenceScanId,
         rustyclear_domain::EvidenceScanId,
     ),
-    ExportChoose(u64),
-    ExportSave(u64),
+    ExportSelectFormat(u64, rustyclear_domain::SnapshotExportFormat),
+    ExportPrepare(u64, rustyclear_domain::SnapshotExportFormat),
+    ExportChoose(u64, rustyclear_domain::SnapshotExportFormat),
+    ExportSave(u64, rustyclear_domain::SnapshotExportFormat),
     ExportBack(u64),
     ExportCancel(u64),
     ExportAcknowledge(u64),
@@ -385,6 +387,8 @@ pub(super) struct Desktop {
     pub programs_focus: FocusHandle,
     pub snapshot_export: crate::snapshot_export::ExportView,
     pub export_open_focus: FocusHandle,
+    pub export_format_focus: [FocusHandle; 3],
+    pub export_prepare_focus: FocusHandle,
     pub export_back_focus: FocusHandle,
     pub export_choose_focus: FocusHandle,
     pub export_save_focus: FocusHandle,
@@ -737,6 +741,10 @@ impl Desktop {
             programs_focus: cx.focus_handle().tab_index(-5).tab_stop(true),
             snapshot_export: crate::snapshot_export::ExportView::default(),
             export_open_focus: cx.focus_handle().tab_index(6).tab_stop(true),
+            export_format_focus: std::array::from_fn(|i| {
+                cx.focus_handle().tab_index(6 + i as isize).tab_stop(true)
+            }),
+            export_prepare_focus: cx.focus_handle().tab_index(9).tab_stop(true),
             export_back_focus: cx.focus_handle().tab_index(5).tab_stop(true),
             export_choose_focus: cx.focus_handle().tab_index(6).tab_stop(true),
             export_save_focus: cx.focus_handle().tab_index(7).tab_stop(true),
@@ -1069,8 +1077,10 @@ impl Desktop {
                     | Command::ToggleSidebarCompact
                     | Command::ToggleSidebarGroup(_)
                     | Command::RetryShellSave
-                    | Command::ExportChoose(_)
-                    | Command::ExportSave(_)
+                    | Command::ExportSelectFormat(_, _)
+                    | Command::ExportPrepare(_, _)
+                    | Command::ExportChoose(_, _)
+                    | Command::ExportSave(_, _)
                     | Command::ExportBack(_)
             )
         {
@@ -1165,9 +1175,11 @@ impl Desktop {
                     | Command::SnapshotFilter(_, _)
                     | Command::SnapshotBack(_)
                     | Command::SnapshotCancel(_)
-                    | Command::ExportPrepare(_, _, _)
-                    | Command::ExportChoose(_)
-                    | Command::ExportSave(_)
+                    | Command::ExportOpen(_, _, _)
+                    | Command::ExportSelectFormat(_, _)
+                    | Command::ExportPrepare(_, _)
+                    | Command::ExportChoose(_, _)
+                    | Command::ExportSave(_, _)
                     | Command::ExportBack(_)
             )
         {
@@ -1398,11 +1410,19 @@ impl Desktop {
         }
         match command {
             Command::Open(page) => self.open_page(page, None, window, cx),
-            Command::ExportPrepare(generation, a, b) => {
-                self.export_prepare(generation, a, b, window, cx)
+            Command::ExportOpen(generation, a, b) => self.export_open(generation, a, b, window, cx),
+            Command::ExportSelectFormat(generation, format) => {
+                self.export_select_format(generation, format, window, cx)
             }
-            Command::ExportChoose(generation) => self.export_choose(generation, window, cx),
-            Command::ExportSave(generation) => self.export_save(generation, window, cx),
+            Command::ExportPrepare(generation, format) => {
+                self.export_prepare(generation, format, window, cx)
+            }
+            Command::ExportChoose(generation, format) => {
+                self.export_choose(generation, format, window, cx)
+            }
+            Command::ExportSave(generation, format) => {
+                self.export_save(generation, format, window, cx)
+            }
             Command::ExportBack(generation) => self.export_back(generation, window, cx),
             Command::ExportCancel(_) | Command::ExportAcknowledge(_) => {}
             Command::OpenDisk(key) => {

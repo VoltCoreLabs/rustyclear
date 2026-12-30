@@ -4,11 +4,12 @@ use super::*;
 use rustyclear_domain::{
     DiskAnalysis, DiskAnalysisUnavailable, DiskObservation, DiskRowCounts, DomainError, ObjectRef,
     SnapshotCapturedOrigin, SnapshotDiffCounts, SnapshotDiffDisposition, SnapshotDiffEntry,
-    SnapshotExportDocument, SnapshotExportEncodingError, SnapshotExportSide,
+    SnapshotExportDocument, SnapshotExportEncodingError, SnapshotExportFormat, SnapshotExportSide,
     SnapshotExportWriteResult, SnapshotExportWriteStatus, SnapshotFileComparability,
     SnapshotIncompatibility, SnapshotLocationLabel, SnapshotObservedPrimary, SnapshotOwnerMetadata,
-    SnapshotRecordedMeta, SnapshotRecordedRow, SnapshotValueLabel, UserSid, encode_snapshot_export,
-    snapshot_label_safe, snapshot_literal_file_path_valid,
+    SnapshotRecordedMeta, SnapshotRecordedRow, SnapshotValueLabel, UserSid,
+    encode_snapshot_export_as, snapshot_export_destination_label, snapshot_label_safe,
+    snapshot_literal_file_path_valid,
 };
 
 const HISTORY_LIMIT: usize = 100;
@@ -152,6 +153,7 @@ impl DiskAnalysisReport {
 pub struct SnapshotExportRequest {
     pub comparison: SnapshotCompareRequest,
     pub generation: u64,
+    pub format: SnapshotExportFormat,
 }
 /// One-use, non-Clone local export packet. No native handle, raw historical
 /// labels/IDs in the document, or generic filesystem-writing authority.
@@ -168,6 +170,9 @@ impl PreparedSnapshotExport {
     }
     pub const fn byte_count(&self) -> u32 {
         self.bytes
+    }
+    pub const fn format(&self) -> SnapshotExportFormat {
+        self.request.format
     }
     pub fn is_current(&self) -> bool {
         Instant::now() < self.expires_at
@@ -211,8 +216,11 @@ pub fn project_snapshot_export(
     )
     .map_err(|_| StorageError::CorruptDatabase)
 }
-fn export_byte_count(doc: &SnapshotExportDocument) -> Result<u32, StorageError> {
-    let encoded = encode_snapshot_export(doc).map_err(|error| match error {
+fn export_byte_count(
+    doc: &SnapshotExportDocument,
+    format: SnapshotExportFormat,
+) -> Result<u32, StorageError> {
+    let encoded = encode_snapshot_export_as(doc, format).map_err(|error| match error {
         SnapshotExportEncodingError::InvalidDocument => StorageError::CorruptDatabase,
         SnapshotExportEncodingError::Limit => StorageError::SnapshotLimit,
         SnapshotExportEncodingError::Unavailable => {
@@ -223,6 +231,7 @@ fn export_byte_count(doc: &SnapshotExportDocument) -> Result<u32, StorageError> 
 }
 fn same_export_request(a: &SnapshotExportRequest, b: &SnapshotExportRequest) -> bool {
     a.generation == b.generation
+        && a.format == b.format
         && a.comparison.application_id == b.comparison.application_id
         && a.comparison.a == b.comparison.a
         && a.comparison.b == b.comparison.b
@@ -1265,7 +1274,7 @@ fn prepare_export(
         return Err(StorageError::SnapshotChanged);
     }
     budget.check()?;
-    let bytes = export_byte_count(&document)?;
+    let bytes = export_byte_count(&document, request.format)?;
     budget.check()?;
     Ok(PreparedSnapshotExport {
         request: *request,
@@ -1440,6 +1449,11 @@ impl Store {
         let budget = Budget::new(cancel)?;
         if !snapshot_label_safe(expected_destination)
             || target.display_path() != expected_destination
+            || target.format() != request.format
+            || !WindowsText::new(expected_destination.encode_utf16().collect()).is_ok_and(|path| {
+                snapshot_export_destination_label(&path, request.format).as_deref()
+                    == Some(expected_destination)
+            })
             || !packet.is_current()
             || !same_export_request(&packet.request, request)
         {
@@ -1462,6 +1476,7 @@ impl Store {
         }
         let mut result = rustyclear_windows::snapshot_export::write_snapshot_export(
             &packet.document,
+            packet.format(),
             target,
             &owner,
             budget.end.min(packet.expires_at),

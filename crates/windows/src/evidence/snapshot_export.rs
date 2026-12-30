@@ -11,13 +11,13 @@ use crate::{
     },
     helper::review_owner,
     security::acl,
-    snapshot_export::safe_target_path,
     storage_guard::native::{HeldPath, direct_volume_mapping, qualified_prefixes},
 };
 use rustyclear_domain::{
     MAX_SNAPSHOT_EXPORT_BYTES, SnapshotExportDocument, SnapshotExportEncodingError,
-    SnapshotExportWriteResult as ResultPacket, SnapshotExportWriteStatus as S, UserSid,
-    WindowsText, encode_snapshot_export, snapshot_literal_file_path_valid,
+    SnapshotExportFormat, SnapshotExportWriteResult as ResultPacket,
+    SnapshotExportWriteStatus as S, UserSid, WindowsText, encode_snapshot_export_as,
+    snapshot_export_destination_label, snapshot_literal_file_path_valid,
 };
 use std::{
     ffi::OsString,
@@ -173,9 +173,14 @@ struct Scope {
     chain: Vec<HeldPath>,
 }
 impl Scope {
-    fn open(target: &WindowsText, expected: &UserSid, budget: &Budget<'_>) -> Result<Self, S> {
+    fn open(
+        target: &WindowsText,
+        format: SnapshotExportFormat,
+        expected: &UserSid,
+        budget: &Budget<'_>,
+    ) -> Result<Self, S> {
         owner_current(expected, budget)?;
-        if safe_target_path(target).is_none() {
+        if snapshot_export_destination_label(target, format).is_none() {
             return Err(S::UnsafeOrUnavailable);
         }
         let target = PathBuf::from(OsString::from_wide(target.as_wide()));
@@ -386,6 +391,7 @@ fn finish_new(
 }
 fn attempt(
     document: &SnapshotExportDocument,
+    format: SnapshotExportFormat,
     target: &WindowsText,
     expected_owner: &UserSid,
     budget: &Budget<'_>,
@@ -394,7 +400,7 @@ fn attempt(
     if std::env::var_os(QA_PROFILE).is_some() {
         return Err(S::UnsafeOrUnavailable);
     }
-    let bytes = encode_snapshot_export(document).map_err(|error| match error {
+    let bytes = encode_snapshot_export_as(document, format).map_err(|error| match error {
         SnapshotExportEncodingError::Unavailable => S::UnsafeOrUnavailable,
         SnapshotExportEncodingError::InvalidDocument | SnapshotExportEncodingError::Limit => {
             S::InvalidDocument
@@ -404,7 +410,7 @@ fn attempt(
     if bytes.is_empty() || bytes.len() > MAX_SNAPSHOT_EXPORT_BYTES {
         return Err(S::InvalidDocument);
     }
-    let scope = Scope::open(target, expected_owner, budget)?;
+    let scope = Scope::open(target, format, expected_owner, budget)?;
     let before = scope.current(None, false, budget)?;
     // Re-establish the complete same qualified parent immediately before the
     // one create attempt. Existing names are never opened; collision refuses.
@@ -415,6 +421,7 @@ fn attempt(
         scope.parent()?,
         expected_parent,
         target,
+        format,
         &scope.owner,
         || budget.active(),
     );
@@ -437,6 +444,7 @@ fn attempt(
 }
 pub(crate) fn write(
     document: &SnapshotExportDocument,
+    format: SnapshotExportFormat,
     target: &WindowsText,
     expected_owner: &UserSid,
     deadline: Instant,
@@ -449,5 +457,6 @@ pub(crate) fn write(
         cancel,
         end: deadline.min(local),
     };
-    attempt(document, target, expected_owner, &budget).unwrap_or_else(|status| packet(status, 0))
+    attempt(document, format, target, expected_owner, &budget)
+        .unwrap_or_else(|status| packet(status, 0))
 }

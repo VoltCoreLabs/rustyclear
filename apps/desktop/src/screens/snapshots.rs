@@ -173,11 +173,11 @@ pub(crate) fn snapshots(
                         |this| {
                             this.child(action(
                                 "snapshots-export",
-                                "Экспорт JSON…",
+                                "Экспорт отчёта…",
                                 ButtonVariant::Secondary,
                                 true,
                                 &desktop.export_open_focus,
-                                Command::ExportPrepare(generation, report.a.id, report.b.id),
+                                Command::ExportOpen(generation, report.a.id, report.b.id),
                                 ui,
                             ))
                         },
