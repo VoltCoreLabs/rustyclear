@@ -21,6 +21,7 @@ impl Desktop {
     /// MSI from a flag or treat an ARP GUID as a native MSI registration.
     pub(crate) fn provider_target(&self) -> Option<UninstallPreflightTarget> {
         if self.page != Page::Programs
+            || self.manual_capture.active()
             || self.evidence.active.is_some()
             || self.rules.active.is_some()
             || self.evidence.busy()

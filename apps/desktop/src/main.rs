@@ -11,6 +11,7 @@ mod history_state;
 mod inventory;
 mod loaded_scope;
 mod local_rules;
+mod manual_snapshot;
 mod navigation;
 mod packages;
 mod portable;

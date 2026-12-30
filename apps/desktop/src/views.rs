@@ -131,6 +131,13 @@ pub(super) fn render(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                 desktop.snapshot_export.writing() || desktop.snapshot_export.receipt.is_some(),
                 |this| this.child(screens::snapshot_export_status(desktop, palette, cx)),
             )
+            .when(
+                desktop.manual_capture.writing()
+                    || desktop.manual_capture.receipt.is_some()
+                    || desktop.snapshots.abandoning()
+                    || desktop.snapshots.abandon_receipt.is_some(),
+                |this| this.child(screens::manual_status(desktop, palette, cx)),
+            )
             .child(status_bar(desktop, palette))
             .when(desktop.program_menu.is_some(), |this| {
                 this.child(menu_overlay(desktop, window, palette, cx))

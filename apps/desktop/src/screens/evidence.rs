@@ -57,7 +57,11 @@ pub(super) fn evidence_screen(
         .child(control(
             button(
                 "evidence-back",
-                "К предварительной проверке",
+                if session.manual_purpose.is_some() {
+                    "К снимкам"
+                } else {
+                    "К предварительной проверке"
+                },
                 ButtonVariant::Secondary,
                 ButtonState::Enabled,
                 palette,
@@ -114,13 +118,15 @@ pub(super) fn evidence_screen(
             Command::CancelEvidence(generation),
             cx,
         ));
-    } else if matches!(
-        session.phase,
-        EvidencePhase::Ready
-            | EvidencePhase::Cancelled
-            | EvidencePhase::Denied
-            | EvidencePhase::Error
-    ) && !desktop.evidence.busy()
+    } else if session.manual_purpose.is_none()
+        && matches!(
+            session.phase,
+            EvidencePhase::Ready
+                | EvidencePhase::Cancelled
+                | EvidencePhase::Denied
+                | EvidencePhase::Error
+        )
+        && !desktop.evidence.busy()
     {
         actions = actions.child(control(
             button(
@@ -515,9 +521,15 @@ fn scope_summary(
     cx: &Context<Desktop>,
 ) -> Div {
     let mut content=panel(palette).child(TextStyle::SectionTitle.apply(div().child("Режим и область чтения")))
+        .when_some(session.manual_purpose,|this,purpose|this.child(rustyclear_ui::components::manual_snapshot::manual_snapshot_capture_consent_panel(
+            match purpose {
+                rustyclear_storage::ManualSnapshotPurpose::Standalone=>rustyclear_ui::components::manual_snapshot::ManualSnapshotPurpose::Standalone,
+                rustyclear_storage::ManualSnapshotPurpose::Begin=>rustyclear_ui::components::manual_snapshot::ManualSnapshotPurpose::Begin,
+                rustyclear_storage::ManualSnapshotPurpose::Finish(_)=>rustyclear_ui::components::manual_snapshot::ManualSnapshotPurpose::Finish,
+            },safe_display(&session.binding.target.name).into(),palette)))
         .child(div().flex().flex_wrap().gap(Spacing::S8.px()).children(
             [EvidenceScanMode::Quick,EvidenceScanMode::ExpandedRegistry].into_iter().zip(&desktop.evidence_mode_focus).enumerate().map(|(index,(mode,focus))| {
-                let enabled=!desktop.evidence.busy()&&desktop.evidence_binding().is_some();
+                let enabled=session.manual_purpose.is_none()&&!desktop.evidence.busy()&&desktop.evidence_binding().is_some();
                 let button=button(["evidence-mode-quick","evidence-mode-registry"][index],mode_label(mode),
                     if session.scope.mode==mode{ButtonVariant::Primary}else{ButtonVariant::Secondary},
                     if enabled{ButtonState::Enabled}else{ButtonState::Disabled},palette);
@@ -527,7 +539,7 @@ fn scope_summary(
         .child(TextStyle::BodyEmphasis.apply(div().child(format!("Реестр: {}",mode_label(session.scope.mode)))))
         .child(div().flex().flex_wrap().gap(Spacing::S8.px()).children(
             [EvidenceFileScope::InstallTreeOnly,EvidenceFileScope::ExpandedVerifiedFiles].into_iter().zip(&desktop.evidence_file_scope_focus).enumerate().map(|(index,(scope,focus))| {
-                let enabled=!desktop.evidence.busy()&&desktop.evidence_binding().is_some();
+                let enabled=session.manual_purpose.is_none()&&!desktop.evidence.busy()&&desktop.evidence_binding().is_some();
                 let button=button(["evidence-files-standard","evidence-files-verified"][index],file_scope_label(scope),
                     if session.scope.file_scope==scope{ButtonVariant::Primary}else{ButtonVariant::Secondary},
                     if enabled{ButtonState::Enabled}else{ButtonState::Disabled},palette);
@@ -537,7 +549,7 @@ fn scope_summary(
         .child(TextStyle::BodyEmphasis.apply(div().child(format!("Файлы: {}",file_scope_label(session.scope.file_scope)))))
         .child(div().flex().flex_wrap().gap(Spacing::S8.px()).children(
             [EvidenceMsiScope::NotRequested,EvidenceMsiScope::SelectedProductComponents].into_iter().zip(&desktop.evidence_msi_scope_focus).enumerate().map(|(index,(scope,focus))| {
-                let enabled=!desktop.evidence.busy()&&desktop.evidence_binding().is_some() && (scope==EvidenceMsiScope::NotRequested||session.scope.msi_eligible.is_some());
+                let enabled=session.manual_purpose.is_none()&&!desktop.evidence.busy()&&desktop.evidence_binding().is_some() && (scope==EvidenceMsiScope::NotRequested||session.scope.msi_eligible.is_some());
                 let button=button(["evidence-msi-off","evidence-msi-on"][index],["Без MSI-компонентов","Компоненты точного MSI-продукта"][index],
                     if session.scope.msi_scope==scope{ButtonVariant::Primary}else{ButtonVariant::Secondary},
                     if enabled{ButtonState::Enabled}else{ButtonState::Disabled},palette);
@@ -547,7 +559,7 @@ fn scope_summary(
         .child(TextStyle::BodyEmphasis.apply(div().child(msi::scope_label(session.scope.msi_scope))))
         .child(div().flex().flex_wrap().gap(Spacing::S8.px()).children(
             [EvidenceMsiRegistryScope::NotRequested,EvidenceMsiRegistryScope::SelectedSharedKeyContexts].into_iter().zip(&desktop.evidence_msi_registry_scope_focus).enumerate().map(|(index,(scope,focus))| {
-                let enabled=!desktop.evidence.busy()&&desktop.evidence_binding().is_some() && (scope==EvidenceMsiRegistryScope::NotRequested||(session.scope.msi_scope==EvidenceMsiScope::SelectedProductComponents && session.scope.msi_selected.is_some()));
+                let enabled=session.manual_purpose.is_none()&&!desktop.evidence.busy()&&desktop.evidence_binding().is_some() && (scope==EvidenceMsiRegistryScope::NotRequested||(session.scope.msi_scope==EvidenceMsiScope::SelectedProductComponents && session.scope.msi_selected.is_some()));
                 let button=button(["evidence-msi-registry-off","evidence-msi-registry-on"][index],["Без контекстов ключей MSI","Точные контексты ключей MSI"][index],
                     if session.scope.msi_registry_scope==scope{ButtonVariant::Primary}else{ButtonVariant::Secondary},
                     if enabled{ButtonState::Enabled}else{ButtonState::Disabled},palette);
@@ -557,7 +569,7 @@ fn scope_summary(
         .child(TextStyle::BodyEmphasis.apply(div().child(msi::registry_scope_label(session.scope.msi_registry_scope))))
         .child(div().flex().flex_wrap().gap(Spacing::S8.px()).children(
             [EvidenceMsiServiceScope::NotRequested,EvidenceMsiServiceScope::SelectedMachineServices].into_iter().zip(&desktop.evidence_msi_service_scope_focus).enumerate().map(|(index,(scope,focus))| {
-                let enabled=!desktop.evidence.busy()&&desktop.evidence_binding().is_some() && (scope==EvidenceMsiServiceScope::NotRequested||(session.scope.msi_scope==EvidenceMsiScope::SelectedProductComponents && msi::service_eligible(session)));
+                let enabled=session.manual_purpose.is_none()&&!desktop.evidence.busy()&&desktop.evidence_binding().is_some() && (scope==EvidenceMsiServiceScope::NotRequested||(session.scope.msi_scope==EvidenceMsiScope::SelectedProductComponents && msi::service_eligible(session)));
                 let button=button(["evidence-msi-service-off","evidence-msi-service-on"][index],["Без контекстов служб MSI","Точные машинные службы MSI"][index],
                     if session.scope.msi_service_scope==scope{ButtonVariant::Primary}else{ButtonVariant::Secondary},
                     if enabled{ButtonState::Enabled}else{ButtonState::Disabled},palette);

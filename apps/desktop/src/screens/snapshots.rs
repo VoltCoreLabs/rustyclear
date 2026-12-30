@@ -1,4 +1,5 @@
 mod export;
+mod manual;
 pub(super) mod projection;
 use super::{page_title, programs::visual_text};
 use crate::{
@@ -8,6 +9,7 @@ use crate::{
 };
 pub(crate) use export::snapshot_export_status;
 use gpui::{Context, Div, FocusHandle, SharedString, Stateful, Window, div, prelude::*, px};
+pub(crate) use manual::manual_status;
 use rustyclear_ui::{
     components::{ButtonState, ButtonVariant, button, snapshots as u},
     theme::{ColorRole, Palette, Spacing, TextStyle},
@@ -72,7 +74,7 @@ pub(crate) fn snapshots(
         }))
         .child(page_title(
             "Снимки",
-            "Сравнение двух прежних сохранённых наблюдений. Нового сканирования нет.",
+            "Сохранённые наблюдения и ручные снимки. Сравнение не запускает сканирование.",
             palette,
         ))
         .when_some(state.error, |this, error| {
@@ -102,6 +104,9 @@ pub(crate) fn snapshots(
                 .child(format!("Выбранная запись: {}", visual_text(&target.name))),
         ),
     );
+    if state.manual_open {
+        return manual::screen(desktop, palette, cx, screen);
+    }
     if let Some(report) = state.report.as_ref() {
         let left = projection::header(&report.a);
         let right = projection::header(&report.b);
@@ -277,6 +282,32 @@ pub(crate) fn snapshots(
                 true,
                 &desktop.snapshot_back_focus,
                 Command::Open(Page::Programs),
+                ui,
+            ))
+            .child(action(
+                "manual-open",
+                "Сессии до/после",
+                ButtonVariant::Secondary,
+                enabled && state.sessions.is_some(),
+                &desktop.manual_open_focus,
+                Command::ManualSessionsOpen(generation),
+                ui,
+            ))
+            .child(action(
+                "manual-standalone",
+                "Создать отдельный снимок",
+                ButtonVariant::Primary,
+                enabled
+                    && desktop.manual_capture_available()
+                    && state.can_capture(
+                        generation,
+                        rustyclear_storage::ManualSnapshotPurpose::Standalone,
+                    ),
+                &desktop.manual_standalone_focus,
+                Command::ManualCaptureOpen(
+                    generation,
+                    rustyclear_storage::ManualSnapshotPurpose::Standalone,
+                ),
                 ui,
             ))
             .child(action(
