@@ -9,6 +9,7 @@ mod quarantine_flow;
 mod services_flow;
 mod snapshot_flow;
 mod standard_flow;
+mod startup_flow;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -100,6 +101,7 @@ pub(super) enum Page {
     Programs,
     Packages,
     Portable,
+    Startup,
     Services,
     Quarantine,
     Snapshots,
@@ -119,6 +121,11 @@ pub(super) enum Command {
     DiskSort(u64, crate::disk_analysis::DiskSort),
     DiskBack(u64),
     DiskCancel(u64),
+    StartupConsent(u64),
+    StartupStart(u64),
+    StartupFilter(u64, crate::startup::StartupFilter),
+    StartupBack(u64),
+    StartupCancel(u64),
     ServiceConsent(u64),
     ServiceStart(u64),
     ServiceConfigConsent(u64, u32),
@@ -454,6 +461,16 @@ pub(super) struct Desktop {
     pub quarantine_quota_focus: [FocusHandle; 5],
     pub quarantine_save_focus: FocusHandle,
     pub settings_quarantine_focus: FocusHandle,
+    pub startup: crate::startup::StartupView,
+    pub startup_search: Entity<SearchInput>,
+    _startup_search: Subscription,
+    pub startup_focus: FocusHandle,
+    pub startup_consent_focus: FocusHandle,
+    pub startup_start_focus: FocusHandle,
+    pub startup_back_focus: FocusHandle,
+    pub startup_cancel_focus: FocusHandle,
+    pub startup_list_focus: FocusHandle,
+    pub startup_filter_focus: [FocusHandle; 3],
     pub services: crate::services::ServiceView,
     pub services_search: Entity<SearchInput>,
     _services_search: Subscription,
@@ -615,6 +632,21 @@ impl Desktop {
             |this, _, event: &SearchChanged, _, cx| {
                 if this.page == Page::Packages {
                     this.packages.set_query(event.query.to_string());
+                    cx.notify();
+                }
+            },
+        );
+        let startup_search = cx.new(|cx| {
+            let mut input = SearchInput::new(search_palette, cx);
+            input.set_clipboard_writes_enabled(false, cx);
+            input
+        });
+        let startup_search_subscription = cx.subscribe_in(
+            &startup_search,
+            window,
+            |this, _, event: &SearchChanged, _, cx| {
+                if this.page == Page::Startup {
+                    this.startup.set_query(event.query.to_string());
                     cx.notify();
                 }
             },
@@ -830,6 +862,18 @@ impl Desktop {
             }),
             quarantine_save_focus: cx.focus_handle().tab_index(16).tab_stop(true),
             settings_quarantine_focus: cx.focus_handle().tab_index(20).tab_stop(true),
+            startup: crate::startup::StartupView::default(),
+            startup_search,
+            _startup_search: startup_search_subscription,
+            startup_focus: cx.focus_handle().tab_index(-4).tab_stop(true),
+            startup_consent_focus: cx.focus_handle().tab_index(5).tab_stop(true),
+            startup_start_focus: cx.focus_handle().tab_index(6).tab_stop(true),
+            startup_back_focus: cx.focus_handle().tab_index(5).tab_stop(true),
+            startup_cancel_focus: cx.focus_handle().tab_index(6).tab_stop(true),
+            startup_list_focus: cx.focus_handle().tab_index(18).tab_stop(true),
+            startup_filter_focus: std::array::from_fn(|i| {
+                cx.focus_handle().tab_index(8 + i as isize).tab_stop(true)
+            }),
             services: crate::services::ServiceView::default(),
             services_search,
             _services_search: services_search_subscription,
@@ -956,6 +1000,8 @@ impl Desktop {
                 }
                 this.manual_capture.leave();
                 this.snapshot_export.leave();
+                this.startup.leave();
+                this.startup_search.update(cx, |input, cx| input.clear(cx));
                 this.services.leave();
                 this.backup_copy.close();
                 this.standard.close();
@@ -1041,6 +1087,8 @@ impl Desktop {
         }
         self.snapshot_export.leave();
         self.disk.leave();
+        self.startup.leave();
+        self.startup_search.update(cx, |input, cx| input.clear(cx));
         self.services.leave();
         self.services_search.update(cx, |input, cx| input.clear(cx));
         self.snapshots.leave();
@@ -1072,6 +1120,8 @@ impl Desktop {
             if let Some(job) = self.disk.enter(disk_target) {
                 self.queue_disk(job, window, cx);
             }
+        } else if page == Page::Startup {
+            self.startup.enter();
         } else if page == Page::Services {
             self.services.enter();
         } else if page == Page::Snapshots {
@@ -1196,6 +1246,25 @@ impl Desktop {
                     | Command::DiskSort(_, _)
                     | Command::DiskBack(_)
                     | Command::DiskCancel(_)
+            )
+        {
+            return;
+        }
+        if self.page == Page::Startup
+            && !matches!(
+                command,
+                Command::Open(_)
+                    | Command::SetTheme(_)
+                    | Command::SetSidebarPreference(_)
+                    | Command::ToggleSidebarCompact
+                    | Command::ToggleSidebarGroup(_)
+                    | Command::RetryShellSave
+                    | Command::Refresh
+                    | Command::StartupConsent(_)
+                    | Command::StartupStart(_)
+                    | Command::StartupFilter(_, _)
+                    | Command::StartupBack(_)
+                    | Command::StartupCancel(_)
             )
         {
             return;
@@ -1573,6 +1642,15 @@ impl Desktop {
                     window.focus(&self.disk_focus);
                 }
             }
+            Command::StartupConsent(generation) => self.startup_consent(generation, window, cx),
+            Command::StartupStart(generation) => self.startup_start(generation, window, cx),
+            Command::StartupFilter(generation, filter) => {
+                if self.page == Page::Startup {
+                    self.startup.set_filter(generation, filter);
+                }
+            }
+            Command::StartupBack(generation) => self.startup_back(generation, window, cx),
+            Command::StartupCancel(generation) => self.startup_cancel(generation, window, cx),
             Command::ServiceConsent(generation) => self.service_consent(generation, window, cx),
             Command::ServiceStart(generation) => self.service_start(generation, window, cx),
             Command::ServiceConfigConsent(generation, index) => {
@@ -1724,6 +1802,8 @@ impl Desktop {
                         window.focus(&self.disk_focus);
                         self.queue_disk(job, window, cx);
                     }
+                } else if self.page == Page::Startup {
+                    self.startup_consent(self.startup.generation(), window, cx);
                 } else if self.page == Page::Services {
                     self.service_consent(self.services.generation(), window, cx);
                 } else if self.page == Page::Snapshots {
@@ -2531,6 +2611,7 @@ impl Desktop {
                 window.focus(&self.sidebar_group_focus[applications]);
             } else if !self.sidebar_groups[system]
                 && ((self.page != Page::Disk && self.disk_focus.is_focused(window))
+                    || (self.page != Page::Startup && self.startup_focus.is_focused(window))
                     || (self.page != Page::Services && self.services_focus.is_focused(window)))
             {
                 window.focus(&self.sidebar_group_focus[system]);
@@ -4606,6 +4687,8 @@ impl Render for Desktop {
             self.search
                 .update(cx, |search, cx| search.set_palette(palette, cx));
             self.packages_search
+                .update(cx, |search, cx| search.set_palette(palette, cx));
+            self.startup_search
                 .update(cx, |search, cx| search.set_palette(palette, cx));
             self.services_search
                 .update(cx, |search, cx| search.set_palette(palette, cx));

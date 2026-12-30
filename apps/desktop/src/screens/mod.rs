@@ -13,6 +13,7 @@ mod review;
 mod services;
 mod settings;
 mod snapshots;
+mod startup;
 
 use gpui::{Div, div, prelude::*, px};
 use rustyclear_ui::{
@@ -32,6 +33,7 @@ pub(super) use quarantine::quarantine;
 pub(super) use services::services;
 pub(super) use settings::settings;
 pub(super) use snapshots::{manual_status, snapshot_export_status, snapshots};
+pub(super) use startup::startup;
 
 fn page_layout() -> Div {
     div().flex().flex_col().gap(Spacing::S20.px())

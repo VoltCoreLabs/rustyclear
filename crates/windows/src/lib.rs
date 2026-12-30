@@ -18,6 +18,7 @@ pub mod security;
 pub mod services;
 pub mod snapshot_export;
 pub mod standard_uninstall;
+pub mod startup;
 mod storage_guard;
 #[cfg(windows)]
 mod token_sid;

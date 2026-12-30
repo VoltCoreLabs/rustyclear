@@ -23,6 +23,7 @@ mod services;
 mod shell;
 mod snapshot_export;
 mod snapshots;
+mod startup;
 mod storage_worker;
 mod views;
 
@@ -93,6 +94,10 @@ fn run_desktop(
                 KeyBinding::new("down", ListNext, Some("RustyClearDiskList")),
                 KeyBinding::new("up", ListPrevious, Some("RustyClearDiskList")),
                 KeyBinding::new("enter", ListOpen, Some("RustyClearDiskList")),
+                KeyBinding::new("escape", CloseDetails, Some("RustyClearStartup")),
+                KeyBinding::new("down", ListNext, Some("RustyClearStartupList")),
+                KeyBinding::new("up", ListPrevious, Some("RustyClearStartupList")),
+                KeyBinding::new("enter", ListOpen, Some("RustyClearStartupList")),
                 KeyBinding::new("escape", CloseDetails, Some("RustyClearServices")),
                 KeyBinding::new("down", ListNext, Some("RustyClearServicesList")),
                 KeyBinding::new("up", ListPrevious, Some("RustyClearServicesList")),
