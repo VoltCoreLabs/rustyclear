@@ -37,7 +37,7 @@ fn action(
         element
     }
 }
-pub(super) fn snapshots(
+pub(crate) fn snapshots(
     desktop: &Desktop,
     window: &Window,
     palette: Palette,
