@@ -114,6 +114,7 @@ impl EvidenceStorageJob {
                 }))
             }
             Self::Commit(job) => {
+                let generation = job.generation;
                 let mut delivery = EvidenceCommitDelivery::RejectedBeforeCommit;
                 let result = opened
                     .map_err(|detail| EvidenceFailure::new(EvidencePhase::Error, detail))
@@ -139,7 +140,7 @@ impl EvidenceStorageJob {
                         let evaluation=RuleEvaluationState::from_query(id,crate::local_rules::RuleEvaluationProvenance::Captured,db.rule_evaluation(id).map_err(|error|error.to_string()));
                         Ok((id,job.result,evaluation))
                     });
-                EvidenceStorageCompletion::Commit(Box::new(EvidenceCommitCompletion {generation:job.generation,delivery,result}))
+                EvidenceStorageCompletion::Commit(Box::new(EvidenceCommitCompletion {generation,delivery,result}))
             }
             Self::Rule(job) => EvidenceStorageCompletion::Rule(Box::new(job.run(opened))),
             Self::Provider(job) => EvidenceStorageCompletion::Provider(Box::new(job.run(opened))),
