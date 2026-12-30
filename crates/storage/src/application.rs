@@ -126,6 +126,10 @@ impl Store {
             self.connection
                 .transaction_with_behavior(TransactionBehavior::Immediate),
         )?;
+        crate::review::reject_standard_plan(&txn, plan.id())?;
+        if plan.mode() != rustyclear_domain::PlanMode::DryRun {
+            crate::review::ensure_no_unresolved_standard(&txn)?;
+        }
         let review_family: bool = sql(
             "plan_review_family",
             txn.query_row(

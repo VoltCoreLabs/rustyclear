@@ -241,6 +241,23 @@ pub(super) fn screen(
             cx,
         ));
     }
+    if let Some((selection, _)) = desktop
+        .standard_selection()
+        .filter(|_| !desktop.standard.busy())
+    {
+        actions = actions.child(control(
+            button(
+                "standard-open",
+                "Проверить образ для штатного удаления",
+                ButtonVariant::Secondary,
+                ButtonState::Enabled,
+                palette,
+            ),
+            &desktop.standard_open_focus,
+            Command::OpenStandard(selection),
+            cx,
+        ));
+    }
     let body=div().flex().flex_col().gap(Spacing::S8.px())
         .child(TextStyle::BodyEmphasis.apply(div().whitespace_normal().child(format!("Локальный Dry-run · версия {} · {}",target.version.revision.get(),target.version.id))))
         .child(TextStyle::Caption.apply(div().whitespace_normal().child(selected_label(session))))
@@ -255,6 +272,8 @@ pub(super) fn screen(
             ProviderPhase::Error(error)=>TextStyle::Body.apply(div().whitespace_normal().text_color(palette.color(ColorRole::Warning)).child(error.label())),
             ProviderPhase::Idle=>div(),
         })
+        .when(matches!(state.phase,ProviderPhase::Result(_)) && desktop.standard_selection().is_none(), |this| this.child(TextStyle::Caption.apply(div().whitespace_normal().child("Проверка образа для штатного удаления недоступна: требуется точный ранее наблюдавшийся EXE текущего пользователя (ARP Shared), строгая проверка метаданных без аргументов и полностью отображаемый путь. Запуска удаления нет."))))
+        .when(desktop.standard.busy(), |this| this.child(TextStyle::Caption.apply(div().whitespace_normal().child("Отмена проверки образа ещё завершается; новый запрос недоступен."))))
         .when(state.busy()&&!matches!(state.phase,ProviderPhase::Working),|this|this.child(TextStyle::Caption.apply(div().whitespace_normal().child("Отмена запрошена; ожидаем завершения текущего вызова. Поздний результат не будет показан."))));
     div()
         .key_context("RustyClearPrograms")

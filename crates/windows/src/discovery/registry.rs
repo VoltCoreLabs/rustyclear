@@ -1129,3 +1129,102 @@ mod tests {
         );
     }
 }
+
+/// F07 B post-state only: exact own Shared primary leaf, metadata-only,
+/// same held qualified parent twice and fresh literal parent corroboration.
+/// No enumeration, aliases, values, deletion or PATH_NOT_FOUND inference.
+/// This is a bounded observation, not an atomic registry snapshot.
+pub(crate) fn selected_own_arp_present(
+    identity: &IdentityKey,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Option<bool> {
+    let IdentityKey::Arp {
+        hive: RegistryHive::User(sid),
+        view: RegistryView::Shared,
+        key,
+    } = identity
+    else {
+        return None;
+    };
+    if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
+        return None;
+    }
+    super::sid::ensure_unimpersonated().ok()?;
+    if &super::sid::current_user_sid().ok()? != sid {
+        return None;
+    }
+    let prefix: Vec<_> = PATH_PREFIX.encode_utf16().collect();
+    let leaf = key.as_wide().strip_prefix(prefix.as_slice())?;
+    if leaf.is_empty() || leaf.len() > MAX_KEY_UNITS || leaf.contains(&0) || leaf.contains(&92) {
+        return None;
+    }
+    let source = DiscoverySource::ArpCurrentUser;
+    let flag = REG_SAM_FLAGS(0);
+    let mut scan = Scan::selected_evidence(cancel, deadline, |_| ControlFlow::Continue(()));
+    fn parent<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
+        scan: &mut Scan<'_, F>,
+        source: DiscoverySource,
+        sid: &UserSid,
+        flag: REG_SAM_FLAGS,
+    ) -> Option<Vec<OwnedKey>> {
+        let units: Vec<_> = sid.as_str().encode_utf16().collect();
+        let mut keys = vec![open_key(scan, source, HKEY_USERS, &units, flag, false).ok()?];
+        for component in PARTS {
+            let parent = keys.last()?.0;
+            let name: Vec<_> = component.encode_utf16().collect();
+            keys.push(open_key(scan, source, parent, &name, flag, false).ok()?);
+        }
+        Some(keys)
+    }
+    fn ordinary<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
+        scan: &mut Scan<'_, F>,
+        source: DiscoverySource,
+        keys: &[OwnedKey],
+    ) -> bool {
+        keys.iter()
+            .all(|key| link_check(scan, source, key.0).is_ok())
+    }
+    fn probe<F: FnMut(DiscoveryEvent) -> ControlFlow<()>>(
+        scan: &mut Scan<'_, F>,
+        source: DiscoverySource,
+        parent: HKEY,
+        leaf: &[u16],
+        flag: REG_SAM_FLAGS,
+    ) -> Option<bool> {
+        match open_key(scan, source, parent, leaf, flag, false) {
+            Ok(_exact) => Some(true),
+            Err(ReadFailure::Native(code)) if code == ERROR_FILE_NOT_FOUND.0 => Some(false),
+            Err(_) => None,
+        }
+    }
+    let held = parent(&mut scan, source, sid, flag)?;
+    let parent_key = held.last()?.0;
+    let stamp = root_stamp(&mut scan, source, parent_key).ok()?;
+    let first = probe(&mut scan, source, parent_key, leaf, flag)?;
+    if !ordinary(&mut scan, source, &held)
+        || root_stamp(&mut scan, source, parent_key).ok()? != stamp
+    {
+        return None;
+    }
+    let fresh = parent(&mut scan, source, sid, flag)?;
+    let fresh_key = fresh.last()?.0;
+    if root_stamp(&mut scan, source, fresh_key).ok()? != stamp {
+        return None;
+    }
+    let second = probe(&mut scan, source, parent_key, leaf, flag)?;
+    if first != second
+        || !ordinary(&mut scan, source, &held)
+        || !ordinary(&mut scan, source, &fresh)
+        || root_stamp(&mut scan, source, parent_key).ok()? != stamp
+        || root_stamp(&mut scan, source, fresh_key).ok()? != stamp
+        || !scan.checkpoint(source)
+    {
+        return None;
+    }
+    super::sid::ensure_unimpersonated().ok()?;
+    if &super::sid::current_user_sid().ok()? != sid || !scan.checkpoint(source) {
+        return None;
+    }
+    Some(first)
+}

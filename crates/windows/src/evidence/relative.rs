@@ -85,6 +85,8 @@ enum Access {
     ShortcutRead,
     PortableHeaderRead,
     QuarantineRead,
+    StandardRead,    // exact prior selected standard uninstaller image only
+    TrustModuleMeta, // fixed protected System32 WinTrust metadata only
     #[cfg(all(windows, test))]
     FixtureRead,
 }
@@ -142,17 +144,22 @@ fn open_native_checked(
         | READ_CONTROL
         | SYNCHRONIZE
         | match access {
-            Access::Metadata => 0,
+            Access::Metadata | Access::TrustModuleMeta => 0,
             Access::Traverse => FILE_TRAVERSE,
             Access::List => FILE_TRAVERSE | FILE_LIST_DIRECTORY,
             Access::ShortcutRead => 0x1, // FILE_READ_DATA on independently observed .lnk
             Access::PortableHeaderRead => 0x1, // exact separately consented EXE header
             Access::QuarantineRead => 0x1, // exact receipt-bound vault payload only
+            Access::StandardRead => 0x1, // exact prior selected standard EXE only
             #[cfg(all(windows, test))]
             Access::FixtureRead => 0x1, // controlled synthetic test only
         };
     let sharing = match access {
-        Access::ShortcutRead | Access::PortableHeaderRead | Access::QuarantineRead => 0x1,
+        Access::ShortcutRead
+        | Access::PortableHeaderRead
+        | Access::QuarantineRead
+        | Access::StandardRead
+        | Access::TrustModuleMeta => 0x1,
         #[cfg(all(windows, test))]
         Access::FixtureRead => 0x1,
         _ => SHARE_READ_WRITE_NO_DELETE,
@@ -859,3 +866,153 @@ mod quarantine_fixture;
 
 #[cfg(all(windows, test))]
 mod registry_fixture;
+
+#[cfg(all(windows, test))]
+pub(super) mod standard_fixture;
+
+/// F07 B: independently accepted exact prior one-link EXE only. Existing
+/// relative open, no data until held physical identity/stamp and own ACL
+/// match. Read-only share denies writes/deletes during preparation/dispatch;
+/// never a caller-derived generic path, LIST right, creation or fallback.
+pub(super) fn standard_image(
+    parent: &HeldPath,
+    selected: &HeldPath,
+    expected: Stamp,
+    owner: &rustyclear_domain::UserSid,
+    mut checkpoint: impl FnMut() -> bool,
+) -> Option<HeldPath> {
+    if !checkpoint()
+        || expected.links != 1
+        || !(64..=64 * 1024 * 1024).contains(&expected.logical)
+        || expected.attributes & 4 != 0
+        || selected.path.parent()? != parent.path.as_path()
+        || recheck(selected, false)? != expected
+        || !selected
+            .path
+            .extension()
+            .and_then(|part| part.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        return None;
+    }
+    let name: Vec<_> = selected.path.file_name()?.encode_wide().collect();
+    let entry = open_relative(
+        parent,
+        &name,
+        selected.path.clone(),
+        false,
+        Access::StandardRead,
+        false,
+        Some(expected.identity.file_id),
+    )?;
+    if !checkpoint()
+        || recheck(&entry, false)? != expected
+        || crate::security::acl::selected_candidate_owner(
+            HANDLE(entry.file.as_raw_handle()),
+            Some(owner),
+        )
+        .as_ref()
+            != Ok(owner)
+        || !checkpoint()
+        || recheck(&entry, false)? != expected
+    {
+        return None;
+    }
+    Some(entry)
+}
+
+/// Sole documented OS helper module for F07 B. Open fixed relative names
+/// under the already held protected Windows directory; metadata only.
+/// Request share-read with no write/delete share for the module; Windows
+/// metadata-only access does not guarantee a sharing freeze. Observe actual
+/// protected ACL, identity and stamps again. Never accepts a caller DLL path.
+pub(super) struct TrustModule {
+    system32: HeldPath,
+    module: HeldPath,
+    system_stamp: Stamp,
+    module_stamp: Stamp,
+}
+impl TrustModule {
+    pub(super) fn open(windows: &HeldPath, mut checkpoint: impl FnMut() -> bool) -> Option<Self> {
+        if !checkpoint()
+            || recheck(windows, true).is_none()
+            || crate::security::acl::check_protected_install(HANDLE(windows.file.as_raw_handle()))
+                .is_err()
+        {
+            return None;
+        }
+        let system_name: Vec<_> = "System32".encode_utf16().collect();
+        let system32 = open_relative(
+            windows,
+            &system_name,
+            windows.path.join("System32"),
+            true,
+            Access::Traverse,
+            false,
+            None,
+        )?;
+        if !checkpoint() {
+            return None;
+        }
+        let system_stamp = recheck(&system32, true)?;
+        if system_stamp.links != 1
+            || crate::security::acl::check_protected_install(HANDLE(system32.file.as_raw_handle()))
+                .is_err()
+        {
+            return None;
+        }
+        let module_name: Vec<_> = "wintrust.dll".encode_utf16().collect();
+        let module = open_relative(
+            &system32,
+            &module_name,
+            system32.path.join("wintrust.dll"),
+            false,
+            Access::TrustModuleMeta,
+            false,
+            None,
+        )?;
+        if !checkpoint() {
+            return None;
+        }
+        let module_stamp = recheck(&module, false)?;
+        // Conservative until actual protected WinSxS link behavior is
+        // independently qualified. Never accept arbitrary hardlink aliases.
+        if module_stamp.links != 1
+            || crate::security::acl::check_protected_install(HANDLE(module.file.as_raw_handle()))
+                .is_err()
+        {
+            return None;
+        }
+        let held = Self {
+            system32,
+            module,
+            system_stamp,
+            module_stamp,
+        };
+        held.current(checkpoint).then_some(held)
+    }
+    pub(super) fn system_path(&self) -> &Path {
+        &self.system32.path
+    }
+    pub(super) fn module_path(&self) -> &Path {
+        &self.module.path
+    }
+    pub(super) fn current(&self, mut checkpoint: impl FnMut() -> bool) -> bool {
+        checkpoint()
+            && recheck(&self.system32, true) == Some(self.system_stamp)
+            && crate::security::acl::check_protected_install(HANDLE(
+                self.system32.file.as_raw_handle(),
+            ))
+            .is_ok()
+            && checkpoint()
+            && recheck(&self.module, false) == Some(self.module_stamp)
+            && crate::security::acl::check_protected_install(HANDLE(
+                self.module.file.as_raw_handle(),
+            ))
+            .is_ok()
+            && checkpoint()
+            && recheck(&self.system32, true) == Some(self.system_stamp)
+            && recheck(&self.module, false) == Some(self.module_stamp)
+            && checkpoint()
+    }
+}

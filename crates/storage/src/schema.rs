@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior, limits::Limit};
 use crate::error::{StorageError, sql};
 
 pub(crate) const APPLICATION_ID: u32 = 0x52535443;
-pub(crate) const SCHEMA_VERSION: u32 = 21;
+pub(crate) const SCHEMA_VERSION: u32 = 22;
 pub(crate) const MAX_DATABASE_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const MAX_RECORD_BYTES: usize = 2 * 1024 * 1024;
 
@@ -397,6 +397,14 @@ const SCHEMA_V21: &[(&str, &str, &str)] = &[(
     "CREATE TABLE package_family_data_reports (family_key TEXT PRIMARY KEY NOT NULL CHECK(typeof(family_key)='text' AND length(family_key) BETWEEN 17 AND 64), selected_id TEXT NOT NULL REFERENCES package_entries(id) ON DELETE CASCADE CHECK(typeof(selected_id)='text' AND length(selected_id)=36), scan_id TEXT NOT NULL REFERENCES package_catalog_state(scan_id) CHECK(typeof(scan_id)='text' AND length(scan_id)=36), catalogue_revision INTEGER NOT NULL CHECK(typeof(catalogue_revision)='integer' AND catalogue_revision BETWEEN 1 AND 4294967295), revision INTEGER NOT NULL CHECK(typeof(revision)='integer' AND revision BETWEEN 1 AND 4294967295), started_at INTEGER NOT NULL CHECK(typeof(started_at)='integer' AND started_at>=0), finished_at INTEGER NOT NULL CHECK(typeof(finished_at)='integer' AND finished_at>=started_at), report BLOB NOT NULL CHECK(typeof(report)='blob' AND length(report) BETWEEN 1 AND 32768))",
 )];
 
+// A dedicated standard-provider attempt is tied to exactly one existing
+// journal step. Legacy operations get no inferred provider observations.
+const SCHEMA_V22: &[(&str, &str, &str)] = &[(
+    "table",
+    "standard_uninstall_attempts",
+    "CREATE TABLE standard_uninstall_attempts (operation_id TEXT PRIMARY KEY NOT NULL CHECK(typeof(operation_id)='text' AND length(CAST(operation_id AS BLOB))=36), step_index INTEGER NOT NULL CHECK(typeof(step_index)='integer' AND step_index=0), review_plan_id TEXT NOT NULL CHECK(typeof(review_plan_id)='text' AND length(CAST(review_plan_id AS BLOB))=36), review_revision INTEGER NOT NULL CHECK(typeof(review_revision)='integer' AND review_revision BETWEEN 1 AND 4294967295), graph_id TEXT NOT NULL CHECK(typeof(graph_id)='text' AND length(CAST(graph_id AS BLOB))=36), matched_object TEXT NOT NULL CHECK(typeof(matched_object)='text' AND length(CAST(matched_object AS BLOB))=36), origin BLOB NOT NULL CHECK(typeof(origin)='blob' AND length(origin) BETWEEN 1 AND 4096), observation BLOB CHECK(observation IS NULL OR (typeof(observation)='blob' AND length(observation) BETWEEN 1 AND 4096)), FOREIGN KEY(operation_id,step_index) REFERENCES steps(operation_id,step_index), FOREIGN KEY(review_plan_id,review_revision) REFERENCES dry_run_review_seals(plan_id,revision), FOREIGN KEY(graph_id,matched_object) REFERENCES evidence_objects(scan_id,object_id), UNIQUE(review_plan_id,review_revision))",
+)];
+
 pub(crate) fn configure(connection: &Connection) -> Result<(), StorageError> {
     sql(
         "busy_timeout",
@@ -723,6 +731,11 @@ pub(crate) fn initialize(connection: &mut Connection, created: bool) -> Result<(
                 sql("migration_v21", txn.execute_batch(definition))?;
             }
         }
+        if version < 22 {
+            for (_, _, definition) in SCHEMA_V22 {
+                sql("migration_v22", txn.execute_batch(definition))?;
+            }
+        }
         sql(
             "migration_version",
             txn.pragma_update(None, "user_version", SCHEMA_VERSION),
@@ -875,10 +888,11 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
     let package_catalogue = if version >= 19 { SCHEMA_V19 } else { &[] };
     let package_dependencies = if version >= 20 { SCHEMA_V20 } else { &[] };
     let package_family_data = if version >= 21 { SCHEMA_V21 } else { &[] };
+    let standard_attempts = if version >= 22 { SCHEMA_V22 } else { &[] };
     let mut statement = sql(
         "schema_read",
         connection.prepare(
-            "SELECT type,name,sql FROM sqlite_schema WHERE NOT (type='index' AND sql IS NULL AND substr(name,1,17)='sqlite_autoindex_') LIMIT 64",
+            "SELECT type,name,sql FROM sqlite_schema WHERE NOT (type='index' AND sql IS NULL AND substr(name,1,17)='sqlite_autoindex_') LIMIT 65",
         ),
     )?;
     let rows = sql(
@@ -916,6 +930,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
             .chain(package_catalogue.iter())
             .chain(package_dependencies.iter())
             .chain(package_family_data.iter())
+            .chain(standard_attempts.iter())
             .any(|(expected_kind, expected_name, expected_definition)| {
                 kind == *expected_kind
                     && name == *expected_name
@@ -948,6 +963,7 @@ fn validate_schema(connection: &Connection, version: u32) -> Result<(), StorageE
             + package_catalogue.len()
             + package_dependencies.len()
             + package_family_data.len()
+            + standard_attempts.len()
     {
         return Err(StorageError::CorruptDatabase);
     }

@@ -7,9 +7,15 @@ pub use evidence_scan::{
     RuleActivationRequest, RuleAuthorRequest, RuleCatalog, RuleChange, RuleChangeKind, RuleDetail,
     RuleDraft, RuleSaveMode, RuleSummary, SnapshotChoice, SnapshotCompareReport,
     SnapshotCompareRequest, SnapshotCoverage, SnapshotHistoryCursor, SnapshotHistoryPage,
-    SnapshotHistoryRequest, UninstallPreflightAnchor, UninstallPreflightReport,
-    UninstallPreflightTarget, UninstallProviderRequest, UninstallProviderRequestScope,
-    evidence_app_paths_key, evidence_path_contains, evidence_same_declared_path,
+    SnapshotHistoryRequest, StandardActionConfirmation, StandardAttemptDraft,
+    StandardDurableAttempt, StandardUninstallReviewReport, UninstallPreflightAnchor,
+    UninstallPreflightReport, UninstallPreflightTarget, UninstallProviderRequest,
+    UninstallProviderRequestScope, evidence_app_paths_key, evidence_path_contains,
+    evidence_same_declared_path,
+};
+pub(crate) use evidence_scan::{
+    ensure_no_unresolved_standard, read_standard_attempt, reject_standard_operation,
+    reject_standard_plan,
 };
 pub use seal::ReviewSeal;
 pub(crate) use seal::checked_plan_read;

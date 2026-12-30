@@ -24,6 +24,7 @@ use crate::{
     review::{
         ReviewCompletion, ReviewRequest,
         provider::{ProviderCompletion, ProviderFailure, ProviderJob, ProviderStamp},
+        standard::{StandardCompletion, StandardJob, StandardStamp},
     },
     snapshots::{SnapshotCompletion, SnapshotJob, SnapshotStamp},
 };
@@ -38,6 +39,7 @@ pub(crate) enum EvidenceStorageJob {
     Commit(Box<EvidenceCommitJob>),
     Rule(Box<RuleJob>),
     Provider(Box<ProviderJob>),
+    Standard(Box<StandardJob>),
     Snapshots(Box<SnapshotJob>),
 }
 #[derive(Clone, Copy)]
@@ -46,6 +48,7 @@ enum EvidenceStorageKind {
     Commit(u64),
     Rule(u64),
     Provider(ProviderStamp),
+    Standard(StandardStamp),
     Snapshots(SnapshotStamp),
 }
 pub(crate) enum EvidenceStorageCompletion {
@@ -53,6 +56,7 @@ pub(crate) enum EvidenceStorageCompletion {
     Commit(Box<EvidenceCommitCompletion>),
     Rule(Box<RuleCompletion>),
     Provider(Box<ProviderCompletion>),
+    Standard(Box<StandardCompletion>),
     Snapshots(Box<SnapshotCompletion>),
 }
 impl EvidenceStorageJob {
@@ -62,6 +66,7 @@ impl EvidenceStorageJob {
             Self::Commit(job) => EvidenceStorageKind::Commit(job.generation),
             Self::Rule(job) => EvidenceStorageKind::Rule(job.generation),
             Self::Provider(job) => EvidenceStorageKind::Provider(job.stamp),
+            Self::Standard(job) => EvidenceStorageKind::Standard(job.stamp),
             Self::Snapshots(job) => EvidenceStorageKind::Snapshots(job.stamp),
         }
     }
@@ -110,6 +115,7 @@ impl EvidenceStorageJob {
             }
             Self::Rule(job) => EvidenceStorageCompletion::Rule(Box::new(job.run(opened))),
             Self::Provider(job) => EvidenceStorageCompletion::Provider(Box::new(job.run(opened))),
+            Self::Standard(job) => EvidenceStorageCompletion::Standard(Box::new(job.run(opened))),
             Self::Snapshots(job) => EvidenceStorageCompletion::Snapshots(Box::new(job.run(opened))),
         }
     }
@@ -137,6 +143,9 @@ impl EvidenceStorageKind {
                     stamp,
                     result: Err(ProviderFailure::Unavailable),
                 }))
+            }
+            Self::Standard(stamp) => {
+                EvidenceStorageCompletion::Standard(Box::new(StandardCompletion::failed(stamp)))
             }
             Self::Rule(generation) => EvidenceStorageCompletion::Rule(Box::new(RuleCompletion {
                 generation,

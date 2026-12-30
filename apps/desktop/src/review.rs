@@ -1,6 +1,7 @@
 //! Read-only preview lifecycle. A review is bound to the exact current catalog
 //! observation; neither a UI selection nor a rendered panel grants authority.
 pub(crate) mod provider;
+pub(crate) mod standard;
 use rustyclear_domain::{
     ApplicationId, ApplicationScope, IdentityKey, PlanAction, PlanMode, PlanTarget, TimestampMs,
 };
