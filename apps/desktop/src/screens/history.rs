@@ -1,3 +1,4 @@
+mod standard;
 use super::{banner, page_layout, page_title};
 use crate::{
     app::{CloseDetails, Command, Desktop},
@@ -306,6 +307,16 @@ fn detail_screen(desktop: &Desktop, palette: Palette, cx: &Context<Desktop>) -> 
             }
         },
     ));
+    if desktop.history.ready()
+        && let Some(attempt) = desktop
+            .history
+            .detail
+            .as_deref()
+            .and_then(|detail| detail.standard_attempt.as_ref())
+        && Some(attempt.origin.key.operation_id) == operation
+    {
+        page = page.child(standard::panel(attempt, palette));
+    }
     page.child(TextStyle::Caption.apply(div().text_color(palette.color(ColorRole::TextSecondary)).child("Экспорт отчётов будет отдельной функцией. Копирование доступно только для явно записанного числового кода ошибки. Журнал не запускает и не повторяет операции.")))
 }
 

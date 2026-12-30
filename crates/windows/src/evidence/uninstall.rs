@@ -4,6 +4,7 @@ mod arp;
 mod command;
 mod msi;
 mod physical;
+pub(crate) mod standard;
 use super::limits::observed_now;
 use crate::uninstall::current_uninstall_owner;
 use rustyclear_domain::{

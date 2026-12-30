@@ -58,7 +58,7 @@ impl Desktop {
             graph_id,
         })
     }
-    fn provider_request(
+    pub(super) fn provider_request(
         &self,
         target: UninstallPreflightTarget,
     ) -> Option<UninstallProviderRequest> {
@@ -134,7 +134,8 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !window.is_window_active()
+        if self.standard.busy()
+            || !window.is_window_active()
             || !self.native_scan_available()
             || !self.review.check_expiry(sequence)
             || self.provider_target() != Some(target)
@@ -160,7 +161,8 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !window.is_window_active()
+        if self.standard.busy()
+            || !window.is_window_active()
             || !self.native_scan_available()
             || !self.review.check_expiry(sequence)
         {

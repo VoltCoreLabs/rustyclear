@@ -68,18 +68,34 @@ fn metadata(key: HKEY, property: Property, budget: &Budget<'_>) -> Result<V, Sta
     })
 }
 
-#[derive(Default)]
 struct Tally {
+    max_attempts: u8,
+    max_reserved: u64,
     attempts: u8,
     reserved: u64,
     command_reads: u8,
     command_bytes: u64,
 }
+impl Default for Tally {
+    fn default() -> Self {
+        Self::bounded(MAX_ATTEMPTS, MAX_RESERVED)
+    }
+}
 impl Tally {
+    fn bounded(max_attempts: u8, max_reserved: u64) -> Self {
+        Self {
+            max_attempts,
+            max_reserved,
+            attempts: 0,
+            reserved: 0,
+            command_reads: 0,
+            command_bytes: 0,
+        }
+    }
     fn reserve(&mut self, bytes: u32) -> Result<(), Status> {
-        if self.attempts >= MAX_ATTEMPTS
+        if self.attempts >= self.max_attempts
             || bytes > MAX_VALUE_BYTES
-            || self.reserved + u64::from(bytes) > MAX_RESERVED
+            || self.reserved + u64::from(bytes) > self.max_reserved
         {
             return Err(Status::Limit);
         }
@@ -376,4 +392,168 @@ pub(super) fn inspect(
         },
         matched_identity,
     ))
+}
+
+// F07 B separately consented, exact prior-A matched witness. Four fixed
+// samples maximum across prepare/final/prelaunch/suspended. No raw command
+// or locator bytes retained between samples, never an executable command.
+use rustyclear_domain::{ObjectId, StandardPreparationStatus as P, UninstallFileWitness};
+use sha2::{Digest, Sha256};
+
+const STANDARD_ATTEMPTS: u8 = 2 * MAX_ATTEMPTS;
+const STANDARD_RESERVED: u64 = 2 * MAX_RESERVED;
+
+fn proof_error(status: Status) -> P {
+    match status {
+        Status::Changed => P::Changed,
+        Status::OwnerChanged => P::OwnerChanged,
+        Status::Cancelled => P::Cancelled,
+        Status::Limit => P::Limit,
+        Status::Unsupported => P::Unsupported,
+        Status::InvalidMetadata => P::InvalidMetadata,
+        Status::Unavailable | Status::Observed => P::Unavailable,
+    }
+}
+fn digest(raw: &[u8]) -> [u8; 32] {
+    Sha256::digest(raw).into()
+}
+
+fn metadata_only(mut snapshot: Snapshot) -> Snapshot {
+    for flag in &mut snapshot.flags {
+        flag.raw = None;
+    }
+    snapshot
+}
+struct StandardSample {
+    metadata: Snapshot,
+    standard_digest: [u8; 32],
+    locator_metadata: V,
+    locator_digest: [u8; 32],
+}
+impl StandardSample {
+    fn sample(
+        key: HKEY,
+        expected: &UninstallFileWitness,
+        root: &rustyclear_domain::WindowsText,
+        tally: &mut Tally,
+        budget: &Budget<'_>,
+    ) -> Result<Self, P> {
+        let metadata = Snapshot::sample(key, tally, budget).map_err(proof_error)?;
+        if metadata.no_raw_reason(false).is_some() {
+            return Err(P::Ineligible);
+        }
+        let raw = tally
+            .payload(key, Property::Standard, metadata.standard, budget)
+            .map_err(proof_error)?;
+        let literal = command::parse(&raw).map_err(|_| P::Ineligible)?;
+        // Unlike A's optionally normalized path comparison, B is tied to
+        // exact prior full displayed DOS path, with no arguments.
+        if literal.arguments_present || literal.path != expected.path {
+            return Err(P::Changed);
+        }
+        let standard_digest = digest(&raw);
+        drop(raw);
+        let locator = Locator::sample(key, tally, budget).map_err(proof_error)?;
+        let raw = locator.raw.ok_or(P::Ineligible)?;
+        if !command::locator_matches(&raw, root) {
+            return Err(P::Changed);
+        }
+        let locator_digest = digest(&raw);
+        drop(raw);
+        Ok(Self {
+            metadata: metadata_only(metadata),
+            standard_digest,
+            locator_metadata: locator.meta,
+            locator_digest,
+        })
+    }
+    fn matches(&self, other: &Self) -> bool {
+        self.metadata == other.metadata
+            && self.standard_digest == other.standard_digest
+            && self.locator_metadata == other.locator_metadata
+            && self.locator_digest == other.locator_digest
+    }
+}
+
+pub(super) struct PreparedRegistry {
+    selected: SelectedArp,
+    stamp: registry::Stamp,
+    sample: StandardSample,
+    tally: Tally,
+}
+impl PreparedRegistry {
+    pub(super) fn prepare(
+        binding: &UninstallProviderBinding,
+        expected_object: ObjectId,
+        budget: &Budget<'_>,
+    ) -> Result<(Self, physical::Proof), P> {
+        if !matches!(&binding.scope,rustyclear_domain::ApplicationScope::User(sid) if sid==&binding.owner)
+            || !matches!(&binding.selected,rustyclear_domain::IdentityKey::Arp{hive:rustyclear_domain::RegistryHive::User(sid),view:rustyclear_domain::RegistryView::Shared,..} if sid==&binding.owner)
+        {
+            return Err(P::Ineligible);
+        }
+        let arp = binding.arp.as_ref().ok_or(P::InvalidMetadata)?;
+        let file = arp
+            .files
+            .iter()
+            .find(|f| f.object_id == expected_object)
+            .ok_or(P::Ineligible)?;
+        let selected = open(binding, budget).map_err(proof_error)?;
+        let stamp = key_stamp(&selected, budget).map_err(proof_error)?;
+        let mut tally = Tally::bounded(STANDARD_ATTEMPTS, STANDARD_RESERVED);
+        let sample = StandardSample::sample(
+            selected.handle().ok_or(P::Unavailable)?,
+            file,
+            &arp.root.path,
+            &mut tally,
+            budget,
+        )?;
+        // Only after current raw exact match and independently bound locator
+        // do we open the same prior witness's metadata chain.
+        let proof = physical::Proof::open(arp, file, &binding.owner, budget)
+            .ok_or_else(|| proof_error(budget.failure(Status::Changed)))?;
+        if key_stamp(&selected, budget).map_err(proof_error)? != stamp {
+            return Err(P::Changed);
+        }
+        Ok((
+            Self {
+                selected,
+                stamp,
+                sample,
+                tally,
+            },
+            proof,
+        ))
+    }
+    pub(super) fn current(
+        &mut self,
+        binding: &UninstallProviderBinding,
+        file: &UninstallFileWitness,
+        budget: &Budget<'_>,
+    ) -> Result<(), P> {
+        let arp = binding.arp.as_ref().ok_or(P::InvalidMetadata)?;
+        budget.owner(&binding.owner, false).map_err(proof_error)?;
+        if key_stamp(&self.selected, budget).map_err(proof_error)? != self.stamp {
+            return Err(P::Changed);
+        }
+        let fresh = open(binding, budget).map_err(proof_error)?;
+        if key_stamp(&fresh, budget).map_err(proof_error)? != self.stamp {
+            return Err(P::Changed);
+        }
+        let sample = StandardSample::sample(
+            fresh.handle().ok_or(P::Changed)?,
+            file,
+            &arp.root.path,
+            &mut self.tally,
+            budget,
+        )?;
+        if !self.sample.matches(&sample)
+            || key_stamp(&fresh, budget).map_err(proof_error)? != self.stamp
+            || key_stamp(&self.selected, budget).map_err(proof_error)? != self.stamp
+        {
+            return Err(P::Changed);
+        }
+        budget.owner(&binding.owner, false).map_err(proof_error)?;
+        Ok(())
+    }
 }

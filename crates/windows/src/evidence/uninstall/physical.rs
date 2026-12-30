@@ -49,17 +49,17 @@ fn observed(
     }
     Some(stamp)
 }
-pub(super) struct Proof<'a> {
+pub(super) struct Proof {
     held: HeldTree,
     chain: Vec<HeldPath>,
     before_root: Stamp,
     before_file: Stamp,
-    file: &'a UninstallFileWitness,
+    file: UninstallFileWitness,
 }
-impl<'a> Proof<'a> {
+impl Proof {
     pub(super) fn open(
         arp: &UninstallArpBinding,
-        file: &'a UninstallFileWitness,
+        file: &UninstallFileWitness,
         owner: &UserSid,
         budget: &Budget<'_>,
     ) -> Option<Self> {
@@ -101,8 +101,22 @@ impl<'a> Proof<'a> {
             chain,
             before_root,
             before_file,
-            file,
+            file: file.clone(),
         })
+    }
+    /// A separate explicit B content qualification begins from the same
+    /// already held selected root/known file witness, not command text.
+    pub(super) fn standard_data(&self, owner: &UserSid, budget: &Budget<'_>) -> Option<HeldPath> {
+        let target = self.chain.last()?;
+        let parent = self
+            .chain
+            .get(self.chain.len().saturating_sub(2))
+            .filter(|_| self.chain.len() >= 2)
+            .or_else(|| self.held.root.last())?;
+        relative::standard_image(parent, target, self.before_file, owner, || budget.active())
+    }
+    pub(super) fn witness(&self) -> &UninstallFileWitness {
+        &self.file
     }
     pub(super) fn current(
         &self,

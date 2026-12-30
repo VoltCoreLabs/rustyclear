@@ -13,6 +13,7 @@ pub mod portable;
 pub mod quarantine;
 mod query_clipboard;
 pub mod security;
+pub mod standard_uninstall;
 mod storage_guard;
 #[cfg(windows)]
 mod token_sid;

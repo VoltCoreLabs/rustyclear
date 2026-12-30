@@ -16,7 +16,7 @@ pub(crate) use msi::selected_msi_snapshot;
 #[cfg(windows)]
 pub(crate) use registry::{
     ProofReadTally, SelectedAppPath, SelectedArp, SelectedReferenceError, open_selected_app_path,
-    open_selected_arp,
+    open_selected_arp, selected_own_arp_present,
 };
 #[cfg(windows)]
 mod sid;

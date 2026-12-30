@@ -1,11 +1,20 @@
 //! Explicit selected-provider preflight. There is deliberately no DB writer,
 //! operation, execution token or raw command serialization in this module.
 use super::*;
+mod standard;
 use rustyclear_domain::{
     EvidenceCoverageStatus, InstallationSource, MsiContext, Protection, UninstallArpBinding,
     UninstallFileWitness, UninstallProviderBinding, UninstallProviderKind, UninstallProviderNative,
     UninstallProviderObservation, UninstallProviderStatus, UninstallRootWitness, UserSid,
     service_file_scope_row, uninstall_witness_owner,
+};
+pub use standard::{
+    StandardActionConfirmation, StandardAttemptDraft, StandardDurableAttempt,
+    StandardUninstallReviewReport,
+};
+pub(crate) use standard::{
+    ensure_no_unresolved_standard, read_standard_attempt, reject_standard_operation,
+    reject_standard_plan,
 };
 
 #[derive(Clone)]

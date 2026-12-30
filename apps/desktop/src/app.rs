@@ -3,6 +3,7 @@ mod portable_flow;
 mod provider_flow;
 mod quarantine_flow;
 mod snapshot_flow;
+mod standard_flow;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -183,6 +184,10 @@ pub(super) enum Command {
     StartReview,
     RecheckReview,
     OpenProvider(u64, rustyclear_storage::UninstallPreflightTarget),
+    OpenStandard(crate::review::standard::StandardSelection),
+    StartStandard(u64, crate::review::standard::StandardSelection),
+    CloseStandard(u64),
+    CancelStandard(u64),
     StartProvider(u64, u64, rustyclear_storage::UninstallPreflightTarget),
     BackProvider(u64, u64),
     CancelProvider(u64, u64),
@@ -318,6 +323,11 @@ pub(super) struct Desktop {
     pub review_open_focus: FocusHandle,
     pub review_back_focus: FocusHandle,
     pub review_recheck_focus: FocusHandle,
+    pub standard: crate::review::standard::StandardView,
+    pub standard_open_focus: FocusHandle,
+    pub standard_back_focus: FocusHandle,
+    pub standard_start_focus: FocusHandle,
+    pub standard_cancel_focus: FocusHandle,
     pub provider_open_focus: FocusHandle,
     pub provider_back_focus: FocusHandle,
     pub provider_start_focus: FocusHandle,
@@ -611,6 +621,11 @@ impl Desktop {
             review_open_focus: cx.focus_handle().tab_index(17).tab_stop(true),
             review_back_focus: cx.focus_handle().tab_index(5).tab_stop(true),
             review_recheck_focus: cx.focus_handle().tab_index(6).tab_stop(true),
+            standard: crate::review::standard::StandardView::default(),
+            standard_open_focus: cx.focus_handle().tab_index(7).tab_stop(true),
+            standard_back_focus: cx.focus_handle().tab_index(5).tab_stop(true),
+            standard_start_focus: cx.focus_handle().tab_index(6).tab_stop(true),
+            standard_cancel_focus: cx.focus_handle().tab_index(6).tab_stop(true),
             provider_open_focus: cx.focus_handle().tab_index(8).tab_stop(true),
             provider_back_focus: cx.focus_handle().tab_index(5).tab_stop(true),
             provider_start_focus: cx.focus_handle().tab_index(6).tab_stop(true),
@@ -743,6 +758,7 @@ impl Desktop {
                 return true;
             };
             view.update(cx, |this, cx| {
+                this.standard.close();
                 this.snapshots.leave();
                 this.quarantine.leave();
                 this.packages.leave();
@@ -816,6 +832,7 @@ impl Desktop {
             .then(|| self.snapshot_route_target())
             .flatten();
         self.snapshots.leave();
+        self.standard.close();
         self.quarantine.leave();
         self.packages.leave();
         self.packages_search.update(cx, |input, cx| input.clear(cx));
@@ -1033,6 +1050,22 @@ impl Desktop {
         {
             return;
         }
+        if self.standard.visible()
+            && !matches!(
+                command,
+                Command::Open(_)
+                    | Command::SetTheme(_)
+                    | Command::SetSidebarPreference(_)
+                    | Command::ToggleSidebarCompact
+                    | Command::ToggleSidebarGroup(_)
+                    | Command::RetryShellSave
+                    | Command::StartStandard(_, _)
+                    | Command::CloseStandard(_)
+                    | Command::CancelStandard(_)
+            )
+        {
+            return;
+        }
         if self
             .review
             .active
@@ -1049,6 +1082,10 @@ impl Desktop {
                     | Command::BackProvider(_, _)
                     | Command::CancelProvider(_, _)
                     | Command::StartProvider(_, _, _)
+                    | Command::OpenStandard(_)
+                    | Command::StartStandard(_, _)
+                    | Command::CloseStandard(_)
+                    | Command::CancelStandard(_)
             )
         {
             return;
@@ -1253,6 +1290,12 @@ impl Desktop {
             }
             Command::StartReview => self.start_review(false, window, cx),
             Command::RecheckReview => self.start_review(true, window, cx),
+            Command::OpenStandard(selection) => self.open_standard(selection, window, cx),
+            Command::StartStandard(generation, selection) => {
+                self.start_standard(generation, selection, window, cx)
+            }
+            Command::CloseStandard(generation) => self.close_standard(generation, window, cx),
+            Command::CancelStandard(generation) => self.cancel_standard(generation, window, cx),
             Command::OpenProvider(sequence, target) => {
                 self.open_provider(sequence, target, window, cx)
             }
@@ -1830,6 +1873,7 @@ impl Desktop {
         if self.page != Page::Programs || self.inventory.busy() || self.loaded_scope.active {
             return;
         }
+        self.standard.close();
         self.review.close();
         self.program_menu = None;
         self.path_actions.cancel();
@@ -2492,7 +2536,8 @@ impl Desktop {
     }
 
     fn open_evidence(&mut self, sequence: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.evidence.active.is_some()
+        if self.standard.busy()
+            || self.evidence.active.is_some()
             || self
                 .review
                 .active
@@ -2674,6 +2719,7 @@ impl Desktop {
             self.evidence.invalidate();
         }
         self.validate_rule_target();
+        self.validate_standard_target();
     }
     fn propagate_evidence_invalidation(&mut self) {
         if self
@@ -3018,6 +3064,7 @@ impl Desktop {
                 self.evidence.accept_commit(*completion);
             }
             EvidenceStorageCompletion::Provider(completion) => self.accept_provider(*completion),
+            EvidenceStorageCompletion::Standard(completion) => self.accept_standard(*completion),
             EvidenceStorageCompletion::Snapshots(completion) => self.accept_snapshot(*completion),
             EvidenceStorageCompletion::Rule(completion) => {
                 self.rules.accept(*completion);
@@ -3492,7 +3539,8 @@ impl Desktop {
     }
 
     fn start_review(&mut self, recheck: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.loaded_scope.active
+        if self.standard.busy()
+            || self.loaded_scope.active
             || self.evidence.active.is_some()
             || self
                 .review
@@ -3518,6 +3566,7 @@ impl Desktop {
             cx.notify();
             return;
         }
+        self.standard.close();
         let Some(request) = self.review.begin(target, recheck) else {
             cx.notify();
             return;
@@ -3582,6 +3631,7 @@ impl Desktop {
     }
 
     fn close_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.standard.close();
         self.rules.leave();
         self.evidence.leave();
         self.review.close();

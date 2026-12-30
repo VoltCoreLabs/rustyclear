@@ -94,6 +94,7 @@ pub struct HistoryAuditPage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryDetail {
     pub entry: HistoryEntry,
+    pub standard_attempt: Option<rustyclear_domain::StandardAttemptRecord>,
     pub planned_steps: u32,
     pub recorded_steps: u32,
     pub audit_events: u32,
@@ -177,7 +178,9 @@ impl Store {
             Ok(context) => {
                 let steps = read::steps(&txn, &context, None, HISTORY_LIMIT)?;
                 let audit = read::audit(&txn, &context, None, HISTORY_LIMIT)?;
+                let standard_attempt = crate::review::read_standard_attempt(&txn, id)?;
                 Some(HistoryDetail {
+                    standard_attempt,
                     planned_steps: context.plan.steps().len() as u32,
                     recorded_steps: context.recorded_steps,
                     audit_events: context.audit_events,

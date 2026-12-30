@@ -204,3 +204,24 @@ impl Drop for OwnedHandle {
 pub(crate) fn review_owner() -> Result<rustyclear_domain::UserSid, HelperError> {
     token::current_identity().map(|identity| identity.user)
 }
+
+// Private actual current/owned returned child token comparison for the
+// standard provider primitive. No caller-supplied PID or token elevation.
+#[cfg(windows)]
+pub(crate) struct StandardIdentity(token::Identity);
+#[cfg(windows)]
+impl StandardIdentity {
+    pub(crate) fn current() -> Result<Self, HelperError> {
+        token::current_identity().map(Self)
+    }
+    pub(crate) fn owner(&self) -> &rustyclear_domain::UserSid {
+        &self.0.user
+    }
+    pub(crate) fn still_current(&self) -> bool {
+        token::current_identity().is_ok_and(|actual| actual == self.0)
+    }
+    pub(crate) fn matches_owned_child(&self, process: windows::Win32::Foundation::HANDLE) -> bool {
+        self.still_current()
+            && token::primary_for_process(process).is_ok_and(|actual| actual == self.0)
+    }
+}

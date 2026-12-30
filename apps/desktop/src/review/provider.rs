@@ -24,6 +24,9 @@ pub(crate) struct ProviderGraph {
     /// Prior shape-bound candidate object IDs only; Store independently
     /// re-qualifies all actual witnesses, competitors and current handles.
     pub files: Vec<ObjectId>,
+    // Prior exact renderable endpoint labels, kept only with this current
+    // graph. They are never authority and never drive a native path request.
+    endpoints: Vec<(ObjectId, String)>,
 }
 impl ProviderGraph {
     pub fn from_ready(session: &EvidenceSession, binding: &EvidenceBinding) -> Option<Self> {
@@ -70,16 +73,44 @@ impl ProviderGraph {
         {
             return None;
         }
-        let files=result.rows.iter().filter(|row|{
+        let eligible = result.rows.iter().filter(|row| {
             service_file_scope_row(root,row)&&selected_row(row,binding)
                 &&matches!(&row.candidate.object.location,ObjectLocation::File{identity:Some(_),owner_sid:Some(owner),..} if uninstall_witness_owner(&binding.target.scope,owner))
                 &&row.candidate.object.snapshot.logical_bytes.is_some()&&row.candidate.object.snapshot.allocated_bytes.is_some()
-        }).map(|row|row.candidate.object.id).collect();
+        });
+        let files = eligible
+            .clone()
+            .map(|row| row.candidate.object.id)
+            .collect();
+        let endpoints = eligible
+            .filter_map(|row| {
+                if !matches!(
+                    &binding.target.scope,
+                    rustyclear_domain::ApplicationScope::User(_)
+                ) || !matches!(
+                    &binding.target.identity,
+                    IdentityKey::Arp {
+                        hive: rustyclear_domain::RegistryHive::User(_),
+                        view: rustyclear_domain::RegistryView::Shared,
+                        ..
+                    }
+                ) {
+                    return None;
+                }
+                let ObjectLocation::File { path, .. } = &row.candidate.object.location else {
+                    return None;
+                };
+                let endpoint = String::from_utf16(path.as_wide()).ok()?;
+                rustyclear_domain::standard_review_label_safe(&endpoint, 4096)
+                    .then_some((row.candidate.object.id, endpoint))
+            })
+            .collect();
         Some(Self {
             binding: binding.clone(),
             id: result.id,
             file_scope: result.file_scope,
             files,
+            endpoints,
         })
     }
 }
@@ -120,7 +151,7 @@ impl ProviderFailure {
             }
         }
     }
-    fn from_storage(error: StorageError) -> Self {
+    pub(crate) fn from_storage(error: StorageError) -> Self {
         match error {
             StorageError::UninstallPreflightStale => Self::Stale,
             StorageError::UninstallPreflightOwnerUnavailable => Self::Owner,
@@ -190,6 +221,31 @@ impl ProviderView {
     }
     pub fn busy(&self) -> bool {
         self.pending.is_some()
+    }
+    pub fn standard_endpoint(&self) -> Option<(UninstallPreflightTarget, ObjectId, &str)> {
+        let ProviderPhase::Result(report) = &self.phase else {
+            return None;
+        };
+        let graph = self.graph.as_ref()?;
+        if self.busy()
+            || self.target != Some(report.target)
+            || report.status != UninstallProviderStatus::Observed
+            || report.target.kind != UninstallProviderKind::ArpStandard
+            || !report_consistent(report, Some(graph))
+        {
+            return None;
+        }
+        let Some(UninstallProviderObservation::Arp(arp)) = report.observation else {
+            return None;
+        };
+        if arp.command != UninstallCommandStatus::MatchedMetadata
+            || arp.arguments_present != Some(false)
+        {
+            return None;
+        }
+        let matched = arp.matched_object?;
+        let (_, endpoint) = graph.endpoints.iter().find(|(id, _)| *id == matched)?;
+        Some((report.target, matched, endpoint))
     }
     pub fn close(&mut self) {
         if let Some((_, cancel)) = &self.pending {
