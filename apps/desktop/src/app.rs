@@ -1,3 +1,4 @@
+mod disk_flow;
 mod packages_flow;
 mod portable_flow;
 mod provider_flow;
@@ -99,6 +100,7 @@ pub(super) enum Page {
     Services,
     Quarantine,
     Snapshots,
+    Disk,
     History,
     Settings,
 }
@@ -106,6 +108,14 @@ pub(super) enum Page {
 #[derive(Clone, Copy)]
 pub(super) enum Command {
     Open(Page),
+    OpenDisk(crate::snapshots::SnapshotAppKey),
+    DiskRefresh(u64),
+    DiskMove(u64, bool),
+    DiskAnalyze(u64, rustyclear_domain::EvidenceScanId),
+    DiskMode(u64, crate::disk_analysis::DiskViewMode),
+    DiskSort(u64, crate::disk_analysis::DiskSort),
+    DiskBack(u64),
+    DiskCancel(u64),
     ServiceConsent(u64),
     ServiceStart(u64),
     ServiceConfigConsent(u64, u32),
@@ -350,6 +360,17 @@ pub(super) struct Desktop {
     search_palette: Palette,
     inspector_overlay: bool,
     pub programs_focus: FocusHandle,
+    pub disk: crate::disk_analysis::DiskState,
+    pub disk_focus: FocusHandle,
+    pub disk_open_focus: FocusHandle,
+    pub disk_refresh_focus: FocusHandle,
+    pub disk_prev_focus: FocusHandle,
+    pub disk_next_focus: FocusHandle,
+    pub disk_list_focus: FocusHandle,
+    pub disk_analyze_focus: FocusHandle,
+    pub disk_back_focus: FocusHandle,
+    pub disk_mode_focus: [FocusHandle; 2],
+    pub disk_sort_focus: [FocusHandle; 2],
     pub snapshots: crate::snapshots::SnapshotState,
     pub snapshot_focus: FocusHandle,
     pub snapshot_open_focus: FocusHandle,
@@ -677,6 +698,21 @@ impl Desktop {
             inspector_overlay: window.viewport_size().width
                 < gpui::px(rustyclear_ui::theme::geometry::INSPECTOR_OVERLAY_THRESHOLD),
             programs_focus: cx.focus_handle().tab_index(-5).tab_stop(true),
+            disk: crate::disk_analysis::DiskState::default(),
+            disk_focus: cx.focus_handle().tab_index(-4).tab_stop(true),
+            disk_open_focus: cx.focus_handle().tab_index(19).tab_stop(true),
+            disk_refresh_focus: cx.focus_handle().tab_index(5).tab_stop(true),
+            disk_prev_focus: cx.focus_handle().tab_index(6).tab_stop(true),
+            disk_next_focus: cx.focus_handle().tab_index(7).tab_stop(true),
+            disk_list_focus: cx.focus_handle().tab_index(14).tab_stop(true),
+            disk_analyze_focus: cx.focus_handle().tab_index(8).tab_stop(true),
+            disk_back_focus: cx.focus_handle().tab_index(5).tab_stop(true),
+            disk_mode_focus: std::array::from_fn(|i| {
+                cx.focus_handle().tab_index(6 + i as isize).tab_stop(true)
+            }),
+            disk_sort_focus: std::array::from_fn(|i| {
+                cx.focus_handle().tab_index(8 + i as isize).tab_stop(true)
+            }),
             snapshots: crate::snapshots::SnapshotState::default(),
             snapshot_focus: cx.focus_handle().tab_index(-3).tab_stop(true),
             snapshot_open_focus: cx.focus_handle().tab_index(18).tab_stop(true),
@@ -808,6 +844,7 @@ impl Desktop {
             view.update(cx, |this, cx| {
                 this.services.leave();
                 this.standard.close();
+                this.disk.leave();
                 this.snapshots.leave();
                 this.quarantine.leave();
                 this.packages.leave();
@@ -877,9 +914,13 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let disk_target = (page == Page::Disk)
+            .then(|| self.disk_route_target())
+            .flatten();
         let snapshot_target = (page == Page::Snapshots)
             .then(|| self.snapshot_route_target())
             .flatten();
+        self.disk.leave();
         self.services.leave();
         self.services_search.update(cx, |input, cx| input.clear(cx));
         self.snapshots.leave();
@@ -906,7 +947,11 @@ impl Desktop {
         self.history_copy_focus.clear();
         self.storage.cancel_history();
         self.page = page;
-        if page == Page::Services {
+        if page == Page::Disk {
+            if let Some(job) = self.disk.enter(disk_target) {
+                self.queue_disk(job, window, cx);
+            }
+        } else if page == Page::Services {
             self.services.enter();
         } else if page == Page::Snapshots {
             if let Some(job) = self.snapshots.enter(snapshot_target) {
@@ -963,6 +1008,27 @@ impl Desktop {
                     | Command::PackagesFamilyReview(_, _)
                     | Command::PackagesFamilyToggle(_, _, _)
                     | Command::PackagesFamilyStart(_, _, _)
+            )
+        {
+            return;
+        }
+        if self.page == Page::Disk
+            && !matches!(
+                command,
+                Command::Open(_)
+                    | Command::SetTheme(_)
+                    | Command::SetSidebarPreference(_)
+                    | Command::ToggleSidebarCompact
+                    | Command::ToggleSidebarGroup(_)
+                    | Command::RetryShellSave
+                    | Command::Refresh
+                    | Command::DiskRefresh(_)
+                    | Command::DiskMove(_, _)
+                    | Command::DiskAnalyze(_, _)
+                    | Command::DiskMode(_, _)
+                    | Command::DiskSort(_, _)
+                    | Command::DiskBack(_)
+                    | Command::DiskCancel(_)
             )
         {
             return;
@@ -1214,6 +1280,60 @@ impl Desktop {
         }
         match command {
             Command::Open(page) => self.open_page(page, None, window, cx),
+            Command::OpenDisk(key) => {
+                if self.page == Page::Programs
+                    && self.disk_route_target().is_some_and(|app| app.key == key)
+                {
+                    self.open_page(Page::Disk, None, window, cx);
+                    window.focus(&self.disk_focus);
+                }
+            }
+            Command::DiskRefresh(generation) => {
+                if self.disk_current()
+                    && let Some(job) = self.disk.refresh(generation)
+                {
+                    window.focus(&self.disk_focus);
+                    self.queue_disk(job, window, cx);
+                }
+            }
+            Command::DiskMove(generation, next) => {
+                if self.disk_current()
+                    && let Some(job) = self.disk.move_page(generation, next)
+                {
+                    window.focus(&self.disk_focus);
+                    self.queue_disk(job, window, cx);
+                }
+            }
+            Command::DiskAnalyze(generation, id) => {
+                if self.disk_current()
+                    && window.is_window_active()
+                    && let Some(job) = self.disk.analyze(generation, id)
+                {
+                    window.focus(&self.disk_focus);
+                    self.queue_disk(job, window, cx);
+                }
+            }
+            Command::DiskMode(generation, mode) => {
+                if self.disk_current() {
+                    self.disk.set_mode(generation, mode);
+                }
+            }
+            Command::DiskSort(generation, sort) => {
+                if self.disk_current() {
+                    self.disk.set_sort(generation, sort);
+                }
+            }
+            Command::DiskBack(generation) => {
+                if self.disk_current() && self.disk.back(generation) {
+                    window.focus(&self.disk_list_focus);
+                }
+            }
+            Command::DiskCancel(generation) => {
+                if self.disk_current() {
+                    self.disk.cancel(generation);
+                    window.focus(&self.disk_focus);
+                }
+            }
             Command::ServiceConsent(generation) => self.service_consent(generation, window, cx),
             Command::ServiceStart(generation) => self.service_start(generation, window, cx),
             Command::ServiceConfigConsent(generation, index) => {
@@ -1318,6 +1438,13 @@ impl Desktop {
                         }
                     } else {
                         self.start_inventory(window, cx);
+                    }
+                } else if self.page == Page::Disk {
+                    if self.disk_current()
+                        && let Some(job) = self.disk.refresh(self.disk.generation())
+                    {
+                        window.focus(&self.disk_focus);
+                        self.queue_disk(job, window, cx);
                     }
                 } else if self.page == Page::Services {
                     self.service_consent(self.services.generation(), window, cx);
@@ -2087,8 +2214,8 @@ impl Desktop {
             {
                 window.focus(&self.sidebar_group_focus[applications]);
             } else if !self.sidebar_groups[system]
-                && self.page != Page::Services
-                && self.services_focus.is_focused(window)
+                && ((self.page != Page::Disk && self.disk_focus.is_focused(window))
+                    || (self.page != Page::Services && self.services_focus.is_focused(window)))
             {
                 window.focus(&self.sidebar_group_focus[system]);
             } else if !self.sidebar_groups[tools]
@@ -3163,6 +3290,7 @@ impl Desktop {
             EvidenceStorageCompletion::Provider(completion) => self.accept_provider(*completion),
             EvidenceStorageCompletion::Standard(completion) => self.accept_standard(*completion),
             EvidenceStorageCompletion::Snapshots(completion) => self.accept_snapshot(*completion),
+            EvidenceStorageCompletion::Disk(completion) => self.accept_disk(*completion),
             EvidenceStorageCompletion::Rule(completion) => {
                 self.rules.accept(*completion);
                 if self.rules.active.as_ref().is_some_and(|session| {
@@ -3686,6 +3814,9 @@ impl Desktop {
         self.validate_evidence_target();
         if self.page == Page::Snapshots {
             self.snapshot_current();
+        }
+        if self.page == Page::Disk {
+            self.disk_current();
         }
     }
 

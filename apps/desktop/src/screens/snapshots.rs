@@ -1,4 +1,4 @@
-mod projection;
+pub(super) mod projection;
 use super::{page_title, programs::visual_text};
 use crate::{
     app::{CloseDetails, Command, Desktop, ListNext, ListOpen, ListPrevious, Page},

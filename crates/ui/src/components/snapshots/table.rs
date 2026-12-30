@@ -17,7 +17,7 @@ use super::notice;
 
 const MARKER_WIDTH: f32 = 8.;
 
-pub(super) struct TableSpec {
+pub(in crate::components) struct TableSpec {
     pub horizontal_id: &'static str,
     pub list_id: &'static str,
     pub columns: &'static [(f32, &'static str)],
@@ -32,7 +32,7 @@ impl TableSpec {
     }
 }
 
-pub(super) fn virtual_table(
+pub(in crate::components) fn virtual_table(
     spec: &'static TableSpec,
     count: usize,
     scroll: UniformListScrollHandle,
@@ -124,28 +124,28 @@ fn header(spec: &TableSpec, palette: Palette) -> Div {
     )
 }
 
-pub(super) struct CellData {
+pub(in crate::components) struct CellData {
     pub value: SharedString,
     pub role: C,
     pub right: bool,
 }
 
 impl CellData {
-    pub(super) fn text(value: impl Into<SharedString>) -> Self {
+    pub(in crate::components) fn text(value: impl Into<SharedString>) -> Self {
         Self {
             value: value.into(),
             role: C::Text,
             right: false,
         }
     }
-    pub(super) fn role(value: impl Into<SharedString>, role: C) -> Self {
+    pub(in crate::components) fn role(value: impl Into<SharedString>, role: C) -> Self {
         Self {
             value: value.into(),
             role,
             right: false,
         }
     }
-    pub(super) fn number(value: usize) -> Self {
+    pub(in crate::components) fn number(value: usize) -> Self {
         Self {
             value: value.to_string().into(),
             role: C::Text,
@@ -155,13 +155,13 @@ impl CellData {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct RowState {
+pub(in crate::components) struct RowState {
     pub focused: bool,
     pub selected: bool,
     pub interactive: bool,
 }
 
-pub(super) fn selectable_row(
+pub(in crate::components) fn selectable_row(
     spec: &'static TableSpec,
     key: ElementId,
     index: usize,

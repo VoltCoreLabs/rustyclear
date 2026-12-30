@@ -1,6 +1,7 @@
 //! An evidence scan is an explicit, read-only OS observation with local metadata
 //! persistence, not an operation or a privilege authorization.
 use super::*;
+mod disk_match;
 mod msi;
 mod msi_registry;
 mod msi_service;
@@ -8,8 +9,9 @@ mod rules;
 mod snapshot_match;
 mod snapshots;
 pub use snapshots::{
-    SnapshotChoice, SnapshotCompareReport, SnapshotCompareRequest, SnapshotCoverage,
-    SnapshotHistoryCursor, SnapshotHistoryPage, SnapshotHistoryRequest,
+    DiskAnalysisReport, DiskAnalysisRequest, SnapshotChoice, SnapshotCompareReport,
+    SnapshotCompareRequest, SnapshotCoverage, SnapshotHistoryCursor, SnapshotHistoryPage,
+    SnapshotHistoryRequest,
 };
 mod uninstall;
 pub use rules::{
