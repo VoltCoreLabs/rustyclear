@@ -60,6 +60,12 @@ const PORTABLE: Item = Item::new(
     IconName::Portable,
     Some(Page::Portable),
 );
+const SERVICES: Item = Item::new(
+    "services",
+    "Службы",
+    IconName::Services,
+    Some(Page::Services),
+);
 const SNAPSHOTS: Item = Item::new(
     "snapshots",
     "Снимки",
@@ -95,7 +101,7 @@ const GROUPS: &[(SidebarGroup, &[Item])] = &[
         SidebarGroup::System,
         &[
             Item::new("startup", "Автозагрузка", IconName::Startup, None),
-            Item::new("services", "Службы", IconName::Services, None),
+            SERVICES,
             Item::new("tasks", "Задачи", IconName::Tasks, None),
             Item::new("drivers", "Драйверы", IconName::Drivers, None),
             Item::new(
@@ -147,6 +153,7 @@ pub(super) fn render(
             .child(active_row(PROGRAMS, desktop, palette, true, cx))
             .child(active_row(PACKAGES, desktop, palette, true, cx))
             .child(active_row(PORTABLE, desktop, palette, true, cx))
+            .child(active_row(SERVICES, desktop, palette, true, cx))
             .child(active_row(SNAPSHOTS, desktop, palette, true, cx))
             .child(active_row(QUARANTINE, desktop, palette, true, cx))
             .child(active_row(HISTORY, desktop, palette, true, cx))
@@ -238,6 +245,7 @@ fn active_row(
         Some(Page::Programs) => (Page::Programs, &desktop.programs_focus),
         Some(Page::Packages) => (Page::Packages, &desktop.packages_focus),
         Some(Page::Portable) => (Page::Portable, &desktop.portable_focus),
+        Some(Page::Services) => (Page::Services, &desktop.services_focus),
         Some(Page::Snapshots) => (Page::Snapshots, &desktop.snapshot_focus),
         Some(Page::Quarantine) => (Page::Quarantine, &desktop.quarantine_focus),
         Some(Page::History) => (Page::History, &desktop.history_focus),

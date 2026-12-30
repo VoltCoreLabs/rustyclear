@@ -2,6 +2,7 @@ mod packages_flow;
 mod portable_flow;
 mod provider_flow;
 mod quarantine_flow;
+mod services_flow;
 mod snapshot_flow;
 mod standard_flow;
 use std::time::{Duration, Instant};
@@ -95,6 +96,7 @@ pub(super) enum Page {
     Programs,
     Packages,
     Portable,
+    Services,
     Quarantine,
     Snapshots,
     History,
@@ -104,6 +106,13 @@ pub(super) enum Page {
 #[derive(Clone, Copy)]
 pub(super) enum Command {
     Open(Page),
+    ServiceConsent(u64),
+    ServiceStart(u64),
+    ServiceConfigConsent(u64, u32),
+    ServiceConfigStart(u64, u32),
+    ServiceFilter(u64, crate::services::ServiceFilter),
+    ServiceBack(u64),
+    ServiceCancel(u64),
     OpenSnapshots(crate::snapshots::SnapshotAppKey),
     SnapshotRefresh(u64),
     SnapshotMove(u64, bool),
@@ -370,6 +379,17 @@ pub(super) struct Desktop {
     pub quarantine_quota_focus: [FocusHandle; 5],
     pub quarantine_save_focus: FocusHandle,
     pub settings_quarantine_focus: FocusHandle,
+    pub services: crate::services::ServiceView,
+    pub services_search: Entity<SearchInput>,
+    _services_search: Subscription,
+    pub services_focus: FocusHandle,
+    pub services_consent_focus: FocusHandle,
+    pub services_start_focus: FocusHandle,
+    pub services_back_focus: FocusHandle,
+    pub services_cancel_focus: FocusHandle,
+    pub services_list_focus: FocusHandle,
+    pub services_config_focus: FocusHandle,
+    pub services_filter_focus: [FocusHandle; 7],
     pub packages: crate::packages::PackageState,
     pub packages_search: Entity<SearchInput>,
     _packages_search: Subscription,
@@ -518,6 +538,21 @@ impl Desktop {
             |this, _, event: &SearchChanged, _, cx| {
                 if this.page == Page::Packages {
                     this.packages.set_query(event.query.to_string());
+                    cx.notify();
+                }
+            },
+        );
+        let services_search = cx.new(|cx| {
+            let mut input = SearchInput::new(search_palette, cx);
+            input.set_clipboard_writes_enabled(false, cx);
+            input
+        });
+        let services_search_subscription = cx.subscribe_in(
+            &services_search,
+            window,
+            |this, _, event: &SearchChanged, _, cx| {
+                if this.page == Page::Services {
+                    this.services.set_query(event.query.to_string());
                     cx.notify();
                 }
             },
@@ -677,6 +712,19 @@ impl Desktop {
             }),
             quarantine_save_focus: cx.focus_handle().tab_index(16).tab_stop(true),
             settings_quarantine_focus: cx.focus_handle().tab_index(20).tab_stop(true),
+            services: crate::services::ServiceView::default(),
+            services_search,
+            _services_search: services_search_subscription,
+            services_focus: cx.focus_handle().tab_index(-4).tab_stop(true),
+            services_consent_focus: cx.focus_handle().tab_index(5).tab_stop(true),
+            services_start_focus: cx.focus_handle().tab_index(6).tab_stop(true),
+            services_back_focus: cx.focus_handle().tab_index(5).tab_stop(true),
+            services_cancel_focus: cx.focus_handle().tab_index(6).tab_stop(true),
+            services_list_focus: cx.focus_handle().tab_index(18).tab_stop(true),
+            services_config_focus: cx.focus_handle().tab_index(6).tab_stop(true),
+            services_filter_focus: std::array::from_fn(|i| {
+                cx.focus_handle().tab_index(8 + i as isize).tab_stop(true)
+            }),
             packages: crate::packages::PackageState::default(),
             packages_search,
             _packages_search: packages_search_subscription,
@@ -758,6 +806,7 @@ impl Desktop {
                 return true;
             };
             view.update(cx, |this, cx| {
+                this.services.leave();
                 this.standard.close();
                 this.snapshots.leave();
                 this.quarantine.leave();
@@ -831,6 +880,8 @@ impl Desktop {
         let snapshot_target = (page == Page::Snapshots)
             .then(|| self.snapshot_route_target())
             .flatten();
+        self.services.leave();
+        self.services_search.update(cx, |input, cx| input.clear(cx));
         self.snapshots.leave();
         self.standard.close();
         self.quarantine.leave();
@@ -855,7 +906,9 @@ impl Desktop {
         self.history_copy_focus.clear();
         self.storage.cancel_history();
         self.page = page;
-        if page == Page::Snapshots {
+        if page == Page::Services {
+            self.services.enter();
+        } else if page == Page::Snapshots {
             if let Some(job) = self.snapshots.enter(snapshot_target) {
                 self.queue_snapshot(job, window, cx);
             }
@@ -910,6 +963,27 @@ impl Desktop {
                     | Command::PackagesFamilyReview(_, _)
                     | Command::PackagesFamilyToggle(_, _, _)
                     | Command::PackagesFamilyStart(_, _, _)
+            )
+        {
+            return;
+        }
+        if self.page == Page::Services
+            && !matches!(
+                command,
+                Command::Open(_)
+                    | Command::SetTheme(_)
+                    | Command::SetSidebarPreference(_)
+                    | Command::ToggleSidebarCompact
+                    | Command::ToggleSidebarGroup(_)
+                    | Command::RetryShellSave
+                    | Command::Refresh
+                    | Command::ServiceConsent(_)
+                    | Command::ServiceStart(_)
+                    | Command::ServiceConfigConsent(_, _)
+                    | Command::ServiceConfigStart(_, _)
+                    | Command::ServiceFilter(_, _)
+                    | Command::ServiceBack(_)
+                    | Command::ServiceCancel(_)
             )
         {
             return;
@@ -1140,6 +1214,21 @@ impl Desktop {
         }
         match command {
             Command::Open(page) => self.open_page(page, None, window, cx),
+            Command::ServiceConsent(generation) => self.service_consent(generation, window, cx),
+            Command::ServiceStart(generation) => self.service_start(generation, window, cx),
+            Command::ServiceConfigConsent(generation, index) => {
+                self.service_config_consent(generation, index, window, cx)
+            }
+            Command::ServiceConfigStart(generation, index) => {
+                self.service_config_start(generation, index, window, cx)
+            }
+            Command::ServiceFilter(generation, filter) => {
+                if self.page == Page::Services {
+                    self.services.set_filter(generation, filter);
+                }
+            }
+            Command::ServiceBack(generation) => self.service_back(generation, window, cx),
+            Command::ServiceCancel(generation) => self.service_cancel(generation, window, cx),
             Command::OpenSnapshots(key) => {
                 if self.page == Page::Programs
                     && self
@@ -1230,6 +1319,8 @@ impl Desktop {
                     } else {
                         self.start_inventory(window, cx);
                     }
+                } else if self.page == Page::Services {
+                    self.service_consent(self.services.generation(), window, cx);
                 } else if self.page == Page::Snapshots {
                     if self.snapshot_current()
                         && let Some(job) = self.snapshots.refresh(self.snapshots.generation())
@@ -1987,6 +2078,7 @@ impl Desktop {
             // route is always visible; move hidden route focus to its header.
             let applications = SidebarGroup::Applications.index();
             let tools = SidebarGroup::Tools.index();
+            let system = SidebarGroup::System.index();
             if !self.sidebar_groups[applications]
                 && ((self.page != Page::Overview && self.overview_focus.is_focused(window))
                     || (self.page != Page::Programs && self.programs_focus.is_focused(window))
@@ -1994,6 +2086,11 @@ impl Desktop {
                     || (self.page != Page::Portable && self.portable_focus.is_focused(window)))
             {
                 window.focus(&self.sidebar_group_focus[applications]);
+            } else if !self.sidebar_groups[system]
+                && self.page != Page::Services
+                && self.services_focus.is_focused(window)
+            {
+                window.focus(&self.sidebar_group_focus[system]);
             } else if !self.sidebar_groups[tools]
                 && ((self.page != Page::History && self.history_focus.is_focused(window))
                     || (self.page != Page::Quarantine && self.quarantine_focus.is_focused(window))
@@ -4014,6 +4111,8 @@ impl Render for Desktop {
             self.search
                 .update(cx, |search, cx| search.set_palette(palette, cx));
             self.packages_search
+                .update(cx, |search, cx| search.set_palette(palette, cx));
+            self.services_search
                 .update(cx, |search, cx| search.set_palette(palette, cx));
         }
         views::render(self, window, cx)

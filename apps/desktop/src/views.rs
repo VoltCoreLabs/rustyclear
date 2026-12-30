@@ -34,6 +34,7 @@ pub(super) fn render(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
             Page::Programs => screens::programs(desktop, window, palette, cx),
             Page::Packages => screens::packages(desktop, palette, cx),
             Page::Portable => screens::portable(desktop, palette, cx),
+            Page::Services => screens::services(desktop, palette, cx),
             Page::Snapshots => screens::snapshots(desktop, window, palette, cx),
             Page::Quarantine => screens::quarantine(desktop, palette, cx),
             Page::History => screens::history(desktop, palette, cx),
@@ -94,6 +95,7 @@ pub(super) fn render(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                                     && desktop.page != Page::Programs
                                     && desktop.page != Page::Packages
                                     && desktop.page != Page::Portable
+                                    && desktop.page != Page::Services
                                     && desktop.page != Page::Snapshots
                                     && desktop.page != Page::Quarantine
                                     && (desktop.page != Page::History
@@ -111,6 +113,7 @@ pub(super) fn render(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                                     || desktop.page == Page::Programs
                                     || desktop.page == Page::Packages
                                     || desktop.page == Page::Portable
+                                    || desktop.page == Page::Services
                                     || desktop.page == Page::Snapshots
                                     || desktop.page == Page::Quarantine
                                     || (desktop.page == Page::History
