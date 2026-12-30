@@ -101,7 +101,12 @@ const GROUPS: &[(SidebarGroup, &[Item])] = &[
     (
         SidebarGroup::System,
         &[
-            Item::new("startup", "Автозагрузка", IconName::Startup, None),
+            Item::new(
+                "startup",
+                "Автозагрузка",
+                IconName::Startup,
+                Some(Page::Startup),
+            ),
             SERVICES,
             Item::new("tasks", "Задачи", IconName::Tasks, None),
             Item::new("drivers", "Драйверы", IconName::Drivers, None),
@@ -248,6 +253,7 @@ fn active_row(
         Some(Page::Packages) => (Page::Packages, &desktop.packages_focus),
         Some(Page::Portable) => (Page::Portable, &desktop.portable_focus),
         Some(Page::Disk) => (Page::Disk, &desktop.disk_focus),
+        Some(Page::Startup) => (Page::Startup, &desktop.startup_focus),
         Some(Page::Services) => (Page::Services, &desktop.services_focus),
         Some(Page::Snapshots) => (Page::Snapshots, &desktop.snapshot_focus),
         Some(Page::Quarantine) => (Page::Quarantine, &desktop.quarantine_focus),

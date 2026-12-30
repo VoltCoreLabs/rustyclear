@@ -25,6 +25,7 @@ pub mod quarantine;
 pub mod search;
 pub mod services;
 pub mod snapshots;
+pub mod startup;
 pub use snapshots::{export as snapshot_export, manual as manual_snapshot};
 
 pub use history_detail::{

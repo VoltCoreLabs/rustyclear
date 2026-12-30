@@ -11,4 +11,5 @@ pub use quarantine_copy::{QuarantineCopySession, prepare_quarantine_copy, review
 pub mod review;
 pub mod security;
 pub mod services;
+pub mod startup;
 pub mod uninstall;
