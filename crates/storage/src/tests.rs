@@ -6654,7 +6654,10 @@ fn standard_provider_intents_are_single_attempt_durable_and_uncertain_after_laun
     let reopened_manifest = db
         .quarantine_detail(manifest.id)
         .expect("preserved copy manifest");
-    assert_eq!(reopened_manifest.entry.record.receipt, prior_receipt);
+    assert!(
+        reopened_manifest.entry.record.receipt == prior_receipt,
+        "previous verified receipt remains exactly equal after migration"
+    );
     assert_eq!(
         reopened_manifest.entry.copy_disposition,
         Some(QuarantineCopyDisposition::Verified)
