@@ -9,9 +9,9 @@ mod rules;
 mod snapshot_match;
 mod snapshots;
 pub use snapshots::{
-    DiskAnalysisReport, DiskAnalysisRequest, SnapshotChoice, SnapshotCompareReport,
-    SnapshotCompareRequest, SnapshotCoverage, SnapshotHistoryCursor, SnapshotHistoryPage,
-    SnapshotHistoryRequest,
+    DiskAnalysisReport, DiskAnalysisRequest, PreparedSnapshotExport, SnapshotChoice,
+    SnapshotCompareReport, SnapshotCompareRequest, SnapshotCoverage, SnapshotExportRequest,
+    SnapshotHistoryCursor, SnapshotHistoryPage, SnapshotHistoryRequest, project_snapshot_export,
 };
 mod uninstall;
 pub use rules::{

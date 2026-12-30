@@ -127,6 +127,10 @@ pub(super) fn render(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) 
                             .child(content),
                     ),
             )
+            .when(
+                desktop.snapshot_export.writing() || desktop.snapshot_export.receipt.is_some(),
+                |this| this.child(screens::snapshot_export_status(desktop, palette, cx)),
+            )
             .child(status_bar(desktop, palette))
             .when(desktop.program_menu.is_some(), |this| {
                 this.child(menu_overlay(desktop, window, palette, cx))

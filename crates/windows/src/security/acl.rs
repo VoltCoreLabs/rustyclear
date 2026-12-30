@@ -366,6 +366,22 @@ pub(crate) fn check_quarantine_confidential(
     .map(|_| ())
 }
 
+/// Only the exact newly created redacted export output. Same strict actual
+/// current-owner protected confidential DACL observation; no ACL repair.
+pub(crate) fn check_report_confidential(
+    handle: HANDLE,
+    expected_owner: &UserSid,
+) -> Result<(), FileSecurityError> {
+    check_with_descriptor_policy(
+        handle,
+        |sid| sid == expected_owner,
+        |sid| trusted_writer(sid, expected_owner),
+        false,
+        DaclPolicy::ProtectedConfidential,
+    )
+    .map(|_| ())
+}
+
 /// Test-only, private application-hive fixture files created by Windows under
 /// the explicitly protected inheritable fixture directory. Observe the actual
 /// owner/DACL and reject every unrelated grant; the OS-created child need not

@@ -27,6 +27,7 @@ use crate::{
         provider::{ProviderCompletion, ProviderFailure, ProviderJob, ProviderStamp},
         standard::{StandardCompletion, StandardJob, StandardStamp},
     },
+    snapshot_export::{ExportCompletion, ExportJob, ExportStamp},
     snapshots::{SnapshotCompletion, SnapshotJob, SnapshotStamp},
 };
 use rustyclear_domain::ThemePreference;
@@ -42,6 +43,7 @@ pub(crate) enum EvidenceStorageJob {
     Provider(Box<ProviderJob>),
     Standard(Box<StandardJob>),
     Snapshots(Box<SnapshotJob>),
+    Export(Box<ExportJob>),
     Disk(Box<DiskJob>),
 }
 #[derive(Clone, Copy)]
@@ -52,6 +54,7 @@ enum EvidenceStorageKind {
     Provider(ProviderStamp),
     Standard(StandardStamp),
     Snapshots(SnapshotStamp),
+    Export(ExportStamp),
     Disk(DiskStamp),
 }
 pub(crate) enum EvidenceStorageCompletion {
@@ -61,6 +64,7 @@ pub(crate) enum EvidenceStorageCompletion {
     Provider(Box<ProviderCompletion>),
     Standard(Box<StandardCompletion>),
     Snapshots(Box<SnapshotCompletion>),
+    Export(Box<ExportCompletion>),
     Disk(Box<DiskCompletion>),
 }
 impl EvidenceStorageJob {
@@ -72,6 +76,7 @@ impl EvidenceStorageJob {
             Self::Provider(job) => EvidenceStorageKind::Provider(job.stamp),
             Self::Standard(job) => EvidenceStorageKind::Standard(job.stamp),
             Self::Snapshots(job) => EvidenceStorageKind::Snapshots(job.stamp),
+            Self::Export(job) => EvidenceStorageKind::Export(job.stamp),
             Self::Disk(job) => EvidenceStorageKind::Disk(job.stamp),
         }
     }
@@ -122,12 +127,13 @@ impl EvidenceStorageJob {
             Self::Provider(job) => EvidenceStorageCompletion::Provider(Box::new(job.run(opened))),
             Self::Standard(job) => EvidenceStorageCompletion::Standard(Box::new(job.run(opened))),
             Self::Snapshots(job) => EvidenceStorageCompletion::Snapshots(Box::new(job.run(opened))),
+            Self::Export(job) => EvidenceStorageCompletion::Export(Box::new(job.run(opened))),
             Self::Disk(job) => EvidenceStorageCompletion::Disk(Box::new(job.run(opened))),
         }
     }
 }
 impl EvidenceStorageKind {
-    fn failed(self) -> EvidenceStorageCompletion {
+    fn failed(self, submitted: bool) -> EvidenceStorageCompletion {
         match self {
             Self::Prepare(generation) => {
                 EvidenceStorageCompletion::Prepare(Box::new(EvidencePrepareCompletion {
@@ -141,6 +147,9 @@ impl EvidenceStorageKind {
                     result: Err(EvidenceFailure::new(EvidencePhase::Error, WORKER_ERROR)),
                 }))
             }
+            Self::Export(stamp) => EvidenceStorageCompletion::Export(Box::new(
+                ExportCompletion::failed(stamp, submitted),
+            )),
             Self::Disk(stamp) => {
                 EvidenceStorageCompletion::Disk(Box::new(DiskCompletion::failed(stamp)))
             }
@@ -570,7 +579,7 @@ impl StorageState {
         // A selected scan admits exactly one prepare or commit stage. Do not
         // silently replace a waiting local persistence command.
         if self.evidence_queued.is_some() || matches!(self.in_flight, Some(InFlight::Evidence(_))) {
-            self.evidence_result = Some(job.kind().failed());
+            self.evidence_result = Some(job.kind().failed(false));
             return;
         }
         self.evidence_queued = Some(Box::new(job));
@@ -638,7 +647,7 @@ impl StorageState {
             }
             Err(TryRecvError::Empty) => false,
             Err(TryRecvError::Disconnected) => {
-                self.fail_worker();
+                self.fail_worker(true);
                 true
             }
         }
@@ -750,7 +759,7 @@ impl StorageState {
             match Worker::start() {
                 Ok(worker) => self.worker = Some(worker),
                 Err(_) => {
-                    self.fail_worker();
+                    self.fail_worker(false);
                     return;
                 }
             }
@@ -760,11 +769,11 @@ impl StorageState {
             .as_ref()
             .is_none_or(|worker| worker.request.try_send(next).is_err())
         {
-            self.fail_worker();
+            self.fail_worker(false);
         }
     }
 
-    fn fail_worker(&mut self) {
+    fn fail_worker(&mut self, submitted: bool) {
         self.worker = None;
         let in_flight = self.in_flight.take();
         let pending_inventory = match in_flight {
@@ -808,13 +817,13 @@ impl StorageState {
         let pending_evidence = self
             .evidence_queued
             .take()
-            .map(|request| request.kind())
+            .map(|request| (request.kind(), false))
             .or(match in_flight {
-                Some(InFlight::Evidence(kind)) => Some(kind),
+                Some(InFlight::Evidence(kind)) => Some((kind, submitted)),
                 _ => None,
             });
-        if let Some(kind) = pending_evidence {
-            self.evidence_result = Some(kind.failed());
+        if let Some((kind, submitted)) = pending_evidence {
+            self.evidence_result = Some(kind.failed(submitted));
         }
         let pending_packages =
             self.packages_queued

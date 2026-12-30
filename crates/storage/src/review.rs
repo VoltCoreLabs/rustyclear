@@ -4,14 +4,15 @@ mod evidence_scan;
 mod seal;
 pub use evidence_scan::{
     DiskAnalysisReport, DiskAnalysisRequest, EvidencePrepareRequest, EvidenceScanAnchor,
-    EvidenceScanHeader, EvidenceScanPage, RuleActivationRequest, RuleAuthorRequest, RuleCatalog,
-    RuleChange, RuleChangeKind, RuleDetail, RuleDraft, RuleSaveMode, RuleSummary, SnapshotChoice,
-    SnapshotCompareReport, SnapshotCompareRequest, SnapshotCoverage, SnapshotHistoryCursor,
-    SnapshotHistoryPage, SnapshotHistoryRequest, StandardActionConfirmation, StandardAttemptDraft,
+    EvidenceScanHeader, EvidenceScanPage, PreparedSnapshotExport, RuleActivationRequest,
+    RuleAuthorRequest, RuleCatalog, RuleChange, RuleChangeKind, RuleDetail, RuleDraft,
+    RuleSaveMode, RuleSummary, SnapshotChoice, SnapshotCompareReport, SnapshotCompareRequest,
+    SnapshotCoverage, SnapshotExportRequest, SnapshotHistoryCursor, SnapshotHistoryPage,
+    SnapshotHistoryRequest, StandardActionConfirmation, StandardAttemptDraft,
     StandardDurableAttempt, StandardUninstallReviewReport, UninstallPreflightAnchor,
     UninstallPreflightReport, UninstallPreflightTarget, UninstallProviderRequest,
     UninstallProviderRequestScope, evidence_app_paths_key, evidence_path_contains,
-    evidence_same_declared_path,
+    evidence_same_declared_path, project_snapshot_export,
 };
 pub(crate) use evidence_scan::{
     ensure_no_unresolved_standard, read_standard_attempt, reject_standard_operation,

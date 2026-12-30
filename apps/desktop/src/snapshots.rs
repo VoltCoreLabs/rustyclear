@@ -258,7 +258,7 @@ pub(crate) struct SnapshotState {
     pub candidate: Option<SnapshotChoice>,
     pub a: Option<SnapshotChoice>,
     pub b: Option<SnapshotChoice>,
-    pub report: Option<Box<SnapshotCompareReport>>,
+    pub report: Option<Arc<SnapshotCompareReport>>,
     pub inspected: Option<usize>,
     pub focused_diff: Option<usize>,
     pub filter: SnapshotFilter,
@@ -547,7 +547,7 @@ impl SnapshotState {
                     && self.b == Some(report.b) =>
             {
                 self.clear_report();
-                self.report = Some(report);
+                self.report = Some(Arc::from(report));
                 self.rebuild();
             }
             Err(error) => {

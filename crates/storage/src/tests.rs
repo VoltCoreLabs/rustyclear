@@ -6487,7 +6487,8 @@ fn historical_own_snapshots_compare_actual_recorded_rows_and_keyset() {
     use crate::{
         DiskAnalysisRequest, DryRunRequest, EvidencePrepareRequest, InventoryCoverage,
         InventoryCoverageStatus, InventoryObservationToken, InventorySource, PlanVersion,
-        SnapshotChoice, SnapshotCompareRequest, SnapshotHistoryRequest, codec::encode,
+        SnapshotChoice, SnapshotCompareRequest, SnapshotExportRequest, SnapshotHistoryRequest,
+        codec::encode, project_snapshot_export,
     };
     use rusqlite::params;
     use rustyclear_domain::*;
@@ -6899,6 +6900,99 @@ fn historical_own_snapshots_compare_actual_recorded_rows_and_keyset() {
     assert!(
         db.snapshot()
             .expect("no operation created by saved analysis")
+            .history
+            .is_empty()
+    );
+
+    // F12 exports only the actual acknowledged, complete redacted A/B report.
+    // The local Store rederives it after reopen; no native output writer is run.
+    let export_request = SnapshotExportRequest {
+        comparison: pair,
+        generation: 7,
+    };
+    let expected = project_snapshot_export(&report).expect("closed redacted projection");
+    let packet = db
+        .prepare_snapshot_export_for_test(&export_request, &expected, &owner, &cancel)
+        .expect("same actual saved pair rederived");
+    assert!(packet.document() == &expected);
+    let json = encode_snapshot_export(packet.document()).expect("bounded JSON");
+    assert_eq!(packet.byte_count() as usize, json.len());
+    let text = std::str::from_utf8(&json).expect("actual UTF-8 output");
+    for private in [
+        "SnapshotFixture",
+        "SnapshotValue",
+        "S-1-5-21-99",
+        "fixture.bin",
+        "application_id",
+        "object_id",
+        "file_id",
+        "sha256",
+        "registry_key_name",
+        "\\Users\\Fixture",
+    ] {
+        assert!(!text.contains(private), "redacted field escaped: {private}");
+    }
+    let value: serde_json::Value = serde_json::from_slice(&json).expect("actual JSON format");
+    assert_eq!(value["schema_version"], 1);
+    assert_eq!(
+        value["entries"]
+            .as_array()
+            .expect("whole actual report")
+            .len(),
+        4
+    );
+    let file = value["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .find(|row| row["a"]["kind"] == "file")
+        .expect("actual file row");
+    assert_eq!(file["a"]["logical_bytes"], "10");
+    assert_eq!(file["b"]["logical_bytes"], "20");
+    db.verify_snapshot_export_for_test(&packet, &export_request, &owner, &cancel)
+        .expect("actual selected historical binding");
+    assert!(matches!(
+        db.verify_snapshot_export_for_test(
+            &packet,
+            &SnapshotExportRequest {
+                generation: 8,
+                ..export_request
+            },
+            &owner,
+            &cancel
+        ),
+        Err(StorageError::SnapshotChanged)
+    ));
+    assert!(matches!(
+        db.verify_snapshot_export_for_test(&packet, &export_request, &foreign, &cancel),
+        Err(StorageError::SnapshotOwnerUnavailable)
+    ));
+    assert!(matches!(
+        db.verify_snapshot_export_for_test(
+            &packet,
+            &export_request,
+            &owner,
+            &AtomicBool::new(true)
+        ),
+        Err(StorageError::SnapshotCancelled)
+    ));
+    let mut changed_side = expected.side_a().clone();
+    changed_side.observed_at = time(999);
+    let changed = SnapshotExportDocument::new(
+        changed_side,
+        expected.side_b().clone(),
+        expected.file_comparability(),
+        expected.counts(),
+        &report.entries,
+    )
+    .expect("different otherwise-valid preview");
+    assert!(matches!(
+        db.prepare_snapshot_export_for_test(&export_request, &changed, &owner, &cancel),
+        Err(StorageError::SnapshotChanged)
+    ));
+    assert!(
+        db.snapshot()
+            .expect("redacted preparation creates no operation")
             .history
             .is_empty()
     );

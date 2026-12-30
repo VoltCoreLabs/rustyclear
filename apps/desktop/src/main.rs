@@ -19,6 +19,7 @@ mod review;
 mod screens;
 mod services;
 mod shell;
+mod snapshot_export;
 mod snapshots;
 mod storage_worker;
 mod views;

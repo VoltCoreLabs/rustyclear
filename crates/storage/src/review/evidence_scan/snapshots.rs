@@ -4,9 +4,11 @@ use super::*;
 use rustyclear_domain::{
     DiskAnalysis, DiskAnalysisUnavailable, DiskObservation, DiskRowCounts, DomainError, ObjectRef,
     SnapshotCapturedOrigin, SnapshotDiffCounts, SnapshotDiffDisposition, SnapshotDiffEntry,
-    SnapshotFileComparability, SnapshotIncompatibility, SnapshotLocationLabel,
-    SnapshotObservedPrimary, SnapshotOwnerMetadata, SnapshotRecordedMeta, SnapshotRecordedRow,
-    SnapshotValueLabel, UserSid, snapshot_label_safe, snapshot_literal_file_path_valid,
+    SnapshotExportDocument, SnapshotExportEncodingError, SnapshotExportSide,
+    SnapshotExportWriteResult, SnapshotExportWriteStatus, SnapshotFileComparability,
+    SnapshotIncompatibility, SnapshotLocationLabel, SnapshotObservedPrimary, SnapshotOwnerMetadata,
+    SnapshotRecordedMeta, SnapshotRecordedRow, SnapshotValueLabel, UserSid, encode_snapshot_export,
+    snapshot_label_safe, snapshot_literal_file_path_valid,
 };
 
 const HISTORY_LIMIT: usize = 100;
@@ -143,6 +145,87 @@ impl DiskAnalysisReport {
         }
         Ok(())
     }
+}
+/// Binds the acknowledged comparison generation, not a workflow callback or
+/// arbitrary payload. The Store rederives this report before preparation.
+#[derive(Clone, Copy)]
+pub struct SnapshotExportRequest {
+    pub comparison: SnapshotCompareRequest,
+    pub generation: u64,
+}
+/// One-use, non-Clone local export packet. No native handle, raw historical
+/// labels/IDs in the document, or generic filesystem-writing authority.
+pub struct PreparedSnapshotExport {
+    request: SnapshotExportRequest,
+    owner: UserSid,
+    document: SnapshotExportDocument,
+    bytes: u32,
+    expires_at: Instant,
+}
+impl PreparedSnapshotExport {
+    pub fn document(&self) -> &SnapshotExportDocument {
+        &self.document
+    }
+    pub const fn byte_count(&self) -> u32 {
+        self.bytes
+    }
+    pub fn is_current(&self) -> bool {
+        Instant::now() < self.expires_at
+    }
+}
+fn export_side(
+    choice: SnapshotChoice,
+    coverage: &SnapshotCoverage,
+) -> Result<SnapshotExportSide, StorageError> {
+    Ok(SnapshotExportSide {
+        observed_at: choice.observed_at,
+        started_at: choice.started_at,
+        finished_at: choice.finished_at,
+        row_count: choice.row_count,
+        primary: choice.primary.into(),
+        mode: choice.mode.ok_or(StorageError::SnapshotIncompatible(
+            SnapshotIncompatibility::LegacyProvenance,
+        ))?,
+        file_scope: choice.file_scope.ok_or(StorageError::SnapshotIncompatible(
+            SnapshotIncompatibility::LegacyProvenance,
+        ))?,
+        sources: coverage.sources.clone(),
+        origins: coverage.origins.clone(),
+        file_origins: coverage.file_origins.clone(),
+    })
+}
+/// Pure redacted projection of the acknowledged whole report, independent of
+/// the current visual filter. Never serializes the original full UI DTO.
+pub fn project_snapshot_export(
+    report: &SnapshotCompareReport,
+) -> Result<SnapshotExportDocument, StorageError> {
+    if report.a.id == report.b.id || report.a.application_id != report.b.application_id {
+        return Err(StorageError::SnapshotChanged);
+    }
+    SnapshotExportDocument::new(
+        export_side(report.a, &report.a_coverage)?,
+        export_side(report.b, &report.b_coverage)?,
+        report.file_comparability,
+        report.counts,
+        &report.entries,
+    )
+    .map_err(|_| StorageError::CorruptDatabase)
+}
+fn export_byte_count(doc: &SnapshotExportDocument) -> Result<u32, StorageError> {
+    let encoded = encode_snapshot_export(doc).map_err(|error| match error {
+        SnapshotExportEncodingError::InvalidDocument => StorageError::CorruptDatabase,
+        SnapshotExportEncodingError::Limit => StorageError::SnapshotLimit,
+        SnapshotExportEncodingError::Unavailable => {
+            StorageError::InvalidRecord("snapshot export encoding")
+        }
+    })?;
+    u32::try_from(encoded.len()).map_err(|_| StorageError::SnapshotLimit)
+}
+fn same_export_request(a: &SnapshotExportRequest, b: &SnapshotExportRequest) -> bool {
+    a.generation == b.generation
+        && a.comparison.application_id == b.comparison.application_id
+        && a.comparison.a == b.comparison.a
+        && a.comparison.b == b.comparison.b
 }
 /// Compact private matching material; raw physical IDs and SIDs never reach UI.
 pub(super) struct SnapshotRowWitness {
@@ -1143,6 +1226,86 @@ fn analyze_disk(
     budget.check()?;
     Ok(report)
 }
+const EXPORT_WINDOW: Duration = Duration::from_secs(300);
+fn prepare_export(
+    connection: &Connection,
+    request: &SnapshotExportRequest,
+    expected: &SnapshotExportDocument,
+    owner: &UserSid,
+    expires_at: Instant,
+    budget: &Budget<'_>,
+) -> Result<PreparedSnapshotExport, StorageError> {
+    budget.check()?;
+    // Same exact F11 immutable read/validation, not a new scan or current
+    // existence claim. The typed redacted equality is against what was
+    // acknowledged before export, never generic caller-supplied bytes.
+    let actual = compare(connection, &request.comparison, owner, budget)?;
+    let document = project_snapshot_export(&actual)?;
+    if &document != expected || Instant::now() >= expires_at {
+        return Err(StorageError::SnapshotChanged);
+    }
+    budget.check()?;
+    let bytes = export_byte_count(&document)?;
+    budget.check()?;
+    Ok(PreparedSnapshotExport {
+        request: *request,
+        owner: owner.clone(),
+        document,
+        bytes,
+        expires_at,
+    })
+}
+fn verify_export_binding(
+    connection: &Connection,
+    packet: &PreparedSnapshotExport,
+    request: &SnapshotExportRequest,
+    owner: &UserSid,
+    budget: &Budget<'_>,
+) -> Result<(), StorageError> {
+    budget.check()?;
+    if &packet.owner != owner {
+        return Err(StorageError::SnapshotOwnerUnavailable);
+    }
+    if !packet.is_current() || !same_export_request(&packet.request, request) {
+        return Err(StorageError::SnapshotChanged);
+    }
+    let comparison = &request.comparison;
+    selected_own_app(connection, comparison.application_id, owner)?;
+    if comparison.a.id == comparison.b.id
+        || comparison.a.application_id != comparison.application_id
+        || comparison.b.application_id != comparison.application_id
+    {
+        return Err(StorageError::SnapshotChanged);
+    }
+    // Immutable saved graph already rederived at prepare; no third full graph
+    // materialization. Check exact selected persisted choices, seals and scope.
+    let a = read_choice(
+        connection,
+        comparison.application_id,
+        comparison.a.id,
+        owner,
+    )?
+    .ok_or(StorageError::SnapshotScopeUnavailable)?;
+    budget.check()?;
+    let b = read_choice(
+        connection,
+        comparison.application_id,
+        comparison.b.id,
+        owner,
+    )?
+    .ok_or(StorageError::SnapshotScopeUnavailable)?;
+    if a.choice != comparison.a
+        || b.choice != comparison.b
+        || a.identity != b.identity
+        || a.choice.mode.is_none()
+        || a.choice.file_scope.is_none()
+        || a.choice.mode != b.choice.mode
+        || a.choice.file_scope != b.choice.file_scope
+    {
+        return Err(StorageError::SnapshotChanged);
+    }
+    budget.check()
+}
 impl Store {
     pub fn snapshot_history(
         &self,
@@ -1215,6 +1378,122 @@ impl Store {
         sql("saved_disk_fixture_end", txn.commit())?;
         budget.check()?;
         Ok(report)
+    }
+    pub fn prepare_snapshot_export(
+        &self,
+        request: &SnapshotExportRequest,
+        expected: &SnapshotExportDocument,
+        cancel: &AtomicBool,
+    ) -> Result<PreparedSnapshotExport, StorageError> {
+        let expires_at = Instant::now()
+            .checked_add(EXPORT_WINDOW)
+            .ok_or(StorageError::SnapshotLimit)?;
+        let budget = Budget::new(cancel)?;
+        let owner = current_owner()?;
+        let txn = sql(
+            "snapshot_export_prepare_begin",
+            self.connection.unchecked_transaction(),
+        )?;
+        let packet = prepare_export(&txn, request, expected, &owner, expires_at, &budget)?;
+        sql("snapshot_export_prepare_end", txn.commit())?;
+        budget.check()?;
+        if current_owner()? != owner {
+            return Err(StorageError::SnapshotOwnerUnavailable);
+        }
+        budget.check()?;
+        if !packet.is_current() {
+            return Err(StorageError::SnapshotChanged);
+        }
+        Ok(packet)
+    }
+    /// A separately confirmed exact chosen destination, after preview. Packet
+    /// is consumed even when a check fails; there is no replay constructor or
+    /// SQLite transaction held across the dedicated native writer.
+    pub fn save_snapshot_export(
+        &self,
+        packet: PreparedSnapshotExport,
+        request: &SnapshotExportRequest,
+        target: rustyclear_windows::snapshot_export::SnapshotExportTarget,
+        expected_destination: &str,
+        cancel: &AtomicBool,
+    ) -> Result<SnapshotExportWriteResult, StorageError> {
+        let budget = Budget::new(cancel)?;
+        if !snapshot_label_safe(expected_destination)
+            || target.display_path() != expected_destination
+            || !packet.is_current()
+            || !same_export_request(&packet.request, request)
+        {
+            return Err(StorageError::SnapshotChanged);
+        }
+        let owner = current_owner()?;
+        let txn = sql(
+            "snapshot_export_save_binding_begin",
+            self.connection.unchecked_transaction(),
+        )?;
+        verify_export_binding(&txn, &packet, request, &owner, &budget)?;
+        sql("snapshot_export_save_binding_end", txn.commit())?;
+        budget.check()?;
+        if current_owner()? != owner {
+            return Err(StorageError::SnapshotOwnerUnavailable);
+        }
+        budget.check()?;
+        if !packet.is_current() {
+            return Err(StorageError::SnapshotChanged);
+        }
+        let mut result = rustyclear_windows::snapshot_export::write_snapshot_export(
+            &packet.document,
+            target,
+            &owner,
+            budget.end.min(packet.expires_at),
+            cancel,
+        );
+        // After possible file creation do not transform a late/malformed
+        // response into a pre-create refusal or suggest a safe retry.
+        if result.validate(packet.bytes).is_err() {
+            result = SnapshotExportWriteResult {
+                status: SnapshotExportWriteStatus::OutcomeUnknown,
+                bytes_written: 0,
+            };
+        }
+        Ok(result)
+    }
+    #[cfg(test)]
+    pub(crate) fn prepare_snapshot_export_for_test(
+        &self,
+        request: &SnapshotExportRequest,
+        expected: &SnapshotExportDocument,
+        owner: &UserSid,
+        cancel: &AtomicBool,
+    ) -> Result<PreparedSnapshotExport, StorageError> {
+        let expires_at = Instant::now()
+            .checked_add(EXPORT_WINDOW)
+            .ok_or(StorageError::SnapshotLimit)?;
+        let budget = Budget::new(cancel)?;
+        let txn = sql(
+            "snapshot_export_fixture_prepare_begin",
+            self.connection.unchecked_transaction(),
+        )?;
+        let packet = prepare_export(&txn, request, expected, owner, expires_at, &budget)?;
+        sql("snapshot_export_fixture_prepare_end", txn.commit())?;
+        budget.check()?;
+        Ok(packet)
+    }
+    #[cfg(test)]
+    pub(crate) fn verify_snapshot_export_for_test(
+        &self,
+        packet: &PreparedSnapshotExport,
+        request: &SnapshotExportRequest,
+        owner: &UserSid,
+        cancel: &AtomicBool,
+    ) -> Result<(), StorageError> {
+        let budget = Budget::new(cancel)?;
+        let txn = sql(
+            "snapshot_export_fixture_binding_begin",
+            self.connection.unchecked_transaction(),
+        )?;
+        verify_export_binding(&txn, packet, request, owner, &budget)?;
+        sql("snapshot_export_fixture_binding_end", txn.commit())?;
+        budget.check()
     }
     #[cfg(test)]
     pub(crate) fn snapshot_history_for_test(

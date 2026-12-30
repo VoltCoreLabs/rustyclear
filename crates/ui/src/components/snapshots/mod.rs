@@ -3,6 +3,7 @@
 
 mod chooser;
 mod diff;
+pub mod export;
 pub(super) mod table;
 
 pub use chooser::{

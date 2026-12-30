@@ -1,3 +1,4 @@
+mod export;
 pub(super) mod projection;
 use super::{page_title, programs::visual_text};
 use crate::{
@@ -5,6 +6,7 @@ use crate::{
     snapshots::{SnapshotFilter, SnapshotSide},
     views::control,
 };
+pub(crate) use export::snapshot_export_status;
 use gpui::{Context, Div, FocusHandle, SharedString, Stateful, Window, div, prelude::*, px};
 use rustyclear_ui::{
     components::{ButtonState, ButtonVariant, button, snapshots as u},
@@ -43,6 +45,9 @@ pub(crate) fn snapshots(
     palette: Palette,
     cx: &Context<Desktop>,
 ) -> Div {
+    if desktop.snapshot_export.visible() {
+        return export::screen(desktop, palette, cx);
+    }
     let state = &desktop.snapshots;
     let generation = state.generation();
     let enabled = !state.busy();
@@ -154,7 +159,30 @@ pub(crate) fn snapshots(
                 palette,
             ));
         screen = screen
-            .child(back)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(Spacing::S4.px())
+                    .child(back)
+                    .when(
+                        desktop.snapshot_export_binding().is_some()
+                            && !desktop.snapshot_export.busy()
+                            && desktop.snapshot_export.receipt.is_none()
+                            && desktop.native_scan_available(),
+                        |this| {
+                            this.child(action(
+                                "snapshots-export",
+                                "Экспорт JSON…",
+                                ButtonVariant::Secondary,
+                                true,
+                                &desktop.export_open_focus,
+                                Command::ExportPrepare(generation, report.a.id, report.b.id),
+                                ui,
+                            ))
+                        },
+                    ),
+            )
             .child(
                 div()
                     .id("snapshot-summary-scroll")
