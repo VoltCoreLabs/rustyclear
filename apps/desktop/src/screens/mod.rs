@@ -8,6 +8,7 @@ mod portable;
 mod programs;
 mod quarantine;
 mod review;
+mod services;
 mod settings;
 mod snapshots;
 
@@ -25,6 +26,7 @@ pub(super) use packages::packages;
 pub(super) use portable::portable;
 pub(super) use programs::programs;
 pub(super) use quarantine::quarantine;
+pub(super) use services::services;
 pub(super) use settings::settings;
 pub(super) use snapshots::snapshots;
 

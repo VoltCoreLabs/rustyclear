@@ -16,6 +16,7 @@ mod program_menu;
 mod quarantine;
 mod review;
 mod screens;
+mod services;
 mod shell;
 mod snapshots;
 mod storage_worker;
@@ -84,6 +85,10 @@ fn run_desktop(
                 KeyBinding::new("down", ListNext, Some("RustyClearPackagesList")),
                 KeyBinding::new("up", ListPrevious, Some("RustyClearPackagesList")),
                 KeyBinding::new("enter", ListOpen, Some("RustyClearPackagesList")),
+                KeyBinding::new("escape", CloseDetails, Some("RustyClearServices")),
+                KeyBinding::new("down", ListNext, Some("RustyClearServicesList")),
+                KeyBinding::new("up", ListPrevious, Some("RustyClearServicesList")),
+                KeyBinding::new("enter", ListOpen, Some("RustyClearServicesList")),
                 KeyBinding::new("escape", CloseDetails, Some("RustyClearSnapshots")),
                 KeyBinding::new("down", ListNext, Some("RustyClearSnapshotList")),
                 KeyBinding::new("up", ListPrevious, Some("RustyClearSnapshotList")),

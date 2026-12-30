@@ -22,6 +22,7 @@ pub mod portable_catalog;
 pub mod programs;
 pub mod quarantine;
 pub mod search;
+pub mod services;
 pub mod snapshots;
 
 pub use history_detail::{
